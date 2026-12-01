@@ -7,13 +7,17 @@ export class MeanReversionStrategy implements Strategy {
   constructor(
     private bbPeriod: number = 20,
     private bbStdDev: number = 2,
-    private rsiPeriod: number = 14
+    private rsiPeriod: number = 14,
+    private requireClosedCandle: boolean = true
   ) {}
 
   analyze(candles: Candle[]): TradeSignal {
-    const current = candles[candles.length - 1];
-    const bands = TechnicalIndicators.getBollingerBands(candles, this.bbPeriod, this.bbStdDev);
-    const rsi = TechnicalIndicators.getRSI(candles, this.rsiPeriod);
+    const evalCandles = this.requireClosedCandle && candles.length > 35
+      ? candles.slice(0, -1)
+      : candles;
+    const current = evalCandles[evalCandles.length - 1];
+    const bands = TechnicalIndicators.getBollingerBands(evalCandles, this.bbPeriod, this.bbStdDev);
+    const rsi = TechnicalIndicators.getRSI(evalCandles, this.rsiPeriod);
 
     if (bands.length === 0 || rsi.length === 0) {
       return { type: 'HOLD', price: current.close, timestamp: current.timestamp, reason: 'Insufficient data' };

@@ -6,6 +6,8 @@ import { PaperTrader } from './engine/paperTrader';
 import { startServer } from './server';
 import { StrategyId } from './types';
 import { parseTradingViewInput } from './utils/tradingviewParser';
+import { DexRiskScorer } from './dex';
+import { EconomicNewsEngine } from './news';
 
 async function main() {
   const args = process.argv.slice(2);
@@ -27,6 +29,38 @@ async function main() {
   console.log(`🚀 Quantitative Trading Worker [High-Profit Engine]`);
   console.log(`Exchange: ${exchange.getExchangeName()} | Pair: ${symbol} | Timeframe: ${timeframe}`);
   console.log(`======================================================\n`);
+
+  if (command === 'news') {
+    console.log(`🌐 Fetching & analyzing live world economic news...\n`);
+    const news = new EconomicNewsEngine();
+    const snap = await news.getMacroSnapshot(true);
+    console.log(`Macro Regime: ${snap.overallRegime} — ${snap.regimeSummary}\n`);
+    console.log(`  Gold (XAU/USD):       ${snap.buckets.gold.bias} (${snap.buckets.gold.score >= 0 ? '+' : ''}${snap.buckets.gold.score}, conf ${snap.buckets.gold.confidence}%)`);
+    console.log(`  Crypto (BTC/ETH/SOL): ${snap.buckets.crypto.bias} (${snap.buckets.crypto.score >= 0 ? '+' : ''}${snap.buckets.crypto.score}, conf ${snap.buckets.crypto.confidence}%)`);
+    console.log(`  India (NIFTY/SENSEX): ${snap.buckets.india.bias} (${snap.buckets.india.score >= 0 ? '+' : ''}${snap.buckets.india.score}, conf ${snap.buckets.india.confidence}%)\n`);
+    snap.headlines.slice(0, 8).forEach(h => {
+      console.log(`• [${h.catalyst}] ${h.title} (G:${h.goldScore} C:${h.cryptoScore} I:${h.indiaScore})`);
+    });
+    return;
+  }
+
+  if (command === 'dex') {
+    const mint = args[1];
+    if (!mint) {
+      console.error('Usage: npm run analyze / ts-node src/cli.ts dex <SOLANA_MINT>');
+      process.exit(1);
+    }
+    console.log(`🛡️ Scanning Solana Mint & DEX Pools: ${mint}...\n`);
+    const scorer = new DexRiskScorer();
+    const report = await scorer.analyzeToken(mint);
+    console.log(`Token: ${report.symbol} (${report.name})`);
+    console.log(`Safety Score: ${report.score}/100 | Verdict: ${report.verdict} | Trade Guard: ${report.tradeAllowed ? 'ALLOW' : 'BLOCK'}`);
+    if (report.guardReason) console.log(`Guard Reason: ${report.guardReason}`);
+    console.log(`Liquidity: ${report.market.liquidityTotalUsd ? `$${report.market.liquidityTotalUsd.toLocaleString()}` : 'N/A'} | MCap: ${report.market.marketCapUsd ? `$${report.market.marketCapUsd.toLocaleString()}` : 'N/A'} | FDV: ${report.market.fdvUsd ? `$${report.market.fdvUsd.toLocaleString()}` : 'N/A'}`);
+    console.log(`Est. Top Holder Sell Impact: -${report.sellImpactEstimate.topHolderDropPct}%`);
+    report.checks.forEach(c => console.log(`  [${c.status}] ${c.name}: ${c.detail}`));
+    return;
+  }
 
   if (command === 'analyze') {
     const actionArg = (args[3] || 'ANALYZE').toUpperCase() as 'BUY' | 'SELL' | 'CLOSE' | 'ANALYZE';
@@ -78,8 +112,8 @@ async function main() {
     const strategies = STRATEGY_CATALOG.map(meta => createStrategy(meta.id));
 
     const resultsTable = new Table({
-      head: ['Strategy Engine', 'Initial $', 'Final $', 'PnL ($)', 'Return (%)', 'Trades', 'Win Rate', 'Profit Factor', 'Max DD'],
-      colWidths: [38, 12, 12, 12, 12, 10, 12, 15, 10]
+      head: ['Strategy Engine', 'Final $', 'Return %', 'Trades', 'Win %', 'PF', 'Sharpe', 'Sortino', 'Max DD', 'Fees $'],
+      colWidths: [40, 11, 10, 8, 8, 7, 8, 9, 9, 9]
     });
 
     for (const strat of strategies) {
@@ -88,14 +122,15 @@ async function main() {
 
       resultsTable.push([
         res.strategyName,
-        `$${res.initialBalance.toFixed(0)}`,
-        `$${res.finalBalance.toFixed(2)}`,
-        `${res.totalPnl >= 0 ? '+' : ''}$${res.totalPnl.toFixed(2)}`,
-        `${res.totalPnlPercent >= 0 ? '+' : ''}${res.totalPnlPercent.toFixed(2)}%`,
+        `$${res.finalBalance.toFixed(0)}`,
+        `${res.totalPnlPercent >= 0 ? '+' : ''}${res.totalPnlPercent.toFixed(1)}%`,
         res.totalTrades.toString(),
         `${res.winRate.toFixed(1)}%`,
         res.profitFactor.toString(),
-        `${res.maxDrawdownPercent.toFixed(1)}%`
+        res.sharpeRatio.toString(),
+        res.sortinoRatio.toString(),
+        `${res.maxDrawdownPercent.toFixed(1)}%`,
+        `$${res.totalFeesPaid.toFixed(0)}`
       ]);
     }
 

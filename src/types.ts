@@ -18,7 +18,34 @@ export interface StrategySettings {
   riskPerTradePercent: number;
   riskRewardRatio: number;
   useTrailingStop: boolean;
+  trailingStopAtrMult: number;
+  tpPercent?: number;
+  slPercent?: number;
+  rsiPeriod: number;
+  adxPeriod: number;
+  bbPeriod: number;
+  bbStdDev: number;
+  supertrendPeriod: number;
+  supertrendMultiplier: number;
   initialBalance: number;
+  feeBps: number;
+  slippageBps: number;
+  spreadBps?: number;
+  // Advanced Risk & Execution controls
+  maxDailyLossPercent?: number;
+  maxDailyTrades?: number;
+  maxConsecutiveLosses?: number;
+  dailyProfitTargetPercent?: number;
+  maxOpenPositions?: number;
+  lossCooldownMinutes?: number;
+  minRiskRewardRatio?: number;
+  minSetupConfidence?: number;
+  maxPortfolioHeatPercent?: number;
+  partialTpEnabled?: boolean;
+  partialTpRatio?: number;
+  partialTpR?: number;
+  breakEvenR?: number;
+  requireClosedCandle?: boolean;
 }
 
 export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
@@ -27,10 +54,36 @@ export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   macroEmaPeriod: 200,
   liquidityLookback: 20,
   minWickRatio: 0.35,
-  riskPerTradePercent: 2.0,
+  riskPerTradePercent: 0.5, // Conservative default: 0.5% equity risk per trade
   riskRewardRatio: 2.5,
   useTrailingStop: true,
-  initialBalance: 10000
+  trailingStopAtrMult: 1.8,
+  tpPercent: 0,
+  slPercent: 0,
+  rsiPeriod: 14,
+  adxPeriod: 14,
+  bbPeriod: 20,
+  bbStdDev: 2,
+  supertrendPeriod: 10,
+  supertrendMultiplier: 3,
+  initialBalance: 10000,
+  feeBps: 4, // 0.04% futures / maker-taker blended fee
+  slippageBps: 2, // 0.02% base slippage
+  spreadBps: 1, // 0.01% simulated bid-ask spread
+  maxDailyLossPercent: 2.0,
+  maxDailyTrades: 1000,
+  maxConsecutiveLosses: 3,
+  dailyProfitTargetPercent: 8.0,
+  maxOpenPositions: 6,
+  lossCooldownMinutes: 10,
+  minRiskRewardRatio: 2.0,
+  minSetupConfidence: 55,
+  maxPortfolioHeatPercent: 4.5,
+  partialTpEnabled: true,
+  partialTpRatio: 0.5,
+  partialTpR: 1.2,
+  breakEvenR: 0.85,
+  requireClosedCandle: true
 };
 
 export interface TelegramConfig {
@@ -39,14 +92,42 @@ export interface TelegramConfig {
   chatId: string;
   minScore: number;
   cooldownMinutes: number;
+  pollingEnabled?: boolean;
+}
+
+export interface FvgZone {
+  type: 'BULLISH' | 'BEARISH';
+  low: number;
+  high: number;
+  timestamp: number;
+  mitigated: boolean;
+}
+
+export interface VolumeProfileLevels {
+  poc: number;
+  vah: number;
+  val: number;
+  totalVolume: number;
+}
+
+export interface CouncilAgentVote {
+  agent: string;
+  role: string;
+  vote: SignalType;
+  confidence: number; // 0-100
+  weight: number;     // 0-1
+  reason: string;
+  veto?: boolean;
 }
 
 export interface SetupDiagnostics {
   setupName: string;
   score: number;
+  confidenceCalibrated?: boolean;
   entryQuality: 'A+ ENTRY' | 'HIGH' | 'WATCH' | 'WAIT';
   isGreatEntry: boolean;
   structureState: 'BULLISH_BOS' | 'SWEEP_RECLAIM' | 'ACCUMULATION' | 'BEARISH_BOS' | 'RANGING';
+  structureEvent?: 'BOS_BULL' | 'BOS_BEAR' | 'CHOCH_BULL' | 'CHOCH_BEAR' | 'NONE';
   vwap: number;
   vwapUpper: number;
   vwapLower: number;
@@ -57,6 +138,29 @@ export interface SetupDiagnostics {
   vwapReaction: boolean;
   liquiditySwept: boolean;
   wickConfirmed: boolean;
+  rvolConfirmed?: boolean;
+  rvolRatio?: number;
+  fvgDetected?: boolean;
+  fvgZone?: FvgZone | null;
+  volumeProfile?: VolumeProfileLevels | null;
+  supportLevels?: number[];
+  resistanceLevels?: number[];
+  mtfAligned?: boolean;
+  mtfSummary?: string;
+  regime?: string;
+  rejectionReasons?: string[];
+  verdict?: 'CLEAN' | 'OK' | 'RISKY' | 'DANGER';
+  redFlags?: string[];
+  caps?: string[];
+  pillarScores?: {
+    trendMacro: number;
+    valueVwap: number;
+    liquidityStructure: number;
+    volumeRvol: number;
+    mtfMomentum: number;
+  };
+  councilVotes?: CouncilAgentVote[];
+  suggestedRiskMultiplier?: number;
   suggestedEntry: number;
   suggestedStopLoss: number;
   suggestedTakeProfit: number;
@@ -73,25 +177,112 @@ export interface TradeSignal {
 }
 
 export interface Position {
+  id?: string;
   symbol: string;
+  side?: 'LONG' | 'SHORT';
   entryPrice: number;
   amount: number;
+  initialAmount?: number;
   entryTime: number;
   stopLoss?: number;
   takeProfit?: number;
+  initialRisk?: number;
   highestSinceEntry?: number;
+  lowestSinceEntry?: number;
+  entryFeePaid?: number;
+  entrySlippageCost?: number;
+  entrySpreadCost?: number;
+  manualTargetsLocked?: boolean;
+  partialTpTaken?: boolean;
+  partialRealizedPnl?: number;
+  breakEvenActivated?: boolean;
+  strategyId?: StrategyId;
+  timeframe?: string;
+  setupScore?: number;
+  regime?: string;
+  orderId?: string;
+  maePrice?: number;
+  mfePrice?: number;
 }
 
 export interface TradeRecord {
+  id?: string;
   entryTime: number;
   exitTime: number;
+  symbol?: string;
   entryPrice: number;
   exitPrice: number;
   amount: number;
   pnl: number;
   pnlPercent: number;
-  type: 'LONG';
+  grossPnl?: number;
+  feesPaid?: number;
+  slippageCost?: number;
+  spreadCost?: number;
+  type: 'LONG' | 'SHORT';
   exitReason: string;
+  strategyId?: StrategyId;
+  timeframe?: string;
+  setupScore?: number;
+  regime?: string;
+  stopLoss?: number;
+  takeProfit?: number;
+  initialRisk?: number;
+  rMultiple?: number;
+  partialExit?: boolean;
+  maePercent?: number;
+  mfePercent?: number;
+}
+
+export type OrderStatus = 'CREATED' | 'PENDING' | 'PARTIAL' | 'FILLED' | 'REJECTED' | 'CANCELLED';
+
+export interface OrderRecord {
+  id: string;
+  idempotencyKey: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  action: 'OPEN' | 'CLOSE' | 'PARTIAL_CLOSE';
+  status: OrderStatus;
+  requestedPrice: number;
+  effectivePrice?: number;
+  requestedQty: number;
+  filledQty: number;
+  feePaid: number;
+  slippageCost: number;
+  spreadCost: number;
+  createdAt: number;
+  updatedAt: number;
+  reason: string;
+  rejectionReason?: string;
+}
+
+export interface RejectedSetupRecord {
+  timestamp: number;
+  symbol: string;
+  timeframe: string;
+  strategyId: StrategyId;
+  side: 'BUY' | 'SELL' | 'HOLD';
+  price: number;
+  score: number;
+  reasons: string[];
+  regime?: string;
+  riskCheckPassed: boolean;
+}
+
+export interface RiskStateSnapshot {
+  dayKey: string;
+  dailyStartEquity: number;
+  dailyPnl: number;
+  dailyPnlPercent: number;
+  dailyTradesCount: number;
+  consecutiveLosses: number;
+  lastLossAt: number | null;
+  cooldownUntil: number | null;
+  dailyProfitTargetHit: boolean;
+  dailyLossLimitHit: boolean;
+  emergencyShutdown: boolean;
+  killSwitchReason: string | null;
+  portfolioHeatPercent: number;
 }
 
 export interface EquityPoint {
@@ -113,6 +304,14 @@ export interface BacktestResult {
   winRate: number;
   profitFactor: number;
   maxDrawdownPercent: number;
+  sharpeRatio: number;
+  sortinoRatio: number;
+  calmarRatio: number;
+  expectancy: number;
+  avgWin: number;
+  avgLoss: number;
+  totalFeesPaid: number;
+  totalSlippageCost: number;
   trades: TradeRecord[];
   equityCurve: EquityPoint[];
 }
@@ -122,4 +321,11 @@ export interface Strategy {
   analyze(candles: Candle[]): TradeSignal;
 }
 
-export type StrategyId = 'ema_vwap_liquidity' | 'adaptive' | 'trend' | 'reversion';
+export type StrategyId =
+  | 'multi_agent_council'
+  | 'alpha_quant'
+  | 'ema_vwap_liquidity'
+  | 'ensemble'
+  | 'adaptive'
+  | 'trend'
+  | 'reversion';

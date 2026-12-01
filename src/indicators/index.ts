@@ -1,11 +1,24 @@
 import { EMA, RSI, BollingerBands, ATR, ADX, MACD } from 'technicalindicators';
 import { Candle } from '../types';
+import {
+  analyzeMarketStructure,
+  computeVolumeProfile,
+  detectFairValueGaps,
+  detectLiquiditySweeps,
+  detectSupportResistance
+} from '../intelligence/marketStructure';
 
 export interface VwapPoint {
   timestamp: number;
   vwap: number;
   upper: number;
   lower: number;
+}
+
+export interface SupertrendPoint {
+  timestamp: number;
+  value: number;
+  trend: 'UP' | 'DOWN';
 }
 
 export class TechnicalIndicators {
@@ -128,5 +141,87 @@ export class TechnicalIndicators {
     }
 
     return results;
+  }
+
+  /**
+   * Computes ATR-based Supertrend indicator across candles.
+   */
+  static getSupertrend(candles: Candle[], period = 10, multiplier = 3): SupertrendPoint[] {
+    if (candles.length < period + 2) return [];
+    const atrList = TechnicalIndicators.getATR(candles, period);
+    const offset = candles.length - atrList.length;
+    const results: SupertrendPoint[] = [];
+
+    let prevFinalUpper = 0;
+    let prevFinalLower = 0;
+    let prevTrend: 'UP' | 'DOWN' = 'UP';
+
+    for (let i = 0; i < atrList.length; i++) {
+      const idx = i + offset;
+      const c = candles[idx];
+      const prevClose = idx > 0 ? candles[idx - 1].close : c.close;
+      const atr = atrList[i];
+      const hl2 = (c.high + c.low) / 2;
+      const basicUpper = hl2 + multiplier * atr;
+      const basicLower = hl2 - multiplier * atr;
+
+      if (i === 0) {
+        prevFinalUpper = basicUpper;
+        prevFinalLower = basicLower;
+        prevTrend = c.close >= hl2 ? 'UP' : 'DOWN';
+        results.push({
+          timestamp: c.timestamp,
+          value: prevTrend === 'UP' ? prevFinalLower : prevFinalUpper,
+          trend: prevTrend
+        });
+        continue;
+      }
+
+      const finalUpper = (basicUpper < prevFinalUpper || prevClose > prevFinalUpper)
+        ? basicUpper
+        : prevFinalUpper;
+      const finalLower = (basicLower > prevFinalLower || prevClose < prevFinalLower)
+        ? basicLower
+        : prevFinalLower;
+
+      let trend: 'UP' | 'DOWN' = prevTrend;
+      if (prevTrend === 'UP' && c.close < finalLower) {
+        trend = 'DOWN';
+      } else if (prevTrend === 'DOWN' && c.close > finalUpper) {
+        trend = 'UP';
+      }
+
+      prevFinalUpper = finalUpper;
+      prevFinalLower = finalLower;
+      prevTrend = trend;
+
+      results.push({
+        timestamp: c.timestamp,
+        value: trend === 'UP' ? finalLower : finalUpper,
+        trend
+      });
+    }
+
+    return results;
+  }
+
+  static getMarketStructure(candles: Candle[], leftBars = 3, rightBars = 2) {
+    return analyzeMarketStructure(candles, leftBars, rightBars);
+  }
+
+  static getSupportResistance(candles: Candle[], atr: number, maxLevels = 4) {
+    return detectSupportResistance(candles, atr, maxLevels);
+  }
+
+  static getFairValueGaps(candles: Candle[], lookback = 50) {
+    return detectFairValueGaps(candles, lookback);
+  }
+
+  static getVolumeProfile(candles: Candle[], bins = 24, valueAreaPct = 0.7) {
+    return computeVolumeProfile(candles, bins, valueAreaPct);
+  }
+
+  static getLiquiditySweeps(candles: Candle[], lookback = 20) {
+    return detectLiquiditySweeps(candles, lookback);
   }
 }

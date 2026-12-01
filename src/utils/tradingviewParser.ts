@@ -1,3 +1,5 @@
+import { resolveIndianSymbolAlias } from '../connectors/indianMarket';
+
 export interface ParsedTradingViewInput {
   exchange: string;
   symbol: string;
@@ -8,7 +10,12 @@ export interface ParsedTradingViewInput {
 const KNOWN_QUOTES = ['USDT', 'USDC', 'BUSD', 'BTC', 'ETH', 'BNB', 'EUR', 'USD'];
 
 export function normalizeSymbolPair(rawPair: string): string {
-  const cleaned = rawPair.trim().toUpperCase().replace(/[^A-Z0-9/:_-]/g, '');
+  const indian = resolveIndianSymbolAlias(rawPair);
+  if (indian) {
+    return indian;
+  }
+
+  const cleaned = rawPair.trim().toUpperCase().replace(/[^A-Z0-9/:_.-]/g, '');
 
   // Strip exchange prefix like BINANCE:BTCUSDT or OANDA:XAUUSD
   const withoutExchange = cleaned.includes(':') ? cleaned.split(':').pop() || cleaned : cleaned;
@@ -84,9 +91,18 @@ export function parseTradingViewInput(input: string): ParsedTradingViewInput {
     const [exch, pair] = symbolToken.split(':');
     if (exch) {
       const lowerExch = exch.toLowerCase();
-      if (['binance', 'bybit', 'okx', 'kraken', 'coinbase'].includes(lowerExch)) {
+      if (['binance', 'bybit', 'okx', 'kraken', 'coinbase', 'nse', 'bse'].includes(lowerExch)) {
         exchange = lowerExch;
       }
+    }
+    const indianFromFull = resolveIndianSymbolAlias(symbolToken);
+    if (indianFromFull) {
+      return {
+        exchange: exchange === 'bse' ? 'bse' : 'nse',
+        symbol: indianFromFull,
+        timeframe,
+        rawInput: input
+      };
     }
     symbolToken = pair || symbolToken;
   } else if (symbolToken.includes('-') && !symbolToken.includes('/')) {

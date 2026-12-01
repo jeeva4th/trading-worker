@@ -7,17 +7,21 @@ export class TrendFollowingStrategy implements Strategy {
   constructor(
     private fastPeriod: number = 9,
     private slowPeriod: number = 21,
-    private rsiPeriod: number = 14
+    private rsiPeriod: number = 14,
+    private requireClosedCandle: boolean = true
   ) {}
 
   analyze(candles: Candle[]): TradeSignal {
-    const current = candles[candles.length - 1];
-    const prev = candles[candles.length - 2];
+    const evalCandles = this.requireClosedCandle && candles.length > 35
+      ? candles.slice(0, -1)
+      : candles;
+    const current = evalCandles[evalCandles.length - 1];
+    const prev = evalCandles[evalCandles.length - 2];
 
-    const fastEma = TechnicalIndicators.getEMA(candles, this.fastPeriod);
-    const slowEma = TechnicalIndicators.getEMA(candles, this.slowPeriod);
-    const rsi = TechnicalIndicators.getRSI(candles, this.rsiPeriod);
-    const atr = TechnicalIndicators.getATR(candles, 14);
+    const fastEma = TechnicalIndicators.getEMA(evalCandles, this.fastPeriod);
+    const slowEma = TechnicalIndicators.getEMA(evalCandles, this.slowPeriod);
+    const rsi = TechnicalIndicators.getRSI(evalCandles, this.rsiPeriod);
+    const atr = TechnicalIndicators.getATR(evalCandles, 14);
 
     if (fastEma.length < 2 || slowEma.length < 2 || rsi.length < 2) {
       return { type: 'HOLD', price: current.close, timestamp: current.timestamp, reason: 'Insufficient indicator data' };

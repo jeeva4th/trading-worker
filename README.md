@@ -4,15 +4,16 @@ A modular algorithmic trading worker and TradingView web application powered by 
 
 ## Features
 
-- **Quantitative Strategy Engines**:
-  - `Adaptive Regime (ADX + 200 EMA + ATR)`: Filters out choppy sideways markets and adapts between trend pullbacks and mean reversion.
-  - `EMA Trend-Following + RSI Momentum`: Golden/Death cross strategy with RSI filter and ATR stops.
-  - `Bollinger Bands + RSI Mean Reversion`: Oversold/overbought band bounces.
-- **Chandelier Trailing Stops & Volatility Sizing**: Locks in profits during trend runs and sizes positions dynamically via ATR.
-- **Automated Paper Trading Worker**: Runs continuous live evaluations with persistent state (`data/paper_state.json`).
-- **TradingView Web Terminal**:
-  - **Strategy Overlay View**: Powered by TradingView Lightweight Charts with live candlesticks, EMA 9/21/200 lines, Buy/Sell entry markers, Stop-Loss/Take-Profit lines, and Backtest Equity Curve.
-  - **TradingView Pro Widget**: Official embedded TradingView interactive chart synced to the selected pair & timeframe.
+- **Institutional Risk Manager (`src/engine/riskManager.ts`)**:
+  - Configurable risk per trade (`0.5%` default), max daily loss (`2.0%` default anchored to daily starting equity), max consecutive losses (`3` with cooldown), max daily trades, daily profit target lock, portfolio heat cap, minimum `1:2` R:R enforcement, and emergency kill switch.
+- **Trading Intelligence & Confluence (`src/intelligence/`, `src/engine/confluenceEngine.ts`)**:
+  - EMA 9/21/200 alignment, Session VWAP ($\pm 1.5\sigma$), SSL/BSL Liquidity Sweeps, Fair Value Gaps (FVG), Support/Resistance clustering, Volume Profile (`POC`, `VAH`, `VAL`), Swing-Pivot `BOS`/`CHoCH`, Multi-Timeframe bias, and Regime/Volatility/Session filtering.
+- **Execution & Order Lifecycle (`src/engine/executionEngine.ts`, `src/engine/costModel.ts`)**:
+  - Idempotent duplicate-order prevention, spread + ATR-scaled slippage + exchange fees, partial take-profit, break-even stop shift, and Chandelier ATR trailing stops.
+- **Analytics, AI Analyst & Walk-Forward Optimization (`src/analytics/`, `src/analyst/`, `src/engine/backtester.ts`)**:
+  - Strategy/Asset/Time-of-day performance attribution, deterministic + optional LLM AI Analyst (read-only relative to RiskManager), and Anchored In-Sample -> Out-of-Sample Walk-Forward Optimization.
+- **Red-and-Black TradingView Terminal & Two-Way Telegram Bot**:
+  - WebSocket-backed price/kline streams (`src/connectors/wsStream.ts`), atomic state persistence (`src/utils/logger.ts`), and interactive Telegram commands (`/start`, `/status`, `/balance`, `/positions`, `/pnl`, `/trades`, `/analysis`, `/risk`, `/pause`, `/resume`, `/report`).
 
 ## Quick Start
 

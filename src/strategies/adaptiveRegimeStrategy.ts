@@ -8,20 +8,24 @@ export class AdaptiveRegimeStrategy implements Strategy {
     private adxPeriod: number = 14,
     private trendEmaPeriod: number = 200,
     private fastEmaPeriod: number = 9,
-    private slowEmaPeriod: number = 21
+    private slowEmaPeriod: number = 21,
+    private requireClosedCandle: boolean = true
   ) {}
 
   analyze(candles: Candle[]): TradeSignal {
-    const current = candles[candles.length - 1];
-    const prev = candles[candles.length - 2];
+    const evalCandles = this.requireClosedCandle && candles.length > 48
+      ? candles.slice(0, -1)
+      : candles;
+    const current = evalCandles[evalCandles.length - 1];
+    const prev = evalCandles[evalCandles.length - 2];
 
-    const ema200 = TechnicalIndicators.getEMA(candles, this.trendEmaPeriod);
-    const fastEma = TechnicalIndicators.getEMA(candles, this.fastEmaPeriod);
-    const slowEma = TechnicalIndicators.getEMA(candles, this.slowPeriod);
-    const adxResults = TechnicalIndicators.getADX(candles, this.adxPeriod);
-    const rsi = TechnicalIndicators.getRSI(candles, 14);
-    const atr = TechnicalIndicators.getATR(candles, 14);
-    const bands = TechnicalIndicators.getBollingerBands(candles, 20, 2);
+    const ema200 = TechnicalIndicators.getEMA(evalCandles, this.trendEmaPeriod);
+    const fastEma = TechnicalIndicators.getEMA(evalCandles, this.fastEmaPeriod);
+    const slowEma = TechnicalIndicators.getEMA(evalCandles, this.slowPeriod);
+    const adxResults = TechnicalIndicators.getADX(evalCandles, this.adxPeriod);
+    const rsi = TechnicalIndicators.getRSI(evalCandles, 14);
+    const atr = TechnicalIndicators.getATR(evalCandles, 14);
+    const bands = TechnicalIndicators.getBollingerBands(evalCandles, 20, 2);
 
     if (
       ema200.length < 2 ||

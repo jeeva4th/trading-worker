@@ -1,5 +1,11 @@
 import { Candle, DEFAULT_STRATEGY_SETTINGS, SetupDiagnostics, Strategy, StrategySettings, TradeSignal } from '../types';
 import { TechnicalIndicators } from '../indicators';
+import {
+  analyzeMarketStructure,
+  computeVolumeProfile,
+  detectFairValueGaps,
+  detectSupportResistance
+} from '../intelligence/marketStructure';
 
 export class EmaVwapLiquidityStrategy implements Strategy {
   name = 'EMA VWAP Liquidity Reaction Model';
@@ -10,10 +16,13 @@ export class EmaVwapLiquidityStrategy implements Strategy {
   }
 
   analyze(candles: Candle[]): TradeSignal {
-    const current = candles[candles.length - 1];
+    const evalCandles = this.settings.requireClosedCandle && candles.length > 30
+      ? candles.slice(0, -1)
+      : candles;
+    const current = evalCandles[evalCandles.length - 1];
     const lookback = Math.max(5, this.settings.liquidityLookback);
 
-    if (candles.length < lookback + 5) {
+    if (evalCandles.length < lookback + 5) {
       return {
         type: 'HOLD',
         price: current.close,
@@ -22,12 +31,13 @@ export class EmaVwapLiquidityStrategy implements Strategy {
       };
     }
 
-    const fastEma = TechnicalIndicators.getEMA(candles, this.settings.fastEmaPeriod);
-    const slowEma = TechnicalIndicators.getEMA(candles, this.settings.slowEmaPeriod);
-    const macroEma = TechnicalIndicators.getEMA(candles, this.settings.macroEmaPeriod);
-    const atrList = TechnicalIndicators.getATR(candles, 14);
-    const rsiList = TechnicalIndicators.getRSI(candles, 14);
-    const vwapList = TechnicalIndicators.getSessionVWAP(candles);
+    const fastEma = TechnicalIndicators.getEMA(evalCandles, this.settings.fastEmaPeriod);
+    const slowEma = TechnicalIndicators.getEMA(evalCandles, this.settings.slowEmaPeriod);
+    const macroEma = TechnicalIndicators.getEMA(evalCandles, this.settings.macroEmaPeriod);
+    const atrList = TechnicalIndicators.getATR(evalCandles, 14);
+    const rsiList = TechnicalIndicators.getRSI(evalCandles, this.settings.rsiPeriod || 14);
+    const vwapList = TechnicalIndicators.getSessionVWAP(evalCandles);
+    const volSma = TechnicalIndicators.getVolumeSMA(evalCandles, 20);
 
     if (fastEma.length < 2 || slowEma.length < 2 || vwapList.length < 2) {
       return {
@@ -47,12 +57,20 @@ export class EmaVwapLiquidityStrategy implements Strategy {
 
     // 1. Identify Sell-Side Liquidity (SSL = prior swing low) & Buy-Side Liquidity (BSL = prior swing high)
     // Exclude the current candle (and optionally the immediately preceding candle if testing multi-bar sweep)
-    const poolWindow = candles.slice(-(lookback + 1), -1);
+    const poolWindow = evalCandles.slice(-(lookback + 1), -1);
     const sellSideLiquidity = Math.min(...poolWindow.map(c => c.low));
     const buySideLiquidity = Math.max(...poolWindow.map(c => c.high));
 
+    const structure = analyzeMarketStructure(evalCandles);
+    const sr = detectSupportResistance(evalCandles, currentAtr);
+    const fvgs = detectFairValueGaps(evalCandles, 35);
+    const vp = computeVolumeProfile(evalCandles.slice(-60));
+    const activeBullFvg = fvgs.find(z => z.type === 'BULLISH' && !z.mitigated && current.low <= z.high * 1.003 && current.close >= z.low * 0.997) || null;
+    const avgVol = volSma.length > 0 ? volSma[volSma.length - 1] : current.volume;
+    const rvol = avgVol > 0 ? current.volume / avgVol : 1;
+
     // 2. Candle anatomy & rejection wick
-    const prev = candles[candles.length - 2];
+    const prev = evalCandles[evalCandles.length - 2];
     const range = Math.max(1e-8, current.high - current.low);
     const lowerWick = Math.min(current.open, current.close) - current.low;
     const upperWick = current.high - Math.max(current.open, current.close);
@@ -68,12 +86,19 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const sweptBslPrev = prev.high > buySideLiquidity && current.close < buySideLiquidity && current.close < current.open;
     const bearishLiquiditySweep = sweptBslCurrent || sweptBslPrev;
 
-    // 4. VWAP Reaction (reclaim above VWAP, bounce off VWAP/Lower Band, or inside reaction zone)
+    // 4. VWAP Reaction (reclaim above VWAP, bounce off VWAP/Lower Band, or bullish EMA pullback in trend above VWAP)
     const distanceToVwapAtr = Math.abs(current.close - currentVwap.vwap) / Math.max(1e-8, currentAtr);
+    const emaPullbackInTrend =
+      currentFast > currentSlow &&
+      current.close > currentVwap.vwap &&
+      current.low <= currentFast * 1.001 &&
+      current.close > currentFast &&
+      current.close > current.open;
     const vwapBullishReaction =
       (current.low <= currentVwap.vwap && current.close >= currentVwap.vwap) ||
       (current.low <= currentVwap.lower && current.close > currentVwap.lower) ||
-      (current.close >= currentVwap.vwap && distanceToVwapAtr <= 1.25);
+      (current.close >= currentVwap.vwap && distanceToVwapAtr <= 1.25) ||
+      emaPullbackInTrend;
 
     const vwapBearishBreak = current.close < currentVwap.vwap && prev.close >= vwapList[vwapList.length - 2].vwap;
 
@@ -84,25 +109,51 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const bullishWickConfirmed = lowerWickRatio >= this.settings.minWickRatio || (current.close > current.open && current.close > prev.high);
     const bearishWickConfirmed = upperWickRatio >= this.settings.minWickRatio;
 
-    // Compute Setup Confluence Score (0-100)
+    // 7. Trend Breakout / Momentum Continuation (when price is cleanly above VWAP + EMAs without deep sweep)
+    const trendBreakoutBonus =
+      emaBullishAligned &&
+      currentFast > currentSlow &&
+      current.close > currentVwap.vwap &&
+      current.close > prev.high &&
+      currentRsi >= 50 &&
+      currentRsi <= 68;
+
+    // Compute Setup Confluence Score (0-100, uncalibrated heuristic)
+    const notChasing = Math.abs(current.close - currentSlow) <= currentAtr * 2.4;
+    const minScore = this.settings.minSetupConfidence ?? 65;
     let score = 0;
-    if (emaBullishAligned) score += 25;
-    if (vwapBullishReaction) score += 25;
-    if (bullishLiquiditySweep) score += 30;
-    if (bullishWickConfirmed) score += 20;
+    if (emaBullishAligned) score += 20;
+    if (vwapBullishReaction) score += 20;
+    if (bullishLiquiditySweep) score += 25;
+    if (bullishWickConfirmed) score += 15;
+    if (activeBullFvg || structure.bias === 'BULLISH') score += 10;
+    if (!bullishLiquiditySweep && trendBreakoutBonus) score += 15;
+    if (rvol >= 1.15) score += 10;
+    score = Math.min(100, score);
 
-    // Suggested Stop Loss & Target
-    const sweepLow = Math.min(current.low, prev.low);
-    const suggestedStopLoss = sweepLow - 0.5 * currentAtr;
-    const riskDistance = Math.max(currentAtr * 0.5, current.close - suggestedStopLoss);
-    const suggestedTakeProfit = Math.max(
-      current.close + riskDistance * this.settings.riskRewardRatio,
-      buySideLiquidity
-    );
+    // Anchor structural SL/TP to closed-bar structure (SSL/BSL & closed candle ATR) so levels stay static within the bar
+    const closedAtr = atrList.length > 1 ? atrList[atrList.length - 2] : currentAtr;
+    const anchorPrice = prev.close;
+    const defaultSl = sellSideLiquidity - 0.5 * closedAtr;
+    const suggestedStopLoss = (this.settings.slPercent && this.settings.slPercent > 0)
+      ? anchorPrice * (1 - this.settings.slPercent / 100)
+      : defaultSl;
+    const riskDistance = Math.max(closedAtr * 0.5, Math.abs(anchorPrice - suggestedStopLoss));
+    const rr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.5);
+    const suggestedTakeProfit = (this.settings.tpPercent && this.settings.tpPercent > 0)
+      ? anchorPrice * (1 + this.settings.tpPercent / 100)
+      : Math.max(
+          anchorPrice + riskDistance * rr,
+          buySideLiquidity
+        );
 
+    const factorCount = [emaBullishAligned, vwapBullishReaction, bullishLiquiditySweep, bullishWickConfirmed, Boolean(activeBullFvg), structure.bias === 'BULLISH'].filter(Boolean).length;
     const isBuyTrigger =
-      (bullishLiquiditySweep && (vwapBullishReaction || emaBullishAligned) && currentRsi < 72) ||
-      (score >= 75 && currentRsi < 68);
+      notChasing &&
+      factorCount >= 3 &&
+      score >= minScore &&
+      ((bullishLiquiditySweep && (vwapBullishReaction || emaBullishAligned) && currentRsi < 72) ||
+       (score >= 75 && currentRsi < 68));
 
     const isGreatEntry = isBuyTrigger || score >= 75;
     const entryQuality: SetupDiagnostics['entryQuality'] = score >= 80 || isBuyTrigger
@@ -126,9 +177,11 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const diagnostics: SetupDiagnostics = {
       setupName: this.name,
       score,
+      confidenceCalibrated: false,
       entryQuality,
       isGreatEntry,
       structureState,
+      structureEvent: structure.event,
       vwap: Number(currentVwap.vwap.toFixed(4)),
       vwapUpper: Number(currentVwap.upper.toFixed(4)),
       vwapLower: Number(currentVwap.lower.toFixed(4)),
@@ -139,7 +192,14 @@ export class EmaVwapLiquidityStrategy implements Strategy {
       vwapReaction: vwapBullishReaction,
       liquiditySwept: bullishLiquiditySweep,
       wickConfirmed: bullishWickConfirmed,
-      suggestedEntry: Number(current.close.toFixed(4)),
+      rvolConfirmed: avgVol <= 0 || rvol >= 1.15,
+      rvolRatio: Number(rvol.toFixed(2)),
+      fvgDetected: Boolean(activeBullFvg),
+      fvgZone: activeBullFvg,
+      volumeProfile: vp,
+      supportLevels: sr.supportLevels,
+      resistanceLevels: sr.resistanceLevels,
+      suggestedEntry: Number((isBuyTrigger ? current.close : anchorPrice).toFixed(4)),
       suggestedStopLoss: Number(suggestedStopLoss.toFixed(4)),
       suggestedTakeProfit: Number(suggestedTakeProfit.toFixed(4))
     };
