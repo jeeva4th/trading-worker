@@ -35,6 +35,28 @@ Set these on your cloud host (never commit secrets to Git):
 
 ---
 
+## Use Your Laptop/PC as the Persistent Database + Render Cloud as Server
+
+Render Free does not include a persistent disk, so `trading-worker` includes a built-in **Device Database Sync** bridge so your PC's `data/` folder stores all trades, balances, and configs while Render executes trades 24/7:
+
+### Mode A — Zero-Tunnel Outbound Sync (Recommended, No Port Forwarding)
+1. On Render, set environment variable **`SYNC_SECRET`** to any strong password (e.g. `my-secret-key-123`).
+2. On your Windows PC, add to `C:\Users\Jeeva\trading-worker\.env`:
+   ```env
+   RENDER_URL=https://your-render-app.onrender.com
+   SYNC_SECRET=my-secret-key-123
+   TELEGRAM_POLLING=false
+   ```
+3. Run `npm run sync-device` (or `start-device-sync.cmd`) on your PC:
+   - Whenever your PC is ON, it automatically pulls every trade, position, and journal entry from Render into `C:\Users\Jeeva\trading-worker\data\`.
+   - If Render ever cold-restarts with an empty portfolio, your PC automatically restores your saved portfolio back up to Render.
+   - If your PC is OFF, Render continues trading uninterrupted 24/7 and syncs everything down when your PC turns back on.
+
+### Mode B — Direct Remote Device DB (`REMOTE_DB_URL` via Tunnel)
+If you expose `npm run device-db` (port `5599`) from your PC via a persistent tunnel (e.g., Cloudflare Tunnel), set `REMOTE_DB_URL=https://your-tunnel-url` and `SYNC_SECRET=...` on Render so Render hydrates from your PC on boot and replicates writes live.
+
+---
+
 ## Option 2 — Oracle Cloud Always Free VM ($0 Forever, Never Sleeps, Persistent Disk)
 
 Best if you want a permanent VM with persistent `data/` storage and zero spin-down:

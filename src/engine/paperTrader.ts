@@ -307,6 +307,46 @@ export class PaperTrader {
     return readJsonWithBackup<PaperWorkerState>(this.stateFilePath);
   }
 
+  reloadFromDisk(): PaperWorkerState {
+    const loaded = this.loadState();
+    if (!loaded) return this.getState();
+
+    const wasRunning = this.state.running;
+    const defaultState = this.createDefaultState('XAU/USD', '5m', 'multi_agent_council', 10000, 8000);
+    this.state = {
+      ...defaultState,
+      ...loaded,
+      running: wasRunning,
+      settings: { ...DEFAULT_STRATEGY_SETTINGS, ...(loaded.settings || {}) }
+    };
+    if (!Array.isArray(this.state.positions)) this.state.positions = [];
+    if (!Array.isArray(this.state.trades)) this.state.trades = [];
+    if (!Array.isArray(this.state.orders)) this.state.orders = [];
+    if (!Array.isArray(this.state.rejectedSetups)) this.state.rejectedSetups = [];
+    if (!Array.isArray(this.state.logs)) this.state.logs = defaultState.logs;
+    if (!this.state.priceBySymbol) this.state.priceBySymbol = {};
+    this.syncPrimaryPosition();
+    this.riskManager = new RiskManager(
+      {
+        riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
+        maxDailyLossPercent: this.state.maxDailyLossPercent ?? this.state.settings.maxDailyLossPercent ?? 2.0,
+        maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+        maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
+        dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
+        maxOpenPositions: this.state.maxConcurrentPositions,
+        lossCooldownMinutes: this.state.settings.lossCooldownMinutes ?? 30,
+        minRiskRewardRatio: this.state.settings.minRiskRewardRatio ?? 2.0,
+        maxPortfolioHeatPercent: this.state.settings.maxPortfolioHeatPercent ?? 3.0,
+        ...(this.state.riskConfig || {})
+      },
+      this.state.equity || this.state.initialBalance,
+      this.state.riskState
+    );
+    this.recomputeEquity(this.state.lastPrice);
+    this.appendLog('INFO', 'Restored portfolio state from synced Device Database.');
+    return this.getState();
+  }
+
   private saveState(): void {
     try {
       this.state.riskState = this.riskManager.getSnapshot(this.state.equity, this.state.positions);

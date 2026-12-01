@@ -4,6 +4,7 @@ import { PerformanceAnalyticsEngine, PerformanceReport } from '../analytics/perf
 import { RiskConfig } from '../engine/riskManager';
 import { Position, RiskStateSnapshot, SetupDiagnostics, TelegramConfig, TradeRecord } from '../types';
 import { TokenRiskReport } from '../dex';
+import { writeJsonAtomic } from '../utils/logger';
 
 export interface EntryAlertPayload {
   symbol: string;
@@ -153,14 +154,15 @@ export class TelegramNotifier {
 
   private saveConfig(): void {
     try {
-      const dir = path.dirname(this.configPath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      fs.writeFileSync(this.configPath, JSON.stringify(this.config, null, 2), 'utf-8');
+      writeJsonAtomic(this.configPath, this.config);
     } catch {
       // Ignore disk write failure
     }
+  }
+
+  reloadFromDisk(): void {
+    this.config = this.loadConfig();
+    this.lastError = null;
   }
 
   private isChatIdPendingPairing(): boolean {

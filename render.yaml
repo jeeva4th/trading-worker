@@ -20,6 +20,10 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
+      - key: SYNC_SECRET
+        sync: false
+      - key: REMOTE_DB_URL
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY

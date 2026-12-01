@@ -27,14 +27,22 @@ export class AiConfigStore {
 
   constructor(dataDir = path.join(process.cwd(), 'data')) {
     this.filePath = path.join(dataDir, 'ai_config.json');
+    this.config = this.loadFromDisk();
+  }
+
+  private loadFromDisk(): AiBrainConfig {
     const saved = readJsonWithBackup<Partial<AiBrainConfig>>(this.filePath);
-    this.config = {
+    return {
       provider: saved?.provider || 'auto',
       apiKey: saved?.apiKey || '',
       model: saved?.model || '',
       baseUrl: saved?.baseUrl || '',
       updatedAt: saved?.updatedAt || 0
     };
+  }
+
+  reloadFromDisk(): void {
+    this.config = this.loadFromDisk();
   }
 
   getResolved(): { provider: AiProviderId; apiKey: string; model: string; baseUrl: string } {

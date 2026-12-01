@@ -633,3 +633,73 @@ test('PatternAnalyzer & QuantChatAgent analyze markets, chart patterns, MTF, and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Device DB server, RemoteDbClient, and SyncClient preserve and restore portfolio state', async () => {
+  const { startDeviceDbServer } = require('../dist/db/deviceDbServer');
+  const { RemoteDbClient, exportDataDirBundle, importDataDirBundle } = require('../dist/db/deviceDb');
+  const { syncOnceWithCloud } = require('../dist/db/syncClient');
+
+  const deviceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-devdb-'));
+  const cloudDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-clouddb-'));
+
+  const dbServer = startDeviceDbServer(0, '127.0.0.1', deviceDir, 'test-sync-secret');
+  await new Promise(resolve => dbServer.once('listening', resolve));
+  const dbPort = dbServer.address().port;
+
+  try {
+    // Seed device DB with saved trades
+    importDataDirBundle(deviceDir, {
+      version: 1,
+      updatedAt: Date.now(),
+      files: {
+        'paper_state.json': JSON.stringify({ equity: 10450, trades: [{ id: 't1', pnl: 450 }], positions: [] }),
+        'trade_journal.jsonl': '{"kind":"TRADE","id":"t1"}\n',
+        '../evil.txt': 'ignored'
+      }
+    });
+    assert.equal(fs.existsSync(path.join(deviceDir, '..', 'evil.txt')), false);
+
+    // RemoteDbClient pulls from device DB into cloud dir and pushes updates back
+    const remote = new RemoteDbClient(`http://127.0.0.1:${dbPort}`, 'test-sync-secret');
+    const pull = await remote.pullToLocal(cloudDir, 3000);
+    assert.equal(pull.ok, true);
+    assert.ok(pull.imported.includes('paper_state.json'));
+
+    const cloudBundle = exportDataDirBundle(cloudDir);
+    assert.equal(JSON.parse(cloudBundle.files['paper_state.json']).equity, 10450);
+
+    remote.queueFileWrite(path.join(cloudDir, 'paper_state.json'), JSON.stringify({ equity: 10999, trades: [{ id: 't1' }, { id: 't2' }], positions: [] }));
+    await remote.flush();
+
+    const updatedDevice = exportDataDirBundle(deviceDir);
+    assert.equal(JSON.parse(updatedDevice.files['paper_state.json']).equity, 10999);
+
+    // Test outbound syncClient against a mock Render endpoint (empty cloud -> restores from device)
+    const origFetch = global.fetch;
+    let pushedToCloud = null;
+    global.fetch = async (url, init) => {
+      if (String(url).includes('/api/sync/export')) {
+        return new Response(
+          JSON.stringify({ version: 1, updatedAt: Date.now(), files: { 'paper_state.json': JSON.stringify({ equity: 10000, trades: [], positions: [] }) } }),
+          { status: 200 }
+        );
+      }
+      if (String(url).includes('/api/sync/import')) {
+        pushedToCloud = JSON.parse(init.body);
+        return new Response(JSON.stringify({ ok: true, written: ['paper_state.json'] }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    try {
+      const syncRes = await syncOnceWithCloud('https://mock-render.local', deviceDir, 'test-sync-secret');
+      assert.equal(syncRes.action, 'PUSHED_TO_CLOUD');
+      assert.equal(JSON.parse(pushedToCloud.files['paper_state.json']).equity, 10999);
+    } finally {
+      global.fetch = origFetch;
+    }
+  } finally {
+    dbServer.close();
+    fs.rmSync(deviceDir, { recursive: true, force: true });
+    fs.rmSync(cloudDir, { recursive: true, force: true });
+  }
+});

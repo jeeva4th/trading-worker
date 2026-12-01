@@ -24,6 +24,8 @@ import { ConfluenceEntryEngine } from './engine/confluenceEngine';
 import { MultiAgentTradingCouncil } from './agents/tradingCouncil';
 import { Candle, DEFAULT_STRATEGY_SETTINGS, StrategyId, StrategySettings } from './types';
 import { parseTradingViewInput } from './utils/tradingviewParser';
+import { registerPersistMirror } from './utils/logger';
+import { exportDataDirBundle, importDataDirBundle, RemoteDbClient } from './db/deviceDb';
 import { DexPoolAggregator, DexRiskScorer } from './dex';
 import { EconomicNewsEngine } from './news';
 
@@ -31,6 +33,16 @@ const PORT = Number(process.env.PORT || 5555);
 const HOST = process.env.HOST || '0.0.0.0';
 const WEB_DIR = path.join(process.cwd(), 'web');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+const REMOTE_DB_URL = (process.env.REMOTE_DB_URL || '').trim();
+const SYNC_SECRET = (process.env.SYNC_SECRET || '').trim();
+
+const remoteDbClient = REMOTE_DB_URL ? new RemoteDbClient(REMOTE_DB_URL, SYNC_SECRET) : null;
+if (remoteDbClient) {
+  registerPersistMirror({
+    onWriteJson: (filePath, serialized) => remoteDbClient.queueFileWrite(filePath, serialized),
+    onAppendLine: (filePath, line) => remoteDbClient.queueAppendLine(filePath, line)
+  });
+}
 
 const exchange = new ExchangeConnector('binance');
 const telegramNotifier = new TelegramNotifier(DATA_DIR);
@@ -442,8 +454,51 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         exchange: exchange.getExchangeName(),
         streamStats: exchange.getStreamStats(),
         riskState: paperTrader.getRiskSnapshot(),
+        remoteDb: remoteDbClient?.getStatus() || null,
         timestamp: Date.now()
       });
+      return true;
+    }
+
+    if (url.pathname === '/api/sync/status' && req.method === 'GET') {
+      sendJson(res, 200, {
+        syncEnabled: Boolean(SYNC_SECRET),
+        remoteDb: remoteDbClient?.getStatus() || null,
+        dataDir: DATA_DIR,
+        timestamp: Date.now()
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/sync/export' && req.method === 'GET') {
+      if (!SYNC_SECRET) {
+        sendJson(res, 403, { error: 'Set SYNC_SECRET environment variable to enable Device DB sync.' });
+        return true;
+      }
+      if (req.headers['authorization'] !== `Bearer ${SYNC_SECRET}`) {
+        sendJson(res, 401, { error: 'Unauthorized sync request' });
+        return true;
+      }
+      sendJson(res, 200, exportDataDirBundle(DATA_DIR));
+      return true;
+    }
+
+    if (url.pathname === '/api/sync/import' && req.method === 'POST') {
+      if (!SYNC_SECRET) {
+        sendJson(res, 403, { error: 'Set SYNC_SECRET environment variable to enable Device DB sync.' });
+        return true;
+      }
+      if (req.headers['authorization'] !== `Bearer ${SYNC_SECRET}`) {
+        sendJson(res, 401, { error: 'Unauthorized sync request' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const written = importDataDirBundle(DATA_DIR, body);
+      paperTrader.reloadFromDisk();
+      telegramNotifier.reloadFromDisk();
+      aiConfigStore.reloadFromDisk();
+      telegramNotifier.startCommandPolling(buildTelegramCommandContext());
+      sendJson(res, 200, { ok: true, written });
       return true;
     }
 
@@ -1860,5 +1915,18 @@ export function startServer(port = PORT): http.Server {
 }
 
 if (require.main === module) {
-  startServer();
+  (async () => {
+    if (remoteDbClient) {
+      const pull = await remoteDbClient.pullToLocal(DATA_DIR, 5000);
+      if (pull.ok && pull.imported.length > 0) {
+        paperTrader.reloadFromDisk();
+        telegramNotifier.reloadFromDisk();
+        aiConfigStore.reloadFromDisk();
+        console.log(`💾 Hydrated from Remote Device DB (${pull.imported.join(', ')})`);
+      } else if (!pull.ok) {
+        console.warn(`⚠️ Remote Device DB unavailable on boot (${pull.error}) — continuing with local cache.`);
+      }
+    }
+    startServer();
+  })();
 }

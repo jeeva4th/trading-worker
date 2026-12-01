@@ -12,6 +12,17 @@ export interface StructuredLogEntry {
   meta?: Record<string, unknown>;
 }
 
+export interface PersistMirror {
+  onWriteJson(filePath: string, serialized: string): void;
+  onAppendLine(filePath: string, line: string): void;
+}
+
+let activePersistMirror: PersistMirror | null = null;
+
+export function registerPersistMirror(mirror: PersistMirror | null): void {
+  activePersistMirror = mirror;
+}
+
 /**
  * Atomically writes JSON to disk using a PID/timestamped temporary file and rename,
  * keeping a `.bak` copy when possible so partial writes never corrupt state.
@@ -46,6 +57,7 @@ export function writeJsonAtomic(filePath: string, payload: unknown): void {
       }
     }
   }
+  activePersistMirror?.onWriteJson(filePath, serialized);
 }
 
 /**
@@ -75,7 +87,9 @@ export function appendJsonl(filePath: string, record: unknown): void {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.appendFileSync(filePath, `${JSON.stringify(record)}\n`, 'utf-8');
+    const line = `${JSON.stringify(record)}\n`;
+    fs.appendFileSync(filePath, line, 'utf-8');
+    activePersistMirror?.onAppendLine(filePath, line);
   } catch {
     // Never crash trading loop on audit log IO hiccup
   }
