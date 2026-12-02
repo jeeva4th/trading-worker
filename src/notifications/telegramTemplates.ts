@@ -52,7 +52,7 @@ export function fmtDuration(startMs: number, endMs: number): string {
 }
 
 export function directionBadge(side: 'LONG' | 'SHORT'): string {
-  return side === 'LONG' ? '🟢 BUY / LONG' : '🔴 SELL / SHORT';
+  return side === 'LONG' ? '🟢🟩📈 BUY ENTRY / LONG' : '🔴🟥📉 SELL ENTRY / SHORT';
 }
 
 export interface TradeOpenedTemplateInput {
@@ -72,7 +72,9 @@ export interface TradeOpenedTemplateInput {
 export function formatTradeOpenedHtml(p: TradeOpenedTemplateInput): string {
   const pos = p.position;
   const side = pos.side || 'LONG';
-  const header = side === 'LONG' ? '🟢 <b>LONG POSITION OPENED</b>' : '🔴 <b>SHORT POSITION OPENED</b>';
+  const header = side === 'LONG'
+    ? '🟢🟩📈 <b>BUY ENTRY — LONG POSITION OPENED</b>'
+    : '🔴🟥📉 <b>SELL ENTRY — SHORT POSITION OPENED</b>';
   const notional = pos.amount * pos.entryPrice;
   const sl = pos.stopLoss;
   const tp2 = pos.takeProfit;
@@ -167,8 +169,8 @@ export function formatTradeClosedHtml(p: TradeClosedTemplateInput): string {
 
   if (won) {
     const title = isPartial
-      ? `💰 <b>PARTIAL PROFIT BOOKED (${side})</b>`
-      : `🟢 <b>WINNING TRADE CLOSED</b>`;
+      ? `🏆🟢🟩📈 <b>PARTIAL PROFIT BOOKED (${side === 'LONG' ? 'BUY' : 'SELL'})</b>`
+      : `🏆🏅🟢🟩📈 <b>WINNING TRADE CLOSED</b>`;
     return [
       title,
       '',
@@ -192,7 +194,7 @@ export function formatTradeClosedHtml(p: TradeClosedTemplateInput): string {
       `• Gross P&amp;L: <code>${fmtTgUsd(grossPnl, true)}</code>`,
       `• Trading Fees: <code>${fmtTgUsd(fees)}</code>`,
       `• Funding Fees: <code>$0.00</code>`,
-      `• Net P&amp;L: 🟢 <b>${fmtTgUsd(t.pnl, true)}</b>`,
+      `• Net P&amp;L: 🟢🟩📈 <b>${fmtTgUsd(t.pnl, true)}</b> 🏆`,
       `• Return: <code>${t.pnlPercent >= 0 ? '+' : ''}${t.pnlPercent.toFixed(2)}%</code>`,
       `• R-Multiple: <code>${t.rMultiple !== undefined ? `${t.rMultiple >= 0 ? '+' : ''}${t.rMultiple}R` : 'N/A'}</code>`,
       `• Equity After Trade: <code>${fmtTgUsd(p.equityAfter)}</code>`,
@@ -211,13 +213,13 @@ export function formatTradeClosedHtml(p: TradeClosedTemplateInput): string {
       `• Exit Quality: ${escTg(t.rMultiple !== undefined && t.rMultiple >= 1.5 ? 'Strong Capture' : 'Locked Profit')}`,
       '',
       '━━━━━━━━━━━━━━━━━━',
-      '🏆 <b>PROFITABLE TRADE</b>'
+      '🏆🏅 <b>PROFITABLE TRADE</b>'
     ].join('\n');
   }
 
   const title = isPartial
-    ? `📉 <b>PARTIAL LOSS REALIZED (${side})</b>`
-    : `🔴 <b>LOSING TRADE CLOSED</b>`;
+    ? `🩸💔🔴🟥📉 <b>PARTIAL LOSS REALIZED (${side === 'LONG' ? 'BUY' : 'SELL'})</b>`
+    : `🩸💔🔴🟥📉 <b>LOSING TRADE CLOSED</b>`;
   return [
     title,
     '',
@@ -241,7 +243,7 @@ export function formatTradeClosedHtml(p: TradeClosedTemplateInput): string {
     `• Gross P&amp;L: <code>${fmtTgUsd(grossPnl, true)}</code>`,
     `• Trading Fees: <code>${fmtTgUsd(fees)}</code>`,
     `• Funding Fees: <code>$0.00</code>`,
-    `• Net P&amp;L: 🔴 <b>${fmtTgUsd(t.pnl, true)}</b>`,
+    `• Net P&amp;L: 🔴🟥📉 <b>${fmtTgUsd(t.pnl, true)}</b> 🩸`,
     `• Return: <code>${t.pnlPercent.toFixed(2)}%</code>`,
     `• R-Multiple: <code>${t.rMultiple !== undefined ? `${t.rMultiple}R` : 'N/A'}</code>`,
     `• Equity After Trade: <code>${fmtTgUsd(p.equityAfter)}</code>`,
@@ -261,7 +263,7 @@ export function formatTradeClosedHtml(p: TradeClosedTemplateInput): string {
     `• Trade Classification: ${escTg(p.classification || 'Unknown')}`,
     '',
     '━━━━━━━━━━━━━━━━━━',
-    '📉 <b>LOSS RECORDED</b>'
+    '🩸💔 <b>LOSS RECORDED</b>'
   ].join('\n');
 }
 

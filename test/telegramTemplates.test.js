@@ -43,8 +43,8 @@ test('formatTradeOpenedHtml renders institutional LONG and SHORT opened reports 
     reason: 'SSL Sweep + VWAP Reclaim'
   });
 
-  assert.ok(longHtml.includes('LONG POSITION OPENED'));
-  assert.ok(longHtml.includes('🟢 BUY / LONG'));
+  assert.ok(longHtml.includes('BUY ENTRY — LONG POSITION OPENED'));
+  assert.ok(longHtml.includes('🟢🟩📈 BUY ENTRY / LONG'));
   assert.ok(longHtml.includes('$72.68'));
   assert.ok(longHtml.includes('ord_1'));
   assert.ok(longHtml.includes('IST'));
@@ -69,8 +69,8 @@ test('formatTradeOpenedHtml renders institutional LONG and SHORT opened reports 
     availableBalance: 9280,
     marginUsed: 720
   });
-  assert.ok(shortHtml.includes('SHORT POSITION OPENED'));
-  assert.ok(shortHtml.includes('🔴 SELL / SHORT'));
+  assert.ok(shortHtml.includes('SELL ENTRY — SHORT POSITION OPENED'));
+  assert.ok(shortHtml.includes('🔴🟥📉 SELL ENTRY / SHORT'));
 });
 
 test('formatTradeClosedHtml distinguishes winning, losing, and partial exits accurately', () => {
@@ -98,7 +98,7 @@ test('formatTradeClosedHtml distinguishes winning, losing, and partial exits acc
     strategyName: '15-Agent Quant Council',
     equityAfter: 10022.60
   });
-  assert.ok(winHtml.includes('WINNING TRADE CLOSED'));
+  assert.ok(winHtml.includes('🏆🏅🟢🟩📈 <b>WINNING TRADE CLOSED</b>'));
   assert.ok(winHtml.includes('1h'));
   assert.ok(winHtml.includes('+$22.60'));
   assert.ok(winHtml.includes('+1.91R'));
@@ -128,7 +128,7 @@ test('formatTradeClosedHtml distinguishes winning, losing, and partial exits acc
     equityAfter: 9995.90,
     classification: 'NORMAL_STATISTICAL_VARIANCE'
   });
-  assert.ok(lossHtml.includes('LOSING TRADE CLOSED'));
+  assert.ok(lossHtml.includes('🩸💔🔴🟥📉 <b>LOSING TRADE CLOSED</b>'));
   assert.ok(lossHtml.includes('-$4.10'));
   assert.ok(lossHtml.includes('NORMAL_STATISTICAL_VARIANCE'));
 
