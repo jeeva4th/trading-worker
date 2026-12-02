@@ -155,12 +155,46 @@ export class EmaVwapLiquidityStrategy implements Strategy {
       ((bullishLiquiditySweep && (vwapBullishReaction || emaBullishAligned) && currentRsi < 72) ||
        (score >= 75 && currentRsi < 68));
 
-    const isGreatEntry = isBuyTrigger || score >= 75;
-    const entryQuality: SetupDiagnostics['entryQuality'] = score >= 80 || isBuyTrigger
+    // Symmetrical Bearish / SELL scoring
+    const emaBearishAligned = currentFast <= currentSlow || (current.close < currentFast && current.close <= currentMacro * 1.005);
+    const vwapBearishReaction =
+      (current.high >= currentVwap.vwap && current.close <= currentVwap.vwap) ||
+      (current.high >= currentVwap.upper && current.close < currentVwap.upper) ||
+      (current.close <= currentVwap.vwap && distanceToVwapAtr <= 1.25) ||
+      vwapBearishBreak;
+    const activeBearFvg = fvgs.find(z => z.type === 'BEARISH' && !z.mitigated && current.high >= z.low * 0.997 && current.close <= z.high * 1.003) || null;
+    let bearScore = 0;
+    if (emaBearishAligned) bearScore += 20;
+    if (vwapBearishReaction) bearScore += 20;
+    if (bearishLiquiditySweep) bearScore += 25;
+    if (bearishWickConfirmed) bearScore += 15;
+    if (activeBearFvg || structure.bias === 'BEARISH') bearScore += 10;
+    if (rvol >= 1.15) bearScore += 10;
+    bearScore = Math.min(100, bearScore);
+    const bearFactorCount = [emaBearishAligned, vwapBearishReaction, bearishLiquiditySweep, bearishWickConfirmed, Boolean(activeBearFvg), structure.bias === 'BEARISH'].filter(Boolean).length;
+    const isSellTrigger =
+      !isBuyTrigger &&
+      notChasing &&
+      bearFactorCount >= 3 &&
+      bearScore >= minScore &&
+      ((bearishLiquiditySweep && (vwapBearishReaction || emaBearishAligned) && currentRsi > 28) ||
+       (bearScore >= 75 && currentRsi > 32));
+
+    const shortSl = (this.settings.slPercent && this.settings.slPercent > 0)
+      ? anchorPrice * (1 + this.settings.slPercent / 100)
+      : buySideLiquidity + 0.5 * closedAtr;
+    const shortRiskDist = Math.max(closedAtr * 0.5, Math.abs(shortSl - anchorPrice));
+    const shortTp = (this.settings.tpPercent && this.settings.tpPercent > 0)
+      ? anchorPrice * (1 - this.settings.tpPercent / 100)
+      : Math.min(anchorPrice - shortRiskDist * rr, sellSideLiquidity);
+
+    const dominantScore = isSellTrigger ? bearScore : Math.max(score, bearScore);
+    const isGreatEntry = isBuyTrigger || isSellTrigger || dominantScore >= 75;
+    const entryQuality: SetupDiagnostics['entryQuality'] = dominantScore >= 80 || isBuyTrigger || isSellTrigger
       ? 'A+ ENTRY'
-      : score >= 65
+      : dominantScore >= 65
         ? 'HIGH'
-        : score >= 45
+        : dominantScore >= 45
           ? 'WATCH'
           : 'WAIT';
 
@@ -217,6 +251,24 @@ export class EmaVwapLiquidityStrategy implements Strategy {
       };
     }
 
+    // ENTRY TRIGGER (SHORT): Bearish BSL Sweep + VWAP Rejection or high bearish confluence
+    if (isSellTrigger) {
+      return {
+        type: 'SELL',
+        price: current.close,
+        timestamp: current.timestamp,
+        reason: `BSL Sweep @ $${buySideLiquidity.toFixed(2)} + VWAP Rejection ($${currentVwap.vwap.toFixed(2)}) | Confluence ${bearScore}%`,
+        stopLoss: shortSl,
+        takeProfit: shortTp,
+        diagnostics: {
+          ...diagnostics,
+          score: bearScore,
+          suggestedStopLoss: Number(shortSl.toFixed(4)),
+          suggestedTakeProfit: Number(shortTp.toFixed(4))
+        }
+      };
+    }
+
     // EXIT TRIGGER: Buy-side liquidity sweep rejection OR VWAP breakdown + bearish EMA
     if (
       (bearishLiquiditySweep && bearishWickConfirmed) ||
@@ -229,6 +281,8 @@ export class EmaVwapLiquidityStrategy implements Strategy {
         reason: bearishLiquiditySweep
           ? `BSL Sweep Rejection @ $${buySideLiquidity.toFixed(2)}`
           : `Lost VWAP ($${currentVwap.vwap.toFixed(2)}) & Bearish EMA Cross`,
+        stopLoss: shortSl,
+        takeProfit: shortTp,
         diagnostics
       };
     }

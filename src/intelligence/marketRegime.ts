@@ -12,6 +12,22 @@ export type MarketRegimeType =
   | 'CHOP'
   | 'UNFAVORABLE';
 
+export type DetailedMarketRegime =
+  | 'STRONG_BULL_TREND'
+  | 'STRONG_BEAR_TREND'
+  | 'SIDEWAYS'
+  | 'HIGH_VOLATILITY'
+  | 'LOW_VOLATILITY'
+  | 'BREAKOUT'
+  | 'REVERSAL';
+
+export type RegimeStrategyProfile =
+  | 'TREND_PULLBACK'
+  | 'MEAN_REVERSION'
+  | 'BREAKOUT_RETEST'
+  | 'LIQUIDITY_REVERSAL'
+  | 'CAPITAL_PRESERVATION';
+
 export type MarketSessionName =
   | 'ASIA'
   | 'LONDON'
@@ -24,6 +40,9 @@ export type MarketSessionName =
 
 export interface MarketRegimeReport {
   regime: MarketRegimeType;
+  detailedRegime: DetailedMarketRegime;
+  recommendedStrategy: RegimeStrategyProfile;
+  regimeConfidence: number;
   session: MarketSessionName;
   tradeable: boolean;
   adx: number;
@@ -84,6 +103,9 @@ export class MarketIntelligenceEngine {
     if (candles.length < 30) {
       return {
         regime: 'UNFAVORABLE',
+        detailedRegime: 'LOW_VOLATILITY',
+        recommendedStrategy: 'CAPITAL_PRESERVATION',
+        regimeConfidence: 20,
         session,
         tradeable: false,
         adx: 0,
@@ -179,11 +201,72 @@ export class MarketIntelligenceEngine {
       }
     }
 
+    // 7-Class Intelligent Market Regime Classification
+    const ema20List = TechnicalIndicators.getEMA(candles, 20);
+    const ema50List = TechnicalIndicators.getEMA(candles, 50);
+    const ema20 = ema20List.length > 0 ? ema20List[ema20List.length - 1] : latest.close;
+    const prevEma20 = ema20List.length > 1 ? ema20List[ema20List.length - 2] : ema20;
+    const ema50 = ema50List.length > 0 ? ema50List[ema50List.length - 1] : ema20;
+
+    // Detect recent range breakout or reversal
+    const lookback20 = candles.slice(-21, -1);
+    const hi20 = lookback20.length > 0 ? Math.max(...lookback20.map(c => c.high)) : latest.high;
+    const lo20 = lookback20.length > 0 ? Math.min(...lookback20.map(c => c.low)) : latest.low;
+    const prevBb = bbList.length > 2 ? bbList[bbList.length - 3] : bb;
+    const prevBbWidthPct = prevBb && prevBb.middle > 0 ? ((prevBb.upper - prevBb.lower) / prevBb.middle) * 100 : bbWidthPercent;
+    const bbExpanding = bbWidthPercent > prevBbWidthPct * 1.08;
+    const isBreakout = (latest.close > hi20 || latest.close < lo20) && rvol >= 1.2 && bbExpanding && adx < 28;
+
+    const prevCandle = candles[candles.length - 2] || latest;
+    const rsiList = TechnicalIndicators.getRSI(candles, 14);
+    const rsi = rsiList.length > 0 ? rsiList[rsiList.length - 1] : 50;
+    const isReversal =
+      ((macro !== null && latest.close > ema20 && prevCandle.close < prevEma20 && rsi > 45 && rsi < 62 && adx >= 18) ||
+       (macro !== null && latest.close < ema20 && prevCandle.close > prevEma20 && rsi < 55 && rsi > 38 && adx >= 18)) &&
+      ((latest.low < lo20 && latest.close > lo20) || (latest.high > hi20 && latest.close < hi20));
+
+    let detailedRegime: DetailedMarketRegime;
+    let recommendedStrategy: RegimeStrategyProfile;
+    let regimeConfidence = 60;
+
+    if (extremeVolSpike || newsVolatilityRisk || (atrPercentile >= 88 && medianAtr > 0 && atr >= medianAtr * 1.45)) {
+      detailedRegime = 'HIGH_VOLATILITY';
+      recommendedStrategy = blockReasons.length > 0 ? 'CAPITAL_PRESERVATION' : 'LIQUIDITY_REVERSAL';
+      regimeConfidence = Math.min(95, Math.round(65 + (atrPercentile - 70)));
+    } else if (isBreakout) {
+      detailedRegime = 'BREAKOUT';
+      recommendedStrategy = 'BREAKOUT_RETEST';
+      regimeConfidence = Math.min(92, Math.round(62 + rvol * 10));
+    } else if (isReversal) {
+      detailedRegime = 'REVERSAL';
+      recommendedStrategy = 'LIQUIDITY_REVERSAL';
+      regimeConfidence = 74;
+    } else if (adx >= 22 && latest.close > ema20 && ema20 > ema50 && (macro === null || latest.close >= macro)) {
+      detailedRegime = 'STRONG_BULL_TREND';
+      recommendedStrategy = 'TREND_PULLBACK';
+      regimeConfidence = Math.min(95, Math.round(60 + (adx - 20) * 1.4));
+    } else if (adx >= 22 && latest.close < ema20 && ema20 < ema50 && (macro === null || latest.close <= macro)) {
+      detailedRegime = 'STRONG_BEAR_TREND';
+      recommendedStrategy = 'TREND_PULLBACK';
+      regimeConfidence = Math.min(95, Math.round(60 + (adx - 20) * 1.4));
+    } else if (bbWidthPercent < 0.35 || (atrPercentile <= 25 && bbWidthPercent < 0.75)) {
+      detailedRegime = 'LOW_VOLATILITY';
+      recommendedStrategy = 'CAPITAL_PRESERVATION';
+      regimeConfidence = 70;
+    } else {
+      detailedRegime = 'SIDEWAYS';
+      recommendedStrategy = adx < 18 ? 'MEAN_REVERSION' : 'LIQUIDITY_REVERSAL';
+      regimeConfidence = Math.min(85, Math.round(55 + Math.max(0, 22 - adx) * 1.5));
+    }
+
     const tradeable = blockReasons.length === 0;
-    const summary = `${regime} · Session ${session} · ADX ${adx.toFixed(1)} · ATR% ${atrPercent.toFixed(2)}% · RVOL ${rvol.toFixed(2)}x`;
+    const summary = `${detailedRegime} (${regime}) · Session ${session} · ADX ${adx.toFixed(1)} · ATR% ${atrPercent.toFixed(2)}% · RVOL ${rvol.toFixed(2)}x`;
 
     return {
       regime,
+      detailedRegime,
+      recommendedStrategy,
+      regimeConfidence,
       session,
       tradeable,
       adx: Number(adx.toFixed(2)),

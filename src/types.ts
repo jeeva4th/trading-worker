@@ -50,14 +50,14 @@ export interface StrategySettings {
 
 export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   fastEmaPeriod: 9,
-  slowEmaPeriod: 21,
+  slowEmaPeriod: 20,
   macroEmaPeriod: 200,
   liquidityLookback: 20,
   minWickRatio: 0.35,
   riskPerTradePercent: 0.5, // Conservative default: 0.5% equity risk per trade
-  riskRewardRatio: 2.5,
+  riskRewardRatio: 2.2,
   useTrailingStop: true,
-  trailingStopAtrMult: 1.8,
+  trailingStopAtrMult: 2.0,
   tpPercent: 0,
   slPercent: 0,
   rsiPeriod: 14,
@@ -71,18 +71,18 @@ export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   slippageBps: 2, // 0.02% base slippage
   spreadBps: 1, // 0.01% simulated bid-ask spread
   maxDailyLossPercent: 2.0,
-  maxDailyTrades: 1000,
+  maxDailyTrades: 12,
   maxConsecutiveLosses: 3,
-  dailyProfitTargetPercent: 8.0,
-  maxOpenPositions: 6,
-  lossCooldownMinutes: 10,
+  dailyProfitTargetPercent: 6.0,
+  maxOpenPositions: 1,
+  lossCooldownMinutes: 30,
   minRiskRewardRatio: 2.0,
-  minSetupConfidence: 55,
-  maxPortfolioHeatPercent: 4.5,
+  minSetupConfidence: 65,
+  maxPortfolioHeatPercent: 2.0,
   partialTpEnabled: true,
-  partialTpRatio: 0.5,
-  partialTpR: 1.2,
-  breakEvenR: 0.85,
+  partialTpRatio: 0.4,
+  partialTpR: 1.6,
+  breakEvenR: 1.2,
   requireClosedCandle: true
 };
 
@@ -310,6 +310,9 @@ export interface BacktestResult {
   expectancy: number;
   avgWin: number;
   avgLoss: number;
+  maxConsecutiveLosses?: number;
+  byRegime?: Record<string, { trades: number; wins: number; winRate: number; netPnl: number }>;
+  bySession?: Record<string, { trades: number; wins: number; winRate: number; netPnl: number }>;
   totalFeesPaid: number;
   totalSlippageCost: number;
   trades: TradeRecord[];

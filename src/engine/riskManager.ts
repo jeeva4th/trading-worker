@@ -16,13 +16,13 @@ export interface RiskConfig {
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   riskPerTradePercent: 0.5,
   maxDailyLossPercent: 2.0,
-  maxDailyTrades: 1000,
+  maxDailyTrades: 12,
   maxConsecutiveLosses: 3,
-  dailyProfitTargetPercent: 8.0,
-  maxOpenPositions: 6,
-  lossCooldownMinutes: 10,
+  dailyProfitTargetPercent: 6.0,
+  maxOpenPositions: 1,
+  lossCooldownMinutes: 30,
   minRiskRewardRatio: 2.0,
-  maxPortfolioHeatPercent: 4.5,
+  maxPortfolioHeatPercent: 2.0,
   maxPositionAllocationPercent: 25.0
 };
 

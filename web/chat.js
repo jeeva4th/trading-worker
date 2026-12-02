@@ -20,6 +20,8 @@
     const lines = safe.split(/\r?\n/);
     const out = [];
     let inList = false;
+    let inTable = false;
+    let tableHeaderDone = false;
 
     const formatInline = txt =>
       txt
@@ -27,25 +29,46 @@
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
         .replace(/\*([^*]+)\*/g, '<em>$1</em>');
 
+    const closeAll = () => {
+      if (inList) { out.push('</ul>'); inList = false; }
+      if (inTable) { out.push('</tbody></table></div>'); inTable = false; tableHeaderDone = false; }
+    };
+
     for (const raw of lines) {
       const line = raw.trimEnd();
-      if (/^####\s+/.test(line)) {
+      if (/^\|.+\|$/.test(line.trim())) {
         if (inList) { out.push('</ul>'); inList = false; }
+        const cells = line.trim().slice(1, -1).split('|').map(c => c.trim());
+        if (cells.every(c => /^[-:]+$/.test(c))) {
+          tableHeaderDone = true;
+          continue;
+        }
+        if (!inTable) {
+          out.push('<div style="overflow-x:auto;margin:6px 0;"><table style="width:100%;border-collapse:collapse;font-size:12px;"><thead><tr>');
+          out.push(cells.map(c => `<th style="text-align:left;padding:5px 8px;border-bottom:1px solid rgba(148,163,184,0.25);color:#93c5fd;">${formatInline(c)}</th>`).join(''));
+          out.push('</tr></thead><tbody>');
+          inTable = true;
+        } else {
+          out.push('<tr>' + cells.map(c => `<td style="padding:4px 8px;border-bottom:1px solid rgba(148,163,184,0.12);">${formatInline(c)}</td>`).join('') + '</tr>');
+        }
+      } else if (/^####\s+/.test(line)) {
+        closeAll();
         out.push(`<h5 class="chat-h4">${formatInline(line.replace(/^####\s+/, ''))}</h5>`);
       } else if (/^###\s+/.test(line)) {
-        if (inList) { out.push('</ul>'); inList = false; }
+        closeAll();
         out.push(`<h4 class="chat-h3">${formatInline(line.replace(/^###\s+/, ''))}</h4>`);
       } else if (/^[-*]\s+/.test(line)) {
+        if (inTable) { out.push('</tbody></table></div>'); inTable = false; tableHeaderDone = false; }
         if (!inList) { out.push('<ul class="chat-ul">'); inList = true; }
         out.push(`<li>${formatInline(line.replace(/^[-*]\s+/, ''))}</li>`);
       } else if (line.trim() === '') {
-        if (inList) { out.push('</ul>'); inList = false; }
+        closeAll();
       } else {
-        if (inList) { out.push('</ul>'); inList = false; }
+        closeAll();
         out.push(`<p class="chat-p">${formatInline(line)}</p>`);
       }
     }
-    if (inList) out.push('</ul>');
+    closeAll();
     return out.join('');
   }
 
@@ -131,11 +154,16 @@
           <div class="chat-bubble assistant">
             <div class="chat-msg-head">
               <span class="chat-agent-tag">◈ AETHERQUANT AGENT · ${escHtml(engineLabel.toUpperCase())}</span>
-              ${meta?.quickMetrics ? `<span class="chat-verdict-pill ${badgeCls}">${escHtml(meta.quickMetrics.symbol)} ${escHtml(meta.quickMetrics.timeframe)} · ${escHtml(meta.quickMetrics.action)} (${meta.quickMetrics.consensusScore}/100)</span>` : ''}
+              <div style="display:flex;gap:6px;align-items:center;">
+                ${meta?.quickMetrics ? `<span class="chat-verdict-pill ${badgeCls}">${escHtml(meta.quickMetrics.symbol)} ${escHtml(meta.quickMetrics.timeframe)} · ${escHtml(meta.quickMetrics.action === 'HOLD' ? 'WAIT' : meta.quickMetrics.action)} (${meta.quickMetrics.consensusScore}/100)</span>` : ''}
+                <button type="button" class="chip-btn chat-copy-btn" data-msg-idx="${idx}" title="Copy response">📋 Copy</button>
+              </div>
             </div>
+            ${!compact && meta?.quickMetrics?.dataAvailable ? `<div class="mono" style="font-size:11px;padding:6px 8px;margin-bottom:6px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.16);display:flex;gap:12px;flex-wrap:wrap;"><span><b>$${escHtml(meta.quickMetrics.price)}</b> (${escHtml(meta.quickMetrics.exchangeHint || 'Live')})</span><span>Regime: <b>${escHtml(meta.quickMetrics.regime)}</b></span><span>RSI ${meta.quickMetrics.rsi} · ADX ${meta.quickMetrics.adx} · RVOL ${meta.quickMetrics.rvol}x</span><span>VWAP $${escHtml(meta.quickMetrics.vwap)}</span></div>` : ''}
             ${!compact && (meta?.toolsUsed || meta?.thinkingSteps) ? renderToolTraceHtml(meta.toolsUsed, meta.thinkingSteps) : ''}
             ${showPatterns ? renderPatternBadgesHtml(meta.quickMetrics.topPatterns) : ''}
             <div class="chat-md-body">${renderMarkdown(m.content)}</div>
+            ${!compact && meta?.citations?.length ? `<div class="muted mono" style="font-size:10px;margin-top:6px;border-top:1px solid rgba(148,163,184,0.12);padding-top:4px;">Sources: ${meta.citations.map(c => `${escHtml(c.source)} (${escHtml(c.publishedAt.slice(0, 16))})`).join(' · ')}</div>` : ''}
             ${meta?.followUps ? renderFollowUpsHtml(meta.followUps) : ''}
           </div>
         </div>
@@ -239,38 +267,113 @@
     const historyPayload = chatState.messages.slice(-8).map(m => ({ role: m.role, content: m.content }));
     chatState.messages.push({ role: 'user', content: text });
     chatState.loading = true;
+    const streamMsg = { role: 'assistant', content: '', meta: null };
+    chatState.messages.push(streamMsg);
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
+    });
+
     syncAllViews();
 
     try {
-      const res = await fetch('/api/chat/ask', {
+      const res = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: text,
           symbol: ctx.symbol,
           timeframe: ctx.timeframe,
+          sessionId: 'web-session',
           history: historyPayload
         })
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'Agent request failed');
+
+      if (!res.ok || !res.body) {
+        throw new Error('Streaming unavailable');
       }
-      chatState.lastResponse = data;
-      chatState.messages.push({
-        role: 'assistant',
-        content: data.reply || 'No response received.',
-        meta: data
-      });
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const p of parts) {
+          const line = p.trim();
+          if (!line.startsWith('data:')) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === 'tools') {
+            streamMsg.meta = { toolsUsed: ev.toolsUsed, thinkingSteps: ev.thinkingSteps, quickMetrics: ev.quickMetrics };
+            document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
+    });
+
+    syncAllViews();
+          } else if (ev.type === 'chunk') {
+            streamMsg.content += ev.text;
+            document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
+    });
+
+    syncAllViews();
+          } else if (ev.type === 'done') {
+            chatState.lastResponse = ev.response;
+            streamMsg.content = ev.response.reply;
+            streamMsg.meta = ev.response;
+          } else if (ev.type === 'error') {
+            throw new Error(ev.error);
+          }
+        }
+      }
     } catch (err) {
-      chatState.messages.push({
-        role: 'assistant',
-        content: `Error analyzing market: ${err.message}`,
-        meta: null
-      });
+      streamMsg.content = `Error analyzing market: ${err.message}`;
+      streamMsg.meta = null;
     } finally {
       chatState.loading = false;
-      syncAllViews();
+      document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
+    });
+
+    syncAllViews();
     }
   }
 
@@ -343,7 +446,20 @@
     clearBtn?.addEventListener('click', () => {
       chatState.messages = [];
       chatState.lastResponse = null;
-      syncAllViews();
+      document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
+    });
+
+    syncAllViews();
     });
 
     brainToggleBtn?.addEventListener('click', () => {
@@ -376,7 +492,20 @@
     fabBtn?.addEventListener('click', () => {
       chatState.drawerOpen = !chatState.drawerOpen;
       if (drawerEl) drawerEl.classList.toggle('open', chatState.drawerOpen);
-      syncAllViews();
+      document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
+    });
+
+    syncAllViews();
       if (chatState.drawerOpen) drawerInput?.focus();
     });
 
@@ -405,6 +534,19 @@
         const ctx = getActiveContext();
         if (sym) void askAgent(`Analyze ${sym} on ${ctx.timeframe} — patterns, council votes, key levels, and setup`);
       });
+    });
+
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
+      if (!btn) return;
+      const idx = Number(btn.getAttribute('data-msg-idx'));
+      const msg = chatState.messages[idx];
+      if (msg && navigator.clipboard) {
+        navigator.clipboard.writeText(msg.content || '').then(() => {
+          btn.textContent = '✓ Copied';
+          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
+        }).catch(() => {});
+      }
     });
 
     syncAllViews();

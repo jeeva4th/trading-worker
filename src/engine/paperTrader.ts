@@ -24,6 +24,8 @@ import { resolveSymbolCostRates } from './costModel';
 import { ExecutionEngine } from './executionEngine';
 import { runStrategyArena } from './strategyArena';
 import { CouncilDecision, MultiAgentTradingCouncil } from '../agents/tradingCouncil';
+import { TradeIntelligenceEngine } from '../analytics/tradeIntelligence';
+import { ContinuousLearningCoordinator } from '../learning/learningCoordinator';
 import { MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
 import { ConfluenceEntryEngine, MtfContext } from './confluenceEngine';
 
@@ -127,6 +129,8 @@ export class PaperTrader {
   private riskManager: RiskManager;
   private executionEngine: ExecutionEngine;
   private logger: StructuredLogger;
+  private tradeIntelligence: TradeIntelligenceEngine;
+  private learningCoordinator: ContinuousLearningCoordinator;
 
   constructor(
     exchangeId = 'binance',
@@ -140,6 +144,7 @@ export class PaperTrader {
     this.journalPath = path.join(stateDir, 'trade_journal.jsonl');
     this.logger = new StructuredLogger('PaperTrader', stateDir);
     this.executionEngine = new ExecutionEngine(60_000);
+    this.tradeIntelligence = new TradeIntelligenceEngine(stateDir);
 
     const defaultState = this.createDefaultState('XAU/USD', '5m', 'multi_agent_council', 10000, 8000);
     const loaded = this.loadState();
@@ -150,6 +155,7 @@ export class PaperTrader {
           settings: { ...DEFAULT_STRATEGY_SETTINGS, ...(loaded.settings || {}) }
         }
       : defaultState;
+    this.learningCoordinator = new ContinuousLearningCoordinator(stateDir, this.state.settings);
 
     if (!Number.isFinite(this.state.initialBalance) || this.state.initialBalance <= 0) {
       this.state.initialBalance = defaultState.initialBalance;
@@ -390,6 +396,38 @@ export class PaperTrader {
       this.state.rejectedSetups = this.state.rejectedSetups.slice(0, 150);
     }
     appendJsonl(this.journalPath, { kind: 'REJECTION', ...rec });
+  }
+
+  getTradeIntelligence() {
+    return this.tradeIntelligence.analyze();
+  }
+
+  getLearningCenterState() {
+    return this.learningCoordinator.getLearningCenterState();
+  }
+
+  runLearningExperiment(candles: Candle[], symbol: string) {
+    return this.learningCoordinator.runExperiment(candles, symbol, this.state.settings, 'MANUAL');
+  }
+
+  approveChallengerModel(versionId: string) {
+    const res = this.learningCoordinator.approveChallenger(versionId);
+    if (res.ok && res.appliedSettings) {
+      this.state.settings = { ...this.state.settings, ...res.appliedSettings };
+      this.saveState();
+      this.appendLog('INFO', `Deployed Champion ${versionId}: ${res.message}`);
+    }
+    return res;
+  }
+
+  rollbackModelVersion(versionId: string) {
+    const res = this.learningCoordinator.rollbackToVersion(versionId);
+    if (res.ok && res.appliedSettings) {
+      this.state.settings = { ...this.state.settings, ...res.appliedSettings };
+      this.saveState();
+      this.appendLog('WARN', `Rolled back Champion to ${versionId}: ${res.message}`);
+    }
+    return res;
   }
 
   getState(): PaperWorkerState {
@@ -845,6 +883,19 @@ export class PaperTrader {
     this.state.cashBalance += closeRes.cashDelta;
     this.state.trades.unshift(closeRes.trade);
     appendJsonl(this.journalPath, { kind: 'TRADE', ...closeRes.trade });
+    const councilVotes = this.state.lastCouncilDecision?.symbol === pos.symbol ? this.state.lastCouncilDecision.votes : [];
+    this.tradeIntelligence.recordTrade(
+      closeRes.trade,
+      councilVotes,
+      this.state.lastCouncilDecision?.strategyProfile || 'MULTI_AGENT_CONFLUENCE'
+    );
+    this.learningCoordinator.onTradeClosed(
+      closeRes.trade,
+      councilVotes,
+      this.state.lastMarketRegime?.atrPercentile && this.state.lastMarketRegime.atrPercentile >= 80 ? 'EXPANSION' : 'NORMAL',
+      undefined,
+      this.state.settings
+    );
 
     if (closeRes.remainingPosition) {
       this.state.positions[idx] = closeRes.remainingPosition;
@@ -1257,7 +1308,12 @@ export class PaperTrader {
 
     const mtf = await this.fetchMtfContext(sym);
     const council = new MultiAgentTradingCouncil(this.state.settings);
-    const councilDecision = council.evaluate(candles, sym, mtf, macroSnap, true);
+    const councilDecision = council.evaluate(candles, sym, mtf, macroSnap, true, {
+      equity: this.state.equity,
+      availableCash: this.state.cashBalance,
+      openPositions: this.state.positions,
+      riskManager: this.riskManager
+    });
     if (sym === this.state.symbol) {
       this.state.lastCouncilDecision = councilDecision;
     }

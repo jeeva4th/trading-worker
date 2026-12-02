@@ -14,6 +14,8 @@ export interface MarketStructureAnalysis {
   lastSwingLow: number | null;
   swingSequence: Array<'HH' | 'HL' | 'LH' | 'LL'>;
   pivots: SwingPivot[];
+  isConsolidating?: boolean;
+  structureQuality?: number; // 0-100
 }
 
 export interface CandlestickPatternResult {
@@ -36,8 +38,15 @@ export interface SupportResistanceZones {
 export interface LiquiditySweepAnalysis {
   sellSideLiquidity: number;
   buySideLiquidity: number;
+  previousDayHigh: number | null;
+  previousDayLow: number | null;
+  previousWeekHigh: number | null;
+  previousWeekLow: number | null;
   bullishSweep: boolean;
   bearishSweep: boolean;
+  bullishReactionConfirmed: boolean;
+  bearishReactionConfirmed: boolean;
+  sweptLevelLabel: string | null;
   falseBreakoutUp: boolean;
   falseBreakoutDown: boolean;
   lowerWickRatio: number;
@@ -125,13 +134,26 @@ export function analyzeMarketStructure(candles: Candle[], leftBars = 3, rightBar
     swingSequence.push(lastLow.price > prevLow.price ? 'HL' : 'LL');
   }
 
+  // Detect consolidation: mixed HH/LL or LH/HL without a fresh BOS/CHoCH, or tight swing compression
+  const isMixed =
+    (swingSequence.includes('HH') && swingSequence.includes('LL')) ||
+    (swingSequence.includes('LH') && swingSequence.includes('HL'));
+  const isConsolidating = event === 'NONE' && (priorBias === 'NEUTRAL' || isMixed);
+  const structureQuality = event !== 'NONE'
+    ? 85
+    : (priorBias !== 'NEUTRAL' && !isMixed)
+      ? 72
+      : 40;
+
   return {
     bias,
     event,
     lastSwingHigh: lastHigh ? lastHigh.price : null,
     lastSwingLow: lastLow ? lastLow.price : null,
     swingSequence,
-    pivots
+    pivots,
+    isConsolidating,
+    structureQuality
   };
 }
 
@@ -296,7 +318,61 @@ export function computeVolumeProfile(candles: Candle[], bins = 24, valueAreaPct 
 }
 
 /**
- * Evaluates SSL/BSL liquidity sweeps, rejection wicks, and false breakouts.
+ * Computes causal Previous Day High/Low (PDH/PDL) and Previous Week High/Low (PWH/PWL)
+ * from closed bars prior to the current bar's UTC day/week.
+ */
+export function computeSessionHighLowLevels(candles: Candle[]): {
+  previousDayHigh: number | null;
+  previousDayLow: number | null;
+  previousWeekHigh: number | null;
+  previousWeekLow: number | null;
+} {
+  if (candles.length < 2) {
+    return { previousDayHigh: null, previousDayLow: null, previousWeekHigh: null, previousWeekLow: null };
+  }
+  const latestTs = candles[candles.length - 1].timestamp;
+  const currentDay = new Date(latestTs).toISOString().slice(0, 10);
+  const getWeekKey = (ts: number) => {
+    const d = new Date(ts);
+    const utcDay = d.getUTCDay() || 7;
+    const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - utcDay + 1));
+    return monday.toISOString().slice(0, 10);
+  };
+  const currentWeek = getWeekKey(latestTs);
+
+  let prevDayKey: string | null = null;
+  let prevWeekKey: string | null = null;
+  for (let i = candles.length - 2; i >= 0; i--) {
+    const dk = new Date(candles[i].timestamp).toISOString().slice(0, 10);
+    if (!prevDayKey && dk !== currentDay) prevDayKey = dk;
+    const wk = getWeekKey(candles[i].timestamp);
+    if (!prevWeekKey && wk !== currentWeek) prevWeekKey = wk;
+    if (prevDayKey && prevWeekKey) break;
+  }
+
+  let pdh: number | null = null;
+  let pdl: number | null = null;
+  let pwh: number | null = null;
+  let pwl: number | null = null;
+
+  for (let i = 0; i < candles.length - 1; i++) {
+    const c = candles[i];
+    if (prevDayKey && new Date(c.timestamp).toISOString().slice(0, 10) === prevDayKey) {
+      pdh = pdh === null ? c.high : Math.max(pdh, c.high);
+      pdl = pdl === null ? c.low : Math.min(pdl, c.low);
+    }
+    if (prevWeekKey && getWeekKey(c.timestamp) === prevWeekKey) {
+      pwh = pwh === null ? c.high : Math.max(pwh, c.high);
+      pwl = pwl === null ? c.low : Math.min(pwl, c.low);
+    }
+  }
+
+  return { previousDayHigh: pdh, previousDayLow: pdl, previousWeekHigh: pwh, previousWeekLow: pwl };
+}
+
+/**
+ * Evaluates SSL/BSL liquidity sweeps (including PDH/PDL & PWH/PWL), reaction confirmation,
+ * rejection wicks, and false breakouts. Avoids treating every tiny wick as a valid sweep.
  */
 export function detectLiquiditySweeps(candles: Candle[], lookback = 20): LiquiditySweepAnalysis {
   const current = candles[candles.length - 1];
@@ -305,19 +381,78 @@ export function detectLiquiditySweeps(candles: Candle[], lookback = 20): Liquidi
   const sellSideLiquidity = Math.min(...poolWindow.map(c => c.low));
   const buySideLiquidity = Math.max(...poolWindow.map(c => c.high));
 
+  const sessionLevels = computeSessionHighLowLevels(candles);
+
   const range = Math.max(1e-8, current.high - current.low);
+  const prevRange = Math.max(1e-8, prev.high - prev.low);
   const lowerWick = Math.min(current.open, current.close) - current.low;
   const upperWick = current.high - Math.max(current.open, current.close);
   const lowerWickRatio = lowerWick / range;
   const upperWickRatio = upperWick / range;
 
-  const sweptSslCurrent = current.low < sellSideLiquidity && current.close > sellSideLiquidity;
-  const sweptSslPrev = prev.low < sellSideLiquidity && current.close > sellSideLiquidity && current.close > current.open;
-  const bullishSweep = sweptSslCurrent || sweptSslPrev;
+  // Average recent range & volume for reaction confirmation (avoid weak noise wicks)
+  const recentBars = candles.slice(-15, -1);
+  const avgRange = recentBars.length > 0
+    ? recentBars.reduce((s, c) => s + (c.high - c.low), 0) / recentBars.length
+    : range;
+  const avgVol = recentBars.length > 0
+    ? recentBars.reduce((s, c) => s + c.volume, 0) / recentBars.length
+    : current.volume;
+  const hasMeaningfulSize = range >= avgRange * 0.65 || prevRange >= avgRange * 0.65;
+  const hasVolumeSupport = avgVol <= 0 || current.volume >= avgVol * 0.75 || prev.volume >= avgVol * 0.85;
 
-  const sweptBslCurrent = current.high > buySideLiquidity && current.close < buySideLiquidity;
-  const sweptBslPrev = prev.high > buySideLiquidity && current.close < buySideLiquidity && current.close < current.open;
-  const bearishSweep = sweptBslCurrent || sweptBslPrev;
+  const sslTargets: Array<{ level: number; label: string }> = [{ level: sellSideLiquidity, label: 'SSL' }];
+  if (sessionLevels.previousDayLow !== null) sslTargets.push({ level: sessionLevels.previousDayLow, label: 'PDL' });
+  if (sessionLevels.previousWeekLow !== null) sslTargets.push({ level: sessionLevels.previousWeekLow, label: 'PWL' });
+
+  const bslTargets: Array<{ level: number; label: string }> = [{ level: buySideLiquidity, label: 'BSL' }];
+  if (sessionLevels.previousDayHigh !== null) bslTargets.push({ level: sessionLevels.previousDayHigh, label: 'PDH' });
+  if (sessionLevels.previousWeekHigh !== null) bslTargets.push({ level: sessionLevels.previousWeekHigh, label: 'PWH' });
+
+  let sweptLevelLabel: string | null = null;
+  let sweptSslCurrent = false;
+  let sweptSslPrev = false;
+  for (const t of sslTargets) {
+    if (current.low < t.level && current.close > t.level) {
+      sweptSslCurrent = true;
+      sweptLevelLabel = t.label;
+      break;
+    }
+    if (prev.low < t.level && current.close > t.level && current.close > current.open) {
+      sweptSslPrev = true;
+      sweptLevelLabel = t.label;
+      break;
+    }
+  }
+
+  let sweptBslCurrent = false;
+  let sweptBslPrev = false;
+  for (const t of bslTargets) {
+    if (current.high > t.level && current.close < t.level) {
+      sweptBslCurrent = true;
+      sweptLevelLabel = sweptLevelLabel || t.label;
+      break;
+    }
+    if (prev.high > t.level && current.close < t.level && current.close < current.open) {
+      sweptBslPrev = true;
+      sweptLevelLabel = sweptLevelLabel || t.label;
+      break;
+    }
+  }
+
+  // Meaningful reaction confirmation:
+  // Either a strong lower/upper wick rejection (>= 0.35) closing back inside with volume/size,
+  // OR a 2-bar sweep-and-displace closing strongly in reversal direction above/below prior bar.
+  const bullishReactionConfirmed =
+    (sweptSslCurrent && lowerWickRatio >= 0.32 && current.close >= current.open - range * 0.15 && hasMeaningfulSize && hasVolumeSupport) ||
+    (sweptSslPrev && current.close > prev.high && current.close > current.open && hasVolumeSupport);
+
+  const bearishReactionConfirmed =
+    (sweptBslCurrent && upperWickRatio >= 0.32 && current.close <= current.open + range * 0.15 && hasMeaningfulSize && hasVolumeSupport) ||
+    (sweptBslPrev && current.close < prev.low && current.close < current.open && hasVolumeSupport);
+
+  const bullishSweep = bullishReactionConfirmed || sweptSslCurrent || sweptSslPrev;
+  const bearishSweep = bearishReactionConfirmed || sweptBslCurrent || sweptBslPrev;
 
   // False breakout up: wicked above resistance/BSL and closed back below with notable upper wick
   const falseBreakoutUp = current.high > buySideLiquidity && current.close <= buySideLiquidity && upperWickRatio >= 0.3;
@@ -327,8 +462,15 @@ export function detectLiquiditySweeps(candles: Candle[], lookback = 20): Liquidi
   return {
     sellSideLiquidity,
     buySideLiquidity,
+    previousDayHigh: sessionLevels.previousDayHigh,
+    previousDayLow: sessionLevels.previousDayLow,
+    previousWeekHigh: sessionLevels.previousWeekHigh,
+    previousWeekLow: sessionLevels.previousWeekLow,
     bullishSweep,
     bearishSweep,
+    bullishReactionConfirmed,
+    bearishReactionConfirmed,
+    sweptLevelLabel,
     falseBreakoutUp,
     falseBreakoutDown,
     lowerWickRatio,

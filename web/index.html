@@ -122,7 +122,7 @@
           </div>
 
           <select id="strategy-select" class="glass-select">
-            <option value="multi_agent_council" selected>Multi-Agent Quant Council (5 Agents · 6 Models)</option>
+            <option value="multi_agent_council" selected>Multi-Agent Quant Council (6 Specialized Agents)</option>
             <option value="alpha_quant">Alpha Quant Pro (Long/Short + Supertrend)</option>
             <option value="ema_vwap_liquidity">EMA VWAP Liquidity Model</option>
             <option value="ensemble">Multi-Model Quant Ensemble (RVOL)</option>
@@ -1049,7 +1049,7 @@
         <div class="qo-live-strip mono">
           <span class="qo-live-badge">● LIVE FEED</span>
           <div class="qo-live-items" id="brain-live-feed-strip">
-            <span class="muted">Syncing 5-agent council verdicts &amp; multi-asset guard telemetry...</span>
+            <span class="muted">Syncing 6-agent intelligence verdicts &amp; multi-asset risk guards...</span>
           </div>
         </div>
 
@@ -1309,6 +1309,36 @@
             </div>
           </div>
         </div>
+        <!-- ROW 5: AI LEARNING CENTER (Continuous Self-Improvement & Champion vs Challenger) -->
+        <div class="qo-panel" style="margin-top:12px;" data-collapse-id="brain-learning-center">
+          <div class="qo-panel-head" style="flex-wrap:wrap;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="qo-title">♦ AI LEARNING CENTER · CONTINUOUS SELF-IMPROVEMENT</span>
+              <span class="qo-tag mono" id="lc-loop-stage">OBSERVING · 0 Trades</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="qo-meta mono" id="lc-schedule-line">Next: 20-Review · 50-Deep · 100-Opt · 200-WF</span>
+              <button type="button" class="chip-btn" id="btn-lc-run-experiment">⚡ Run Walk-Forward Experiment</button>
+            </div>
+          </div>
+          <div class="collapsible-body">
+            <div id="lc-agents-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-bottom:10px;"></div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;">
+              <div style="border:1px solid rgba(148,163,184,0.14);border-radius:8px;padding:10px;">
+                <div class="qo-insp-log-title" style="margin-bottom:6px;">CHAMPION VS CHALLENGER (UNSEEN OOS)</div>
+                <div id="lc-champion-challenger" class="mono"></div>
+              </div>
+              <div style="border:1px solid rgba(148,163,184,0.14);border-radius:8px;padding:10px;">
+                <div class="qo-insp-log-title" style="margin-bottom:6px;">DISCOVERED PATTERNS &amp; RECENT MISTAKES</div>
+                <div id="lc-mistakes-patterns" class="qo-scan-log mono"></div>
+              </div>
+              <div style="border:1px solid rgba(148,163,184,0.14);border-radius:8px;padding:10px;">
+                <div class="qo-insp-log-title" style="margin-bottom:6px;">FINE-TUNING HISTORY &amp; ROLLBACK</div>
+                <div id="lc-experiments-list" class="qo-scan-log mono"></div>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- VIEW 7: TRADINGVIEW PRO SUPERCHART -->
@@ -1533,6 +1563,7 @@
   <div id="toast-container" class="toast-container"></div>
 
   <script src="/brain.js?v=13"></script>
+  <script src="/learning.js?v=1"></script>
   <script src="/shell.js?v=1"></script>
   <script src="/chat.js?v=3"></script>
   <script src="/app.js?v=25"></script>

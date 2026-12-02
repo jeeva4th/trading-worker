@@ -1911,7 +1911,9 @@
 
     setText('brain-hero-badge', (data.symbol || 'AQ').replace(/[^A-Z0-9]/g, '').slice(0, 3));
     setText('brain-focus-sym', `${data.symbol} · ${data.timeframe}`);
-    setText('brain-regime-pill', data.regime || 'SCANNING');
+    const regDetail = council.regime?.detailedRegime || data.regime || 'SCANNING';
+    const stratProf = council.strategyProfile ? ` · ${council.strategyProfile}` : '';
+    setText('brain-regime-pill', `${regDetail}${stratProf}`);
     const macroReg = data.macro?.overallRegime || 'NEUTRAL';
     const macroEl = document.getElementById('brain-macro-pill');
     if (macroEl) {
@@ -2022,7 +2024,7 @@
         ? [`<div class="qo-log-row"><span class="qo-log-tag link">MODELS</span><span>${models.map(m => `${m.id.replace('_liquidity', '')}:${m.vote}`).join(' · ')}</span></div>`]
         : [];
       const scoreLine = [`<div class="qo-log-row"><span class="qo-log-tag score">SCORE</span><span>${vp.score ?? 50} · ${vp.verdict || 'RISKY'} · Kalman z=${council.kalmanZScore ?? 0}</span></div>`];
-      councilEl.innerHTML = [...agentLines, ...modelLine, ...scoreLine].join('') || '<div class="muted">Warming up 5-agent council...</div>';
+      councilEl.innerHTML = [...agentLines, ...modelLine, ...scoreLine].join('') || '<div class="muted">Warming up 6-agent intelligence council...</div>';
     }
 
     const traceEl = document.getElementById('brain-decision-trace');
@@ -2040,7 +2042,7 @@
 
     // Operator Map Inspector stats
     const aligned = (council.votes || []).filter(v => v.vote !== 'HOLD' && !v.veto).length;
-    setText('brain-op-aligned', `${aligned} / ${(council.votes || []).length || 5}`);
+    setText('brain-op-aligned', `${aligned} / ${(council.votes || []).length || 6}`);
     setText('brain-op-models', `${(council.modelBreakdown || []).length || 6} / 6`);
     setText('brain-op-clusters', '3');
     setText('brain-op-z', `${Number(council.kalmanZScore || 0).toFixed(2)}`);

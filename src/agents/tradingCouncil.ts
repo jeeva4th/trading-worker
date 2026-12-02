@@ -1,18 +1,14 @@
-import { ConfluenceEntryEngine, MtfContext } from '../engine/confluenceEngine';
+import { MtfContext } from '../engine/confluenceEngine';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
-import { TechnicalIndicators } from '../indicators';
-import { MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
+import { RiskManager } from '../engine/riskManager';
+import { buildSharedMarketContext, SharedMarketContext } from '../intelligence/marketContext';
+import { MarketIntelligenceEngine, MarketRegimeReport, RegimeStrategyProfile } from '../intelligence/marketRegime';
 import { MacroNewsSnapshot } from '../news';
-import { AdaptiveRegimeStrategy } from '../strategies/adaptiveRegimeStrategy';
-import { AlphaQuantStrategy } from '../strategies/alphaTrendStrategy';
-import { EmaVwapLiquidityStrategy } from '../strategies/emaVwapLiquidityStrategy';
-import { QuantEnsembleStrategy } from '../strategies/ensembleStrategy';
-import { MeanReversionStrategy } from '../strategies/meanReversion';
-import { TrendFollowingStrategy } from '../strategies/trendFollowing';
 import {
   Candle,
   CouncilAgentVote,
   DEFAULT_STRATEGY_SETTINGS,
+  Position,
   SetupDiagnostics,
   SignalType,
   Strategy,
@@ -20,18 +16,27 @@ import {
   TradeSignal
 } from '../types';
 
+export interface CouncilRiskContext {
+  equity: number;
+  availableCash: number;
+  openPositions: Position[];
+  riskManager?: RiskManager;
+}
+
 export interface CouncilDecision {
   symbol: string;
   action: SignalType;
   consensusScore: number;
   verdict: 'CLEAN' | 'OK' | 'RISKY' | 'DANGER';
-  riskMultiplier: number; // 0.75 (cautious) to 1.35 (high-conviction A+ unanimous)
+  riskMultiplier: number;
+  strategyProfile: RegimeStrategyProfile;
   regime: MarketRegimeReport;
   votes: CouncilAgentVote[];
   vetoReasons: string[];
   modelBreakdown: Array<{ id: string; vote: SignalType; weight: number; reason: string }>;
   kalmanZScore: number;
   kalmanFairPrice: number;
+  suggestedPositionSize?: number;
   signal: TradeSignal;
   summary: string;
 }
@@ -68,46 +73,19 @@ function computeCausalKalmanEdge(candles: Candle[]) {
 }
 
 /**
- * 5-Agent Collaborative Quant Council:
- * 1. Regime & Macro Sentinel  - classifies trend/range/chop/shock & sets dynamic agent weights
- * 2. Smart-Money Structure    - evaluates BOS/CHoCH, Liquidity Sweeps, FVG, VWAP, S/R, Volume Profile
- * 3. Multi-Model Alpha        - runs all 6 uncorrelated strategy models with regime-weighted voting
- * 4. Kalman Flow & Momentum   - Kalman fair-value z-score + MACD slope + RVOL + RSI check
- * 5. Risk & Execution Critic  - devil's advocate: cost-to-risk, inter-agent conflict, R:R, and conviction sizing
+ * 6-Agent Algorithmic Trading Intelligence Council:
+ * 1. Market Structure Analyst    - HH/HL, LH/LL, BOS, CHoCH, consolidation, HTF trend
+ * 2. Liquidity Intelligence      - SSL/BSL pools, PDH/PDL, PWH/PWL, sweep + reaction confirmation
+ * 3. Technical Analyst           - VWAP, EMA 9/20/50/200, RSI, MACD, ATR, Volume, S/R, FVG, Volume Profile
+ * 4. Price Action & Entry Spec.  - Candle anatomy, rejection, breakout & retest, false breakout, SL/TP
+ * 5. Risk Management Specialist  - Hard VETO authority, 0.5% risk, 2% max daily loss, >=1:2 R:R, max 1 pos
+ * 6. Strategy Director           - Central intelligence: regime routing, conflict resolution, BUY/SELL/WAIT
  */
 export class MultiAgentTradingCouncil {
   private settings: StrategySettings;
-  private alphaModel: AlphaQuantStrategy;
-  private liqModel: EmaVwapLiquidityStrategy;
-  private ensembleModel: QuantEnsembleStrategy;
-  private adaptiveModel: AdaptiveRegimeStrategy;
-  private trendModel: TrendFollowingStrategy;
-  private reversionModel: MeanReversionStrategy;
 
   constructor(settings: Partial<StrategySettings> = {}) {
     this.settings = { ...DEFAULT_STRATEGY_SETTINGS, ...settings };
-    this.alphaModel = new AlphaQuantStrategy(this.settings);
-    this.liqModel = new EmaVwapLiquidityStrategy(this.settings);
-    this.ensembleModel = new QuantEnsembleStrategy(this.settings);
-    this.adaptiveModel = new AdaptiveRegimeStrategy(
-      14,
-      this.settings.macroEmaPeriod,
-      this.settings.fastEmaPeriod,
-      this.settings.slowEmaPeriod,
-      this.settings.requireClosedCandle !== false
-    );
-    this.trendModel = new TrendFollowingStrategy(
-      this.settings.fastEmaPeriod,
-      this.settings.slowEmaPeriod,
-      14,
-      this.settings.requireClosedCandle !== false
-    );
-    this.reversionModel = new MeanReversionStrategy(
-      this.settings.bbPeriod,
-      this.settings.bbStdDev,
-      14,
-      this.settings.requireClosedCandle !== false
-    );
   }
 
   evaluate(
@@ -115,26 +93,23 @@ export class MultiAgentTradingCouncil {
     symbol = 'ASSET',
     mtf?: MtfContext | null,
     newsSnapshot?: MacroNewsSnapshot | null,
-    enforceSessionHours = false
+    enforceSessionHours = false,
+    riskContext?: CouncilRiskContext
   ): CouncilDecision {
-    const evalCandles = this.settings.requireClosedCandle !== false && candles.length > 50
-      ? candles.slice(0, -1)
-      : candles;
-    const current = evalCandles[evalCandles.length - 1] || candles[candles.length - 1];
-
-    const regime = MarketIntelligenceEngine.analyze(evalCandles, symbol, {
+    const ctx = buildSharedMarketContext(candles, symbol, this.settings, newsSnapshot, enforceSessionHours);
+    const fallbackRegime = ctx?.regime ?? MarketIntelligenceEngine.analyze(candles, symbol, {
       adxPeriod: this.settings.adxPeriod,
       macroEmaPeriod: this.settings.macroEmaPeriod,
-      minRvol: 0.25,
       enforceSessionHours,
       newsSnapshot
     });
 
-    if (evalCandles.length < 48) {
+    if (!ctx || ctx.evalCandles.length < 48) {
+      const last = candles[candles.length - 1];
       const holdSig: TradeSignal = {
         type: 'HOLD',
-        price: current?.close ?? 0,
-        timestamp: current?.timestamp ?? Date.now(),
+        price: last?.close ?? 0,
+        timestamp: last?.timestamp ?? Date.now(),
         reason: 'Council warming up (need 48+ closed bars)'
       };
       return {
@@ -143,324 +118,439 @@ export class MultiAgentTradingCouncil {
         consensusScore: 0,
         verdict: 'DANGER',
         riskMultiplier: 0,
-        regime,
+        strategyProfile: 'CAPITAL_PRESERVATION',
+        regime: fallbackRegime,
         votes: [],
         vetoReasons: ['Insufficient closed candle history'],
         modelBreakdown: [],
         kalmanZScore: 0,
-        kalmanFairPrice: current?.close ?? 0,
+        kalmanFairPrice: last?.close ?? 0,
         signal: holdSig,
         summary: 'Council warming up'
       };
     }
 
-    // --- AGENT 1: Regime & Macro Sentinel ---
-    const emaMacro = TechnicalIndicators.getEMA(evalCandles, this.settings.macroEmaPeriod);
-    const macroVal = emaMacro.length > 0 ? emaMacro[emaMacro.length - 1] : null;
-    let regimeVote: SignalType = 'HOLD';
-    let regimeConf = 50;
-    let regimeReason = regime.summary;
-    const regimeVeto = !regime.tradeable;
+    const { current, prev, atr, regime, structure, sweeps, sr, activeBullFvg, activeBearFvg, volumeProfile, candlestick } = ctx;
+    const kalman = computeCausalKalmanEdge(ctx.evalCandles.slice(-60));
+    const strategyProfile = regime.recommendedStrategy;
 
-    if (regimeVeto) {
-      regimeConf = 15;
-      regimeReason = `VETO: ${regime.blockReasons[0] || regime.regime}`;
-    } else if (regime.regime === 'TRENDING_BULL' && (!mtf || mtf.bias !== 'BEARISH')) {
-      regimeVote = 'BUY';
-      regimeConf = Math.min(92, Math.round(62 + Math.min(30, (regime.adx - 20) * 1.4)));
-      regimeReason = `Bullish Trend Regime (ADX ${regime.adx}, above macro anchor, RVOL ${regime.rvol}x)`;
-    } else if (regime.regime === 'TRENDING_BEAR' && (!mtf || mtf.bias !== 'BULLISH')) {
-      regimeVote = 'SELL';
-      regimeConf = Math.min(92, Math.round(62 + Math.min(30, (regime.adx - 20) * 1.4)));
-      regimeReason = `Bearish Trend Regime (ADX ${regime.adx}, below macro anchor, RVOL ${regime.rvol}x)`;
-    } else {
-      regimeVote = 'HOLD';
-      regimeConf = 55;
-      regimeReason = `${regime.regime} regime — deferring direction to Structure & Kalman agents`;
+    // =========================================================================
+    // AGENT 1 — MARKET STRUCTURE ANALYST
+    // =========================================================================
+    const htfBull = !mtf || mtf.bias === 'BULLISH' || mtf.bias === 'NEUTRAL';
+    const htfBear = !mtf || mtf.bias === 'BEARISH' || mtf.bias === 'NEUTRAL';
+    const seqStr = structure.swingSequence.join('/') || 'NEUTRAL';
+
+    let structVote: SignalType = 'HOLD';
+    let structConf = 45;
+    let structReason = `Consolidation/Ranging (${seqStr}, HTF ${mtf?.bias || 'Single-TF'})`;
+
+    if (structure.event === 'BOS_BULL' || structure.event === 'CHOCH_BULL') {
+      structVote = htfBull ? 'BUY' : 'HOLD';
+      structConf = htfBull ? 86 : 40;
+      structReason = htfBull
+        ? `${structure.event} confirmed (${seqStr}), aligned with HTF ${mtf?.bias || 'trend'}`
+        : `${structure.event} blocked by HTF BEARISH trend`;
+    } else if (structure.event === 'BOS_BEAR' || structure.event === 'CHOCH_BEAR') {
+      structVote = htfBear ? 'SELL' : 'HOLD';
+      structConf = htfBear ? 86 : 40;
+      structReason = htfBear
+        ? `${structure.event} confirmed (${seqStr}), aligned with HTF ${mtf?.bias || 'trend'}`
+        : `${structure.event} blocked by HTF BULLISH trend`;
+    } else if (!structure.isConsolidating && structure.bias === 'BULLISH' && htfBull) {
+      structVote = 'BUY';
+      structConf = 72;
+      structReason = `Bullish structure (${seqStr}), HTF ${mtf?.bias || 'aligned'}`;
+    } else if (!structure.isConsolidating && structure.bias === 'BEARISH' && htfBear) {
+      structVote = 'SELL';
+      structConf = 72;
+      structReason = `Bearish structure (${seqStr}), HTF ${mtf?.bias || 'aligned'}`;
     }
 
     const agent1: CouncilAgentVote = {
-      agent: 'Regime Sentinel',
-      role: 'Macro & Regime Filter',
-      vote: regimeVote,
-      confidence: regimeConf,
-      weight: 0.15,
-      reason: regimeReason,
-      veto: regimeVeto
-    };
-
-    // --- AGENT 2: Smart-Money & Liquidity Structure ---
-    const confluence = ConfluenceEntryEngine.evaluate(candles, symbol, this.settings, mtf, regime);
-    const diag = confluence.signal.diagnostics;
-    const structHasEdge =
-      confluence.redFlags.length === 0 &&
-      confluence.confidenceScore >= 42 &&
-      confluence.scoreMargin >= 8;
-    const structVote: SignalType = confluence.signal.type !== 'HOLD'
-      ? confluence.signal.type
-      : structHasEdge
-        ? confluence.dominantSide
-        : 'HOLD';
-    const structConf = confluence.confidenceScore;
-    const agent2: CouncilAgentVote = {
-      agent: 'Structure & Liquidity',
-      role: 'SMC / VWAP / FVG / S&R',
+      agent: 'Market Structure Analyst',
+      role: 'HH/HL · BOS/CHoCH · HTF Trend',
       vote: structVote,
       confidence: structConf,
-      weight: regime.regime === 'RANGING' ? 0.35 : 0.30,
-      reason: structVote === 'HOLD'
-        ? (confluence.rejectionReasons[0] || `Structure HOLD (${structConf}/100)`)
-        : `${confluence.verdict} ${structVote} (${structConf}/100) [${diag?.structureState || 'BOS'}]`,
-      veto: confluence.redFlags.length > 0
+      weight: strategyProfile === 'TREND_PULLBACK' || strategyProfile === 'BREAKOUT_RETEST' ? 0.25 : 0.18,
+      reason: structReason
     };
 
-    // --- AGENT 3: Multi-Model Alpha Council (6 uncorrelated strategies) ---
-    const isTrending = regime.regime === 'TRENDING_BULL' || regime.regime === 'TRENDING_BEAR';
-    const modelWeights = isTrending
-      ? { alpha: 0.30, liq: 0.22, adaptive: 0.20, ensemble: 0.18, trend: 0.10, reversion: 0.00 }
-      : { alpha: 0.22, liq: 0.28, adaptive: 0.14, ensemble: 0.08, trend: 0.00, reversion: 0.28 };
+    // =========================================================================
+    // AGENT 2 — LIQUIDITY INTELLIGENCE
+    // =========================================================================
+    let liqVote: SignalType = 'HOLD';
+    let liqConf = 45;
+    let liqReason = `No confirmed sweep (SSL ${sweeps.sellSideLiquidity.toFixed(2)}, BSL ${sweeps.buySideLiquidity.toFixed(2)})`;
 
-    const modelSignals = [
-      { id: 'alpha_quant', sig: this.alphaModel.analyze(candles), weight: modelWeights.alpha },
-      { id: 'ema_vwap_liquidity', sig: this.liqModel.analyze(candles), weight: modelWeights.liq },
-      { id: 'adaptive', sig: this.adaptiveModel.analyze(candles), weight: modelWeights.adaptive },
-      { id: 'ensemble', sig: this.ensembleModel.analyze(candles), weight: modelWeights.ensemble },
-      { id: 'trend', sig: this.trendModel.analyze(candles), weight: modelWeights.trend },
-      { id: 'reversion', sig: this.reversionModel.analyze(candles), weight: modelWeights.reversion }
-    ];
-
-    let buyWeight = 0;
-    let sellWeight = 0;
-    for (const m of modelSignals) {
-      if (m.sig.type === 'BUY') buyWeight += m.weight;
-      else if (m.sig.type === 'SELL') sellWeight += m.weight;
+    if (sweeps.bullishReactionConfirmed && !sweeps.bearishReactionConfirmed) {
+      liqVote = 'BUY';
+      liqConf = sweeps.sweptLevelLabel === 'PDL' || sweeps.sweptLevelLabel === 'PWL' ? 90 : 82;
+      liqReason = `Confirmed ${sweeps.sweptLevelLabel || 'SSL'} liquidity sweep + bullish reaction`;
+    } else if (sweeps.bearishReactionConfirmed && !sweeps.bullishReactionConfirmed) {
+      liqVote = 'SELL';
+      liqConf = sweeps.sweptLevelLabel === 'PDH' || sweeps.sweptLevelLabel === 'PWH' ? 90 : 82;
+      liqReason = `Confirmed ${sweeps.sweptLevelLabel || 'BSL'} liquidity sweep + bearish reaction`;
+    } else if (sweeps.bullishSweep || sweeps.bearishSweep) {
+      liqVote = 'HOLD';
+      liqConf = 42;
+      liqReason = `Weak wick near ${sweeps.sweptLevelLabel || 'liquidity'} — awaiting meaningful reaction`;
     }
 
-    const modelConflict = buyWeight >= 0.22 && sellWeight >= 0.22 && Math.abs(buyWeight - sellWeight) < 0.18;
-    let alphaVote: SignalType = 'HOLD';
-    let alphaConf = 45;
-    let alphaReason = 'Alpha models neutral';
+    const agent2: CouncilAgentVote = {
+      agent: 'Liquidity Intelligence',
+      role: 'SSL/BSL · PDH/PDL · PWH/PWL Sweeps',
+      vote: liqVote,
+      confidence: liqConf,
+      weight: strategyProfile === 'LIQUIDITY_REVERSAL' || strategyProfile === 'MEAN_REVERSION' ? 0.28 : 0.20,
+      reason: liqReason
+    };
 
-    if (modelConflict) {
-      alphaVote = 'HOLD';
-      alphaConf = 30;
-      alphaReason = `Model conflict: ${(buyWeight * 100).toFixed(0)}% BUY vs ${(sellWeight * 100).toFixed(0)}% SELL`;
-    } else if (buyWeight >= 0.16 && buyWeight > sellWeight) {
-      alphaVote = 'BUY';
-      alphaConf = Math.min(96, Math.round(56 + buyWeight * 55));
-      const backers = modelSignals.filter(m => m.sig.type === 'BUY' && m.weight > 0).map(m => m.id);
-      alphaReason = `Alpha Consensus BUY (${(buyWeight * 100).toFixed(0)}% weight: ${backers.join(', ')})`;
-    } else if (sellWeight >= 0.16 && sellWeight > buyWeight) {
-      alphaVote = 'SELL';
-      alphaConf = Math.min(96, Math.round(56 + sellWeight * 55));
-      const backers = modelSignals.filter(m => m.sig.type === 'SELL' && m.weight > 0).map(m => m.id);
-      alphaReason = `Alpha Consensus SELL (${(sellWeight * 100).toFixed(0)}% weight: ${backers.join(', ')})`;
+    // =========================================================================
+    // AGENT 3 — TECHNICAL ANALYST (Regime-weighted, avoids indicator overload)
+    // =========================================================================
+    const { ema9, ema20, ema50, ema200, vwap, rsi, macd, prevMacd, rvol, hasVolFeed } = ctx;
+    const macdHist = macd?.histogram ?? 0;
+    const prevMacdHist = prevMacd?.histogram ?? 0;
+    const macdRising = macdHist > prevMacdHist;
+    const macdFalling = macdHist < prevMacdHist;
+
+    const emaStackBull = ema9 > ema20 && ema20 > ema50 && (ema200 === null || current.close >= ema200 * 0.996);
+    const emaStackBear = ema9 < ema20 && ema20 < ema50 && (ema200 === null || current.close <= ema200 * 1.004);
+    const vwapBull = current.close >= vwap && Math.abs(current.close - vwap) <= atr * 1.8;
+    const vwapBear = current.close <= vwap && Math.abs(current.close - vwap) <= atr * 1.8;
+    const vpBull = Boolean(volumeProfile && current.close >= volumeProfile.val && current.close >= volumeProfile.poc * 0.998);
+    const vpBear = Boolean(volumeProfile && current.close <= volumeProfile.vah && current.close <= volumeProfile.poc * 1.002);
+    const volOk = !hasVolFeed || rvol >= 0.75;
+
+    let techBullPts = 0;
+    let techBearPts = 0;
+    if (emaStackBull) techBullPts += 28;
+    if (emaStackBear) techBearPts += 28;
+    if (vwapBull) techBullPts += 20;
+    if (vwapBear) techBearPts += 20;
+    if (macdRising && rsi >= 42 && rsi <= 68) techBullPts += 18;
+    if (macdFalling && rsi <= 58 && rsi >= 32) techBearPts += 18;
+    if (activeBullFvg || vpBull) techBullPts += 18;
+    if (activeBearFvg || vpBear) techBearPts += 18;
+    if (volOk && rvol >= 1.0) {
+      if (current.close >= current.open) techBullPts += 16;
+      else techBearPts += 16;
+    }
+
+    let techVote: SignalType = 'HOLD';
+    let techConf = 48;
+    let techReason = `Technicals neutral (RSI ${rsi.toFixed(1)}, RVOL ${rvol.toFixed(2)}x, VWAP ${vwap.toFixed(2)})`;
+
+    if (techBullPts >= 58 && techBullPts - techBearPts >= 20 && volOk) {
+      techVote = 'BUY';
+      techConf = Math.min(94, techBullPts);
+      techReason = `Bullish Confluence (${techBullPts}pts): ${emaStackBull ? 'EMA9>20>50 ' : ''}${vwapBull ? 'VWAP+ ' : ''}${activeBullFvg ? 'FVG ' : ''}RSI ${rsi.toFixed(0)} RVOL ${rvol.toFixed(2)}x`;
+    } else if (techBearPts >= 58 && techBearPts - techBullPts >= 20 && volOk) {
+      techVote = 'SELL';
+      techConf = Math.min(94, techBearPts);
+      techReason = `Bearish Confluence (${techBearPts}pts): ${emaStackBear ? 'EMA9<20<50 ' : ''}${vwapBear ? 'VWAP- ' : ''}${activeBearFvg ? 'FVG ' : ''}RSI ${rsi.toFixed(0)} RVOL ${rvol.toFixed(2)}x`;
     }
 
     const agent3: CouncilAgentVote = {
-      agent: 'Multi-Model Alpha',
-      role: '6-Strategy Consensus',
-      vote: alphaVote,
-      confidence: alphaConf,
-      weight: isTrending ? 0.35 : 0.25,
-      reason: alphaReason
+      agent: 'Technical Analyst',
+      role: 'VWAP · EMAs · FVG · Volume Profile',
+      vote: techVote,
+      confidence: techConf,
+      weight: 0.22,
+      reason: techReason
     };
 
-    // --- AGENT 4: Kalman Fair-Value & Order-Flow Agent ---
-    const kalman = computeCausalKalmanEdge(evalCandles.slice(-60));
-    const macdList = TechnicalIndicators.getMACD(evalCandles, 12, 26, 9);
-    const rsiList = TechnicalIndicators.getRSI(evalCandles, this.settings.rsiPeriod || 14);
-    const atrList = TechnicalIndicators.getATR(evalCandles, 14);
-    const curMacd = macdList[macdList.length - 1];
-    const prevMacd = macdList[macdList.length - 2];
-    const macdUp = Boolean(curMacd && prevMacd && (curMacd.histogram ?? 0) > (prevMacd.histogram ?? 0));
-    const macdDown = Boolean(curMacd && prevMacd && (curMacd.histogram ?? 0) < (prevMacd.histogram ?? 0));
-    const rsi = rsiList[rsiList.length - 1] ?? 50;
-    const atr = atrList[atrList.length - 1] ?? current.close * 0.015;
+    // =========================================================================
+    // AGENT 4 — PRICE ACTION & ENTRY SPECIALIST
+    // =========================================================================
+    const barRange = Math.max(1e-8, current.high - current.low);
+    const body = Math.abs(current.close - current.open);
+    const isBullCandle = current.close > current.open && body >= barRange * 0.35;
+    const isBearCandle = current.close < current.open && body >= barRange * 0.35;
+    const notChasing = Math.abs(kalman.zScore) <= 2.1 && Math.abs(current.close - ema20) <= atr * 2.2;
 
-    let flowVote: SignalType = 'HOLD';
-    let flowConf = 50;
-    let flowReason = `Kalman z=${kalman.zScore.toFixed(2)}, RSI ${rsi.toFixed(1)}, RVOL ${regime.rvol}x`;
+    const bullBreakoutRetest =
+      sr.supportLevels.some(lvl => current.low <= lvl * 1.003 && current.close > lvl) ||
+      (prev.close > ema20 && current.low <= ema20 * 1.002 && current.close > ema20 && isBullCandle);
+    const bearBreakoutRetest =
+      sr.resistanceLevels.some(lvl => current.high >= lvl * 0.997 && current.close < lvl) ||
+      (prev.close < ema20 && current.high >= ema20 * 0.998 && current.close < ema20 && isBearCandle);
 
-    if (kalman.zScore > 2.3) {
-      flowVote = 'HOLD';
-      flowConf = 35;
-      flowReason = `Overextended above Kalman fair value (z=+${kalman.zScore.toFixed(2)}) — anti-chase`;
-    } else if (kalman.zScore < -2.3) {
-      flowVote = 'HOLD';
-      flowConf = 35;
-      flowReason = `Overextended below Kalman fair value (z=${kalman.zScore.toFixed(2)}) — anti-chase`;
-    } else if (macdUp && rsi >= 38 && rsi <= 70 && kalman.zScore <= 1.65 && regime.rvol >= 0.35) {
-      flowVote = 'BUY';
-      flowConf = Math.min(92, Math.round(64 + (regime.rvol >= 1.15 ? 15 : 7) + (kalman.zScore < 0 ? 10 : 4)));
-      flowReason = `Bullish Flow: MACD rising, RSI ${rsi.toFixed(1)}, Kalman z=${kalman.zScore.toFixed(2)}, RVOL ${regime.rvol}x`;
-    } else if (macdDown && rsi <= 62 && rsi >= 30 && kalman.zScore >= -1.65 && regime.rvol >= 0.35) {
-      flowVote = 'SELL';
-      flowConf = Math.min(92, Math.round(64 + (regime.rvol >= 1.15 ? 15 : 7) + (kalman.zScore > 0 ? 10 : 4)));
-      flowReason = `Bearish Flow: MACD falling, RSI ${rsi.toFixed(1)}, Kalman z=${kalman.zScore.toFixed(2)}, RVOL ${regime.rvol}x`;
+    const bullReaction =
+      notChasing &&
+      !sweeps.falseBreakoutUp &&
+      (candlestick.bias === 'BULLISH' || sweeps.bullishReactionConfirmed || (bullBreakoutRetest && isBullCandle));
+    const bearReaction =
+      notChasing &&
+      !sweeps.falseBreakoutDown &&
+      (candlestick.bias === 'BEARISH' || sweeps.bearishReactionConfirmed || (bearBreakoutRetest && isBearCandle));
+
+    let paVote: SignalType = 'HOLD';
+    let paConf = 45;
+    let paReason = !notChasing
+      ? `Extended from fair value (z=${kalman.zScore.toFixed(2)}) — rejecting chase`
+      : 'Awaiting clean price-action rejection or retest';
+
+    if (bullReaction && !bearReaction) {
+      paVote = 'BUY';
+      paConf = candlestick.bias === 'BULLISH' || sweeps.bullishReactionConfirmed ? 84 : 74;
+      paReason = `Bullish PA (${candlestick.pattern !== 'NONE' ? candlestick.pattern : bullBreakoutRetest ? 'Support/EMA Retest' : 'Sweep Reclaim'})`;
+    } else if (bearReaction && !bullReaction) {
+      paVote = 'SELL';
+      paConf = candlestick.bias === 'BEARISH' || sweeps.bearishReactionConfirmed ? 84 : 74;
+      paReason = `Bearish PA (${candlestick.pattern !== 'NONE' ? candlestick.pattern : bearBreakoutRetest ? 'Resistance/EMA Retest' : 'Sweep Rejection'})`;
+    } else if (sweeps.falseBreakoutUp || sweeps.falseBreakoutDown) {
+      paConf = 30;
+      paReason = sweeps.falseBreakoutUp ? 'False upside breakout detected — rejecting long' : 'False downside breakout detected — rejecting short';
     }
 
     const agent4: CouncilAgentVote = {
-      agent: 'Kalman & Flow',
-      role: 'State-Space Fair Value & Momentum',
-      vote: flowVote,
-      confidence: flowConf,
-      weight: regime.regime === 'RANGING' ? 0.25 : 0.20,
-      reason: flowReason
+      agent: 'Price Action Specialist',
+      role: 'Rejection · Retest · Optimal SL/TP',
+      vote: paVote,
+      confidence: paConf,
+      weight: 0.22,
+      reason: paReason
     };
 
-    // --- Synthesize Directional Support & Critic Veto ---
-    const votingAgents = [agent1, agent2, agent3, agent4];
+    // =========================================================================
+    // PRELIMINARY DIRECTIONAL SYNTHESIS (for SL/TP & Risk Evaluation)
+    // =========================================================================
+    const specialistAgents = [agent1, agent2, agent3, agent4];
     let buyScore = 0;
     let sellScore = 0;
     let buyWeightSum = 0;
     let sellWeightSum = 0;
-    let buyAgentsCount = 0;
-    let sellAgentsCount = 0;
+    let buyCount = 0;
+    let sellCount = 0;
 
-    for (const a of votingAgents) {
+    for (const a of specialistAgents) {
       if (a.vote === 'BUY') {
         buyScore += a.confidence * a.weight;
         buyWeightSum += a.weight;
-        buyAgentsCount += 1;
+        buyCount += 1;
       } else if (a.vote === 'SELL') {
         sellScore += a.confidence * a.weight;
         sellWeightSum += a.weight;
-        sellAgentsCount += 1;
+        sellCount += 1;
       }
     }
 
-    const candidateSide: SignalType =
-      buyScore > sellScore && buyAgentsCount >= 2 && sellAgentsCount === 0
+    let candidateSide: SignalType =
+      buyScore > sellScore && buyCount >= 2 && sellCount === 0
         ? 'BUY'
-        : sellScore > buyScore && sellAgentsCount >= 2 && buyAgentsCount === 0
+        : sellScore > buyScore && sellCount >= 2 && buyCount === 0
           ? 'SELL'
           : 'HOLD';
 
-    // Select best structural SL / TP from agreeing models or Confluence Engine with cost-safe floor
-    const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
-    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.32);
-    const minStopDist = Math.max(atr * 1.8, Math.min(atr * 4.5, minCostSafeStopDist));
-    const agreeingModel = modelSignals.find(m => m.sig.type === candidateSide && m.sig.stopLoss && m.sig.takeProfit)?.sig;
-    const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.5);
+    // Regime-aware directional gating (Phase 3)
+    if (strategyProfile === 'CAPITAL_PRESERVATION') {
+      candidateSide = 'HOLD';
+    }
 
-    const rawAutoSl = agreeingModel?.stopLoss ?? diag?.suggestedStopLoss ?? (candidateSide === 'SELL' ? current.close + atr * 2.0 : current.close - atr * 2.0);
-    const boundedAutoSl = candidateSide === 'SELL'
-      ? Math.max(rawAutoSl, current.close + minStopDist)
-      : Math.min(rawAutoSl, current.close - minStopDist);
+    // Optimal Structural Stop-Loss & Take-Profit
+    const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
+    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.30);
+    const minStopDist = Math.max(atr * 1.8, Math.min(atr * 4.5, minCostSafeStopDist));
+    const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2);
+
+    const nearestSupport = sr.supportLevels[0] ?? sweeps.sellSideLiquidity;
+    const nearestResistance = sr.resistanceLevels[0] ?? sweeps.buySideLiquidity;
+    const rawAutoSl = candidateSide === 'SELL'
+      ? Math.max(current.close + minStopDist, Math.min(current.close + atr * 3.5, nearestResistance + atr * 0.5))
+      : Math.min(current.close - minStopDist, Math.max(current.close - atr * 3.5, nearestSupport - atr * 0.5));
 
     const sl = (this.settings.slPercent && this.settings.slPercent > 0)
       ? (candidateSide === 'SELL' ? current.close * (1 + this.settings.slPercent / 100) : current.close * (1 - this.settings.slPercent / 100))
-      : boundedAutoSl;
+      : rawAutoSl;
 
     const riskDist = Math.max(atr * 0.8, Math.abs(current.close - sl));
-    const rawAutoTp = agreeingModel?.takeProfit ?? diag?.suggestedTakeProfit;
-    const minTpDist = riskDist * minRr;
-    const boundedAutoTp = rawAutoTp !== undefined && (candidateSide === 'SELL' ? current.close - rawAutoTp >= minTpDist : rawAutoTp - current.close >= minTpDist)
-      ? rawAutoTp
-      : (candidateSide === 'SELL' ? current.close - minTpDist : current.close + minTpDist);
     const tp = (this.settings.tpPercent && this.settings.tpPercent > 0)
       ? (candidateSide === 'SELL' ? current.close * (1 - this.settings.tpPercent / 100) : current.close * (1 + this.settings.tpPercent / 100))
-      : boundedAutoTp;
+      : (candidateSide === 'SELL' ? current.close - riskDist * minRr : current.close + riskDist * minRr);
 
-    // --- AGENT 5: Risk & Execution Critic ---
+    // =========================================================================
+    // AGENT 5 — RISK MANAGEMENT SPECIALIST (Veto Authority)
+    // =========================================================================
     const vetoReasons: string[] = [];
-    if (regimeVeto) vetoReasons.push(regimeReason);
-    if (confluence.redFlags.length > 0) vetoReasons.push(...confluence.redFlags);
-    if (buyAgentsCount > 0 && sellAgentsCount > 0) {
-      vetoReasons.push(`Council split (${buyAgentsCount} BUY vs ${sellAgentsCount} SELL agents)`);
+    if (!regime.tradeable) {
+      vetoReasons.push(regime.blockReasons[0] || `Regime ${regime.detailedRegime} not tradeable`);
     }
-    if (candidateSide === 'BUY' && macroVal !== null && current.close < macroVal * 0.992 && regime.regime === 'TRENDING_BEAR') {
-      vetoReasons.push('Counter-macro BUY blocked below 200 EMA in bear trend');
+    if (strategyProfile === 'CAPITAL_PRESERVATION') {
+      vetoReasons.push(`Regime ${regime.detailedRegime} requires Capital Preservation (WAIT)`);
     }
-    if (candidateSide === 'SELL' && macroVal !== null && current.close > macroVal * 1.008 && regime.regime === 'TRENDING_BULL') {
-      vetoReasons.push('Counter-macro SELL blocked above 200 EMA in bull trend');
+    if (buyCount > 0 && sellCount > 0) {
+      vetoReasons.push(`Specialist conflict (${buyCount} BUY vs ${sellCount} SELL)`);
+    }
+    if (candidateSide === 'BUY' && ema200 !== null && current.close < ema200 * 0.992 && regime.detailedRegime === 'STRONG_BEAR_TREND') {
+      vetoReasons.push('Counter-macro BUY blocked below 200 EMA in strong bear trend');
+    }
+    if (candidateSide === 'SELL' && ema200 !== null && current.close > ema200 * 1.008 && regime.detailedRegime === 'STRONG_BULL_TREND') {
+      vetoReasons.push('Counter-macro SELL blocked above 200 EMA in strong bull trend');
     }
 
     const stopDistFrac = current.close > 0 ? riskDist / current.close : 0;
-    if (candidateSide !== 'HOLD' && stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.42) {
-      vetoReasons.push(`Cost-to-risk trap (${(roundTripCostFrac * 100).toFixed(2)}% cost > 42% of stop)`);
+    if (candidateSide !== 'HOLD' && stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.38) {
+      vetoReasons.push(`Cost-to-risk guard (${(roundTripCostFrac * 100).toFixed(2)}% cost > 38% of stop)`);
     }
 
-    const activeWeightedConf = candidateSide === 'BUY'
+    let suggestedPositionSize: number | undefined;
+    if (riskContext?.riskManager && candidateSide !== 'HOLD') {
+      const rm = riskContext.riskManager;
+      const riskDecision = rm.evaluateEntry({
+        symbol,
+        side: candidateSide === 'BUY' ? 'LONG' : 'SHORT',
+        entryPrice: current.close,
+        stopLoss: sl,
+        takeProfit: tp,
+        currentEquity: riskContext.equity,
+        openPositions: riskContext.openPositions,
+        feeBps: this.settings.feeBps,
+        slippageBps: this.settings.slippageBps,
+        spreadBps: this.settings.spreadBps,
+        now: current.timestamp
+      });
+      if (!riskDecision.allowed) {
+        vetoReasons.push(...riskDecision.reasons);
+      } else {
+        const sizeRes = rm.calculatePositionSize({
+          equity: riskContext.equity,
+          availableCash: riskContext.availableCash,
+          entryPrice: current.close,
+          stopLoss: sl,
+          openPositions: riskContext.openPositions,
+          feeBps: this.settings.feeBps,
+          slippageBps: this.settings.slippageBps
+        });
+        suggestedPositionSize = sizeRes.quantity;
+        if (sizeRes.quantity <= 0 || sizeRes.notionalUsd < 10) {
+          vetoReasons.push('Position size below minimum viable notional ($10)');
+        }
+      }
+    }
+
+    const riskVeto = vetoReasons.length > 0;
+    const rrActual = riskDist > 0 ? Math.abs(tp - current.close) / riskDist : 0;
+    const agent5: CouncilAgentVote = {
+      agent: 'Risk Management Specialist',
+      role: 'Veto Authority · 0.5% Risk · 1:2+ R:R',
+      vote: riskVeto || candidateSide === 'HOLD' ? 'HOLD' : candidateSide,
+      confidence: riskVeto ? 95 : 85,
+      weight: 0.15,
+      reason: riskVeto
+        ? `VETO: ${vetoReasons[0]}`
+        : candidateSide === 'HOLD'
+          ? 'Risk Clear — awaiting specialist setup'
+          : `APPROVED: ${this.settings.riskPerTradePercent}% risk, R:R 1:${rrActual.toFixed(2)}`,
+      veto: riskVeto
+    };
+
+    // =========================================================================
+    // AGENT 6 — STRATEGY DIRECTOR & DECISION MAKER
+    // =========================================================================
+    const activeConf = candidateSide === 'BUY'
       ? buyScore / Math.max(0.15, buyWeightSum)
       : candidateSide === 'SELL'
         ? sellScore / Math.max(0.15, sellWeightSum)
-        : Math.max(buyScore, sellScore, confluence.confidenceScore * 0.55);
-    const alignedAgents = candidateSide === 'BUY' ? buyAgentsCount : candidateSide === 'SELL' ? sellAgentsCount : 0;
-    const alignMult = alignedAgents >= 4 ? 1.08 : alignedAgents === 3 ? 0.98 : alignedAgents === 2 ? 0.88 : 1.0;
-    const softCapPenalty = candidateSide !== 'HOLD' ? confluence.caps.length * 4 : 0;
-    const rawConsensus = candidateSide !== 'HOLD'
-      ? Math.round(activeWeightedConf * alignMult - softCapPenalty)
-      : Math.round(activeWeightedConf);
+        : Math.max(buyScore, sellScore);
 
-    let consensusScore = Math.max(0, Math.min(100, rawConsensus));
-    if (vetoReasons.length > 0) consensusScore = Math.min(consensusScore, 39);
+    const alignedCount = candidateSide === 'BUY' ? buyCount : candidateSide === 'SELL' ? sellCount : 0;
+    const alignMult = alignedCount >= 4 ? 1.12 : alignedCount === 3 ? 1.03 : alignedCount === 2 ? 0.94 : 0.85;
+    let consensusScore = Math.max(0, Math.min(100, Math.round(activeConf * alignMult)));
+    if (riskVeto) consensusScore = Math.min(consensusScore, 39);
 
     const minConf = this.settings.minSetupConfidence ?? 65;
-    const criticApproved =
+    const directorApproved =
       candidateSide !== 'HOLD' &&
-      vetoReasons.length === 0 &&
+      !riskVeto &&
+      alignedCount >= 2 &&
       consensusScore >= minConf;
 
-    const criticReason = criticApproved
-      ? `APPROVED ${candidateSide} (${buyAgentsCount || sellAgentsCount}/4 agents aligned, R:R 1:${(Math.abs(tp - current.close) / riskDist).toFixed(2)})`
-      : vetoReasons[0] || `Waiting for >=2 aligned agents & score >= ${minConf} (got ${consensusScore})`;
+    const finalAction: SignalType = directorApproved ? candidateSide : 'HOLD';
+    const directorReason = directorApproved
+      ? `${finalAction} [${strategyProfile}]: ${alignedCount}/4 specialists aligned (${consensusScore}/100), R:R 1:${rrActual.toFixed(2)}`
+      : riskVeto
+        ? `WAIT (Veto): ${vetoReasons[0]}`
+        : `WAIT: ${alignedCount}/4 aligned, score ${consensusScore}/100 (need >= ${minConf})`;
 
-    const agent5: CouncilAgentVote = {
-      agent: 'Risk Critic',
-      role: 'Devil\'s Advocate & Capital Allocator',
-      vote: criticApproved ? candidateSide : 'HOLD',
-      confidence: criticApproved ? consensusScore : 35,
-      weight: 0.20,
-      reason: criticReason,
-      veto: vetoReasons.length > 0
+    const agent6: CouncilAgentVote = {
+      agent: 'Strategy Director',
+      role: 'Central Intelligence · BUY/SELL/WAIT',
+      vote: finalAction,
+      confidence: directorApproved ? consensusScore : Math.max(35, 100 - consensusScore),
+      weight: 0.15,
+      reason: directorReason
     };
 
-    const votes = [agent1, agent2, agent3, agent4, agent5];
-    const finalAction: SignalType = criticApproved ? candidateSide : 'HOLD';
-
+    const votes = [agent1, agent2, agent3, agent4, agent5, agent6];
     const verdict: CouncilDecision['verdict'] =
-      vetoReasons.length > 0 || consensusScore < 40
+      riskVeto || consensusScore < 40
         ? 'DANGER'
-        : confluence.caps.length > 0 || consensusScore < 60
+        : consensusScore < minConf
           ? 'RISKY'
           : consensusScore >= 80
             ? 'CLEAN'
             : 'OK';
 
-    const alignedCount = finalAction === 'BUY' ? buyAgentsCount : finalAction === 'SELL' ? sellAgentsCount : 0;
-    const riskMultiplier = !criticApproved
+    const riskMultiplier = !directorApproved
       ? 0
       : verdict === 'CLEAN' && alignedCount >= 3
-        ? 1.35
+        ? 1.25
         : consensusScore >= 75
-          ? 1.1
+          ? 1.0
           : 0.8;
 
-    const mergedDiag: SetupDiagnostics | undefined = diag
-      ? {
-          ...diag,
-          setupName: 'Multi-Agent Quant Council (5 Agents · 6 Models)',
-          score: consensusScore,
-          verdict,
-          redFlags: vetoReasons,
-          caps: confluence.caps,
-          councilVotes: votes,
-          suggestedRiskMultiplier: riskMultiplier,
-          entryQuality: verdict === 'CLEAN' ? 'A+ ENTRY' : verdict === 'OK' ? 'HIGH' : verdict === 'RISKY' ? 'WATCH' : 'WAIT',
-          isGreatEntry: criticApproved && consensusScore >= 78,
-          suggestedEntry: Number(current.close.toFixed(4)),
-          suggestedStopLoss: Number(sl.toFixed(4)),
-          suggestedTakeProfit: Number(tp.toFixed(4))
-        }
-      : undefined;
+    const diagnostics: SetupDiagnostics = {
+      setupName: `6-Agent Intelligence (${strategyProfile})`,
+      score: consensusScore,
+      confidenceCalibrated: false,
+      entryQuality: verdict === 'CLEAN' ? 'A+ ENTRY' : verdict === 'OK' ? 'HIGH' : verdict === 'RISKY' ? 'WATCH' : 'WAIT',
+      isGreatEntry: directorApproved && consensusScore >= 78,
+      structureState: sweeps.bullishReactionConfirmed
+        ? 'SWEEP_RECLAIM'
+        : structure.bias === 'BULLISH'
+          ? 'BULLISH_BOS'
+          : structure.bias === 'BEARISH'
+            ? 'BEARISH_BOS'
+            : 'RANGING',
+      structureEvent: structure.event,
+      vwap: Number(vwap.toFixed(4)),
+      vwapUpper: Number(ctx.vwapUpper.toFixed(4)),
+      vwapLower: Number(ctx.vwapLower.toFixed(4)),
+      sellSideLiquidity: Number(sweeps.sellSideLiquidity.toFixed(4)),
+      buySideLiquidity: Number(sweeps.buySideLiquidity.toFixed(4)),
+      sweepType: sweeps.bullishReactionConfirmed ? 'BULLISH_SWEEP' : sweeps.bearishReactionConfirmed ? 'BEARISH_SWEEP' : 'NONE',
+      emaAligned: finalAction === 'BUY' ? emaStackBull : finalAction === 'SELL' ? emaStackBear : (emaStackBull || emaStackBear),
+      vwapReaction: finalAction === 'BUY' ? vwapBull : vwapBear,
+      liquiditySwept: sweeps.bullishReactionConfirmed || sweeps.bearishReactionConfirmed,
+      wickConfirmed: sweeps.lowerWickRatio >= this.settings.minWickRatio || sweeps.upperWickRatio >= this.settings.minWickRatio,
+      rvolConfirmed: !hasVolFeed || rvol >= 1.0,
+      rvolRatio: Number(rvol.toFixed(2)),
+      fvgDetected: Boolean(finalAction === 'BUY' ? activeBullFvg : activeBearFvg),
+      fvgZone: finalAction === 'BUY' ? activeBullFvg : activeBearFvg,
+      volumeProfile,
+      supportLevels: sr.supportLevels,
+      resistanceLevels: sr.resistanceLevels,
+      mtfAligned: finalAction === 'BUY' ? htfBull : htfBear,
+      mtfSummary: mtf ? `${mtf.higherTimeframe}: ${mtf.bias}` : 'Single-TF',
+      regime: regime.detailedRegime,
+      rejectionReasons: directorApproved ? [] : (vetoReasons.length > 0 ? vetoReasons : [directorReason]),
+      verdict,
+      redFlags: vetoReasons,
+      caps: [],
+      councilVotes: votes,
+      suggestedRiskMultiplier: riskMultiplier,
+      suggestedEntry: Number(current.close.toFixed(4)),
+      suggestedStopLoss: Number(sl.toFixed(4)),
+      suggestedTakeProfit: Number(tp.toFixed(4))
+    };
 
-    const summary = criticApproved
-      ? `Council ${finalAction} [${verdict} ${consensusScore}/100 | ${alignedCount}/4 Agents | ${riskMultiplier}x size]`
-      : `Council HOLD [${verdict} ${consensusScore}/100]: ${criticReason}`;
+    const summary = directorApproved
+      ? `Council ${finalAction} [${verdict} ${consensusScore}/100 | ${alignedCount}/4 Specialists | ${strategyProfile}]`
+      : `Council WAIT [${verdict} ${consensusScore}/100]: ${directorReason}`;
 
-    const signal: TradeSignal = criticApproved
+    const signal: TradeSignal = directorApproved
       ? {
           type: finalAction,
           price: current.close,
@@ -468,14 +558,14 @@ export class MultiAgentTradingCouncil {
           reason: summary,
           stopLoss: sl,
           takeProfit: tp,
-          diagnostics: mergedDiag
+          diagnostics
         }
       : {
           type: 'HOLD',
           price: current.close,
           timestamp: current.timestamp,
           reason: summary,
-          diagnostics: mergedDiag
+          diagnostics
         };
 
     return {
@@ -484,17 +574,19 @@ export class MultiAgentTradingCouncil {
       consensusScore,
       verdict,
       riskMultiplier,
+      strategyProfile,
       regime,
       votes,
       vetoReasons,
-      modelBreakdown: modelSignals.map(m => ({
-        id: m.id,
-        vote: m.sig.type,
-        weight: m.weight,
-        reason: m.sig.reason
+      modelBreakdown: votes.map(v => ({
+        id: v.agent,
+        vote: v.vote,
+        weight: v.weight,
+        reason: v.reason
       })),
       kalmanZScore: Number(kalman.zScore.toFixed(3)),
       kalmanFairPrice: Number(kalman.fairPrice.toFixed(4)),
+      suggestedPositionSize,
       signal,
       summary
     };
@@ -502,7 +594,7 @@ export class MultiAgentTradingCouncil {
 }
 
 export class MultiAgentCouncilStrategy implements Strategy {
-  name = 'Multi-Agent Quant Council (5 Agents · 6 Models)';
+  name = 'Multi-Agent Quant Council (6 Specialized Agents)';
   private council: MultiAgentTradingCouncil;
 
   constructor(settings: Partial<StrategySettings> = {}) {
@@ -518,8 +610,9 @@ export class MultiAgentCouncilStrategy implements Strategy {
     symbol: string,
     mtf?: MtfContext | null,
     newsSnapshot?: MacroNewsSnapshot | null,
-    enforceSessionHours = false
+    enforceSessionHours = false,
+    riskContext?: CouncilRiskContext
   ): CouncilDecision {
-    return this.council.evaluate(candles, symbol, mtf, newsSnapshot, enforceSessionHours);
+    return this.council.evaluate(candles, symbol, mtf, newsSnapshot, enforceSessionHours, riskContext);
   }
 }

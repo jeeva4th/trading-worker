@@ -627,7 +627,7 @@ test('PatternAnalyzer & QuantChatAgent analyze markets, chart patterns, MTF, and
     assert.equal(res.timeframe, '15m');
     assert.ok(res.reply.includes('BTC/USDT'));
     assert.ok(res.toolsUsed.length >= 3);
-    assert.ok(Array.isArray(res.quickMetrics.councilVotes) && res.quickMetrics.councilVotes.length === 5);
+    assert.ok(Array.isArray(res.quickMetrics.councilVotes) && res.quickMetrics.councilVotes.length === 6);
     assert.ok(Array.isArray(res.followUps) && res.followUps.length >= 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

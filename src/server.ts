@@ -1091,11 +1091,49 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const report = PerformanceAnalyticsEngine.analyze(state.trades || [], state.initialBalance || 10000);
       sendJson(res, 200, {
         report,
+        tradeIntelligence: paperTrader.getTradeIntelligence(),
         riskState: paperTrader.getRiskSnapshot(),
         riskConfig: paperTrader.getRiskConfig(),
         ordersCount: (state.orders || []).length,
         rejectionsCount: (state.rejectedSetups || []).length
       });
+      return true;
+    }
+
+    if (url.pathname === '/api/learning/status' && req.method === 'GET') {
+      sendJson(res, 200, paperTrader.getLearningCenterState());
+      return true;
+    }
+
+    if (url.pathname === '/api/learning/experiment' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const state = paperTrader.getState();
+      const targetSymbol = String(body.symbol || state.symbol || 'XAU/USD').trim().toUpperCase();
+      const tf = String(body.timeframe || state.timeframe || '1h');
+      const candles = await exchange.fetchCandles(targetSymbol, tf, 360);
+      const evalRes = paperTrader.runLearningExperiment(candles, targetSymbol);
+      sendJson(res, 200, {
+        experiment: evalRes.experiment,
+        recommendedForApproval: evalRes.recommendedForApproval,
+        reason: evalRes.reason,
+        learningState: paperTrader.getLearningCenterState()
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/learning/approve' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const versionId = String(body.versionId || '');
+      const result = paperTrader.approveChallengerModel(versionId);
+      sendJson(res, result.ok ? 200 : 400, { ...result, learningState: paperTrader.getLearningCenterState() });
+      return true;
+    }
+
+    if (url.pathname === '/api/learning/rollback' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const versionId = String(body.versionId || '');
+      const result = paperTrader.rollbackModelVersion(versionId);
+      sendJson(res, result.ok ? 200 : 400, { ...result, learningState: paperTrader.getLearningCenterState() });
       return true;
     }
 
@@ -1141,9 +1179,45 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         message,
         symbol: body.symbol ? String(body.symbol) : undefined,
         timeframe: body.timeframe ? String(body.timeframe) : undefined,
+        sessionId: body.sessionId ? String(body.sessionId) : undefined,
         history: Array.isArray(body.history) ? body.history : []
       });
       sendJson(res, 200, response);
+      return true;
+    }
+
+    if (url.pathname === '/api/chat/stream' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const message = String(body.message || body.rawText || '').trim();
+      if (!message) {
+        sendJson(res, 400, { error: 'message is required' });
+        return true;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'Access-Control-Allow-Origin': '*'
+      });
+      const emit = (ev: unknown) => {
+        res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      };
+      try {
+        await quantChatAgent.askStream(
+          {
+            message,
+            symbol: body.symbol ? String(body.symbol) : undefined,
+            timeframe: body.timeframe ? String(body.timeframe) : undefined,
+            sessionId: body.sessionId ? String(body.sessionId) : undefined,
+            history: Array.isArray(body.history) ? body.history : []
+          },
+          emit
+        );
+      } catch (err: any) {
+        emit({ type: 'error', error: err?.message || 'Chat stream failed' });
+      } finally {
+        res.end();
+      }
       return true;
     }
 

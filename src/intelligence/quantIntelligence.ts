@@ -538,7 +538,24 @@ export function buildQuantIntelligence(params: {
     reason: riskVeto ? `VETO: ${riskReasons[0]}` : `Clear (${round(riskSnapshot.portfolioHeatPercent, 2)}% heat, ${rrRatio}:1 R:R)`
   };
 
-  const agents6 = [agentMomentum, agentLiquidity, agentStructure, agentVwap, agentVolatility, agentRisk];
+  const fallbackAgents6 = [agentMomentum, agentLiquidity, agentStructure, agentVwap, agentVolatility, agentRisk];
+  const agents6: SpecializedAgentReport[] = (council && council.votes && council.votes.length === 6)
+    ? council.votes.map((v, idx) => ({
+        id: ['structure', 'liquidity', 'technical', 'price_action', 'risk', 'director'][idx] || `agent_${idx + 1}`,
+        name: v.agent,
+        role: v.role,
+        state: v.veto ? 'VETO ACTIVE' : v.vote === 'HOLD' ? 'WAIT' : v.vote,
+        bias: v.vote === 'BUY' ? 'BULLISH' : v.vote === 'SELL' ? 'BEARISH' : 'NEUTRAL',
+        confidence: v.confidence,
+        weight: v.weight,
+        decision: v.veto ? 'VETO' : v.vote === 'HOLD' ? 'WAIT' : v.vote,
+        evidence: [v.reason],
+        conditions: [`Regime: ${council.regime?.detailedRegime || regimeLabel}`, `Strategy: ${council.strategyProfile}`],
+        opportunities: v.vote !== 'HOLD' ? [v.reason] : [],
+        risks: v.veto ? [v.reason] : [],
+        reason: v.reason
+      }))
+    : fallbackAgents6;
 
   // --- Council Aggregation & Probabilities ---
   const directionalAgents = [agentMomentum, agentLiquidity, agentStructure, agentVwap];

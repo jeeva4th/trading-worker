@@ -10,6 +10,7 @@ import {
   TradeRecord
 } from '../types';
 import { TechnicalIndicators } from '../indicators';
+import { detectMarketSession } from '../intelligence/marketRegime';
 import { createStrategy } from '../strategies';
 import { CostModelConfig } from './costModel';
 import { ExecutionEngine } from './executionEngine';
@@ -214,6 +215,8 @@ export class BacktestEngine {
                 stopLoss: sl,
                 takeProfit: tp,
                 reason: signal.reason,
+                regime: signal.diagnostics?.regime,
+                setupScore: signal.diagnostics?.score,
                 idempotencyKey: `bt:${symbol}:open:${i}`,
                 now: currentCandle.timestamp
               },
@@ -283,6 +286,37 @@ export class BacktestEngine {
     const totalPnlPercent = ((cashBalance - this.initialBalance) / this.initialBalance) * 100;
     const calmarRatio = maxDrawdown > 0 ? totalPnlPercent / maxDrawdown : (totalPnlPercent > 0 ? 10 : 0);
 
+    let curLoss = 0;
+    let maxConsecutiveLosses = 0;
+    const byRegime: NonNullable<BacktestResult['byRegime']> = {};
+    const bySession: NonNullable<BacktestResult['bySession']> = {};
+
+    for (const t of trades) {
+      if (t.pnl <= 0) {
+        curLoss += 1;
+        if (curLoss > maxConsecutiveLosses) maxConsecutiveLosses = curLoss;
+      } else {
+        curLoss = 0;
+      }
+      const reg = t.regime || 'UNKNOWN';
+      if (!byRegime[reg]) byRegime[reg] = { trades: 0, wins: 0, winRate: 0, netPnl: 0 };
+      byRegime[reg].trades += 1;
+      if (t.pnl > 0) byRegime[reg].wins += 1;
+      byRegime[reg].netPnl = Number((byRegime[reg].netPnl + t.pnl).toFixed(2));
+
+      const ses = detectMarketSession(symbol, t.entryTime);
+      if (!bySession[ses]) bySession[ses] = { trades: 0, wins: 0, winRate: 0, netPnl: 0 };
+      bySession[ses].trades += 1;
+      if (t.pnl > 0) bySession[ses].wins += 1;
+      bySession[ses].netPnl = Number((bySession[ses].netPnl + t.pnl).toFixed(2));
+    }
+    for (const r of Object.values(byRegime)) {
+      r.winRate = r.trades > 0 ? Number(((r.wins / r.trades) * 100).toFixed(1)) : 0;
+    }
+    for (const s of Object.values(bySession)) {
+      s.winRate = s.trades > 0 ? Number(((s.wins / s.trades) * 100).toFixed(1)) : 0;
+    }
+
     return {
       symbol,
       strategyName: this.strategy.name,
@@ -302,6 +336,9 @@ export class BacktestEngine {
       expectancy: Number(expectancy.toFixed(2)),
       avgWin: Number(avgWin.toFixed(2)),
       avgLoss: Number(avgLoss.toFixed(2)),
+      maxConsecutiveLosses,
+      byRegime,
+      bySession,
       totalFeesPaid: Number(totalFeesPaid.toFixed(2)),
       totalSlippageCost: Number(totalSlippageCost.toFixed(2)),
       trades,
