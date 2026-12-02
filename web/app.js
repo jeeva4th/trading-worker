@@ -274,12 +274,63 @@ function applyPreset(name) {
   saveUiSession();
 }
 
+function formatIstChartTime(time, includeDate = true) {
+  const sec = typeof time === 'number'
+    ? time
+    : (time && typeof time === 'object' && 'year' in time
+        ? Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000
+        : 0);
+  if (!sec) return '';
+  const d = new Date(sec * 1000);
+  if (includeDate) {
+    return d.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }) + ' IST';
+  }
+  return d.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  });
+}
+
 function initCharts() {
   const chartOpts = {
     layout: { background: { type: 'solid', color: 'transparent' }, textColor: '#8b9bb4', fontFamily: 'Inter, sans-serif' },
     grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
     rightPriceScale: { borderColor: 'rgba(255,255,255,0.08)' },
-    timeScale: { borderColor: 'rgba(255,255,255,0.08)', timeVisible: true, secondsVisible: false }
+    localization: {
+      locale: 'en-IN',
+      timeFormatter: (time) => formatIstChartTime(time, true)
+    },
+    timeScale: {
+      borderColor: 'rgba(255,255,255,0.08)',
+      timeVisible: true,
+      secondsVisible: false,
+      barSpacing: 10,
+      minBarSpacing: 3,
+      rightOffset: 6,
+      tickMarkFormatter: (time, tickMarkType) => {
+        const sec = typeof time === 'number'
+          ? time
+          : (time && typeof time === 'object' && 'year' in time
+              ? Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000
+              : 0);
+        if (!sec) return '';
+        const d = new Date(sec * 1000);
+        // 0 = Year, 1 = Month, 2 = DayOfMonth, 3 = Time, 4 = TimeWithSeconds
+        if (tickMarkType <= 2) {
+          return d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' });
+        }
+        return d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
+      }
+    }
   };
 
   const chartEl = document.getElementById('tv-lightweight-chart');
@@ -688,8 +739,15 @@ async function loadMarket() {
     state.lastSignal = data.signal || null;
     updateDynamicChartLines(data.diagnostics, data.signal, state.activePosition);
 
-    mainChart.timeScale().fitContent();
-    oscillatorChart.timeScale().fitContent();
+    if (data.candles.length > 85) {
+      const visRange = { from: data.candles.length - 85, to: data.candles.length + 5 };
+      mainChart.timeScale().setVisibleLogicalRange(visRange);
+      oscillatorChart.timeScale().setVisibleLogicalRange(visRange);
+    } else {
+      mainChart.timeScale().fitContent();
+      oscillatorChart.timeScale().fitContent();
+    }
+    mainChart.priceScale('right').applyOptions({ scaleMargins: { top: 0.1, bottom: 0.16 } });
     if (data.candles.length > 0) {
       state.lastCandleTimeSec = data.candles[data.candles.length - 1].time;
       state.lastTickPrice = Number(data.ticker.last);
@@ -709,8 +767,8 @@ function updateCountdownClock() {
   const el = document.getElementById('candle-countdown');
   if (!el) return;
   const step = getTimeframeSeconds(state.timeframe);
-  const nowSec = Math.floor(Date.now() / 1000);
-  const remaining = step - (nowSec % step);
+  const istNowSec = Math.floor(Date.now() / 1000) + 19800; // UTC+05:30 IST alignment
+  const remaining = step - (istNowSec % step);
   const hrs = Math.floor(remaining / 3600);
   const mins = Math.floor((remaining % 3600) / 60);
   const secs = remaining % 60;
@@ -824,7 +882,7 @@ function applyLiveTick(tick) {
     renderPositionCard(wl.position, wl.unrealizedPnl, wl.unrealizedPnlPercent, wl.markPrice, wl.positions, wl.priceBySymbol);
   }
 
-  if (tick.diagnostics || tick.signal) {
+  if ((tick.diagnostics || tick.signal) && (state.tickSeq % 3 === 1 || tick.signal?.type !== 'HOLD')) {
     if (tick.diagnostics) {
       state.lastDiagnostics = tick.diagnostics;
       renderSetupDiagnostics(tick.diagnostics);
@@ -833,7 +891,7 @@ function applyLiveTick(tick) {
     updateDynamicChartLines(state.lastDiagnostics, state.lastSignal, state.activePosition);
   }
 
-  document.getElementById('chart-status').textContent = `Tick #${state.tickSeq} · ${new Date(tick.timestamp).toLocaleTimeString()}`;
+  document.getElementById('chart-status').textContent = `Tick #${state.tickSeq} · ${new Date(tick.timestamp).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })} IST`;
 }
 
 function updateDynamicChartLines(diagnostics, signal, position) {
@@ -981,7 +1039,7 @@ function startLiveStream() {
   void runTick();
   liveStreamTimer = setInterval(() => {
     void runTick();
-  }, 650);
+  }, 350);
 }
 
 async function runBacktest() {
@@ -1747,7 +1805,7 @@ function renderWorkerState(w) {
   logsEl.innerHTML = (w.logs || [])
     .slice(0, 18)
     .map(log => {
-      const time = new Date(log.timestamp).toLocaleTimeString();
+      const time = new Date(log.timestamp).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
       return `<div class="feed-item ${log.level}"><span class="mono muted">[${time}]</span> ${log.message}</div>`;
     })
     .join('');

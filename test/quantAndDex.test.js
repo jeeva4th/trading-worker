@@ -329,8 +329,8 @@ test('MultiAgentTradingCouncil coordinates 5 agents and 6 models with conviction
   const candles = makeSyntheticCandles(240);
   const council = new MultiAgentTradingCouncil();
   const res = council.evaluate(candles, 'BTC/USDT');
-  assert.equal(res.votes.length, 6);
-  assert.equal(res.modelBreakdown.length, 6);
+  assert.equal(res.votes.length, 15);
+  assert.equal(res.modelBreakdown.length, 15);
   assert.ok(['CLEAN', 'OK', 'RISKY', 'DANGER'].includes(res.verdict));
   assert.ok(['BUY', 'SELL', 'HOLD'].includes(res.action));
   assert.ok(typeof res.kalmanZScore === 'number');

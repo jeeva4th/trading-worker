@@ -17,12 +17,20 @@ import {
 import { normalizeSymbolPair } from '../utils/tradingviewParser';
 import { appendJsonl, readJsonWithBackup, StructuredLogger, writeJsonAtomic } from '../utils/logger';
 import { escapeTelegramHtml, TelegramNotifier } from '../notifications/telegram';
+import {
+  formatDailyTradingReportHtml,
+  formatSystemAlertHtml,
+  formatTradeClosedHtml,
+  formatTradeOpenedHtml
+} from '../notifications/telegramTemplates';
 import { DexRiskScorer } from '../dex';
 import { EconomicNewsEngine, MacroNewsSnapshot } from '../news';
-import { RiskConfig, RiskManager } from './riskManager';
+import { RiskConfig, RiskManager, RiskProfileName } from './riskManager';
 import { resolveSymbolCostRates } from './costModel';
 import { ExecutionEngine } from './executionEngine';
+import { IncrementalPortfolioEngine } from './portfolioEngine';
 import { runStrategyArena } from './strategyArena';
+import { globalPerfMonitor } from '../monitoring/perfMonitor';
 import { CouncilDecision, MultiAgentTradingCouncil } from '../agents/tradingCouncil';
 import { TradeIntelligenceEngine } from '../analytics/tradeIntelligence';
 import { ContinuousLearningCoordinator } from '../learning/learningCoordinator';
@@ -131,6 +139,8 @@ export class PaperTrader {
   private logger: StructuredLogger;
   private tradeIntelligence: TradeIntelligenceEngine;
   private learningCoordinator: ContinuousLearningCoordinator;
+  private portfolioEngine = new IncrementalPortfolioEngine();
+  private lastDiskSaveAt = 0;
 
   constructor(
     exchangeId = 'binance',
@@ -353,14 +363,40 @@ export class PaperTrader {
     return this.getState();
   }
 
-  private saveState(): void {
+  private saveState(force = true): void {
+    const now = Date.now();
+    if (!force && now - this.lastDiskSaveAt < 4000) return;
+    const t0 = performance.now();
     try {
       this.state.riskState = this.riskManager.getSnapshot(this.state.equity, this.state.positions);
       this.state.riskConfig = this.riskManager.getConfig();
       writeJsonAtomic(this.stateFilePath, this.state);
+      this.lastDiskSaveAt = now;
     } catch (err: any) {
       this.logger.log('ERROR', `Atomic state persistence failed: ${err?.message || String(err)}`);
+    } finally {
+      globalPerfMonitor.record('dbPersistence', performance.now() - t0, 'PaperTrader.saveState');
     }
+  }
+
+  /**
+   * O(1) incremental mark-price update for live ticks + periodic full reconciliation.
+   */
+  updateMarkPriceIncremental(symbol: string, markPrice: number): void {
+    const t0 = performance.now();
+    if (Number.isFinite(markPrice) && markPrice > 0) {
+      this.state.priceBySymbol[symbol] = markPrice;
+      if (symbol === this.state.symbol) this.state.lastPrice = markPrice;
+      const snap = this.portfolioEngine.updateMarkPrice(symbol, markPrice);
+      if (snap.openPositionCount === this.state.positions.length) {
+        this.state.unrealizedPnl = snap.unrealizedPnl;
+        this.state.unrealizedPnlPercent = snap.unrealizedPnlPercent;
+        this.state.equity = snap.equity;
+      } else {
+        this.portfolioEngine.reconcile(this.state.cashBalance, this.state.positions, this.state.priceBySymbol);
+      }
+    }
+    globalPerfMonitor.record('portfolioUpdate', performance.now() - t0, `IncrementalMark(${symbol})`);
   }
 
   private appendLog(level: WorkerLog['level'], message: string, meta?: Record<string, unknown>): void {
@@ -398,6 +434,21 @@ export class PaperTrader {
     appendJsonl(this.journalPath, { kind: 'REJECTION', ...rec });
   }
 
+  async sendDailyTelegramReport(): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
+    if (!this.notifier) return { ok: false, skipped: true };
+    const { PerformanceAnalyticsEngine } = await import('../analytics/performanceEngine');
+    const report = PerformanceAnalyticsEngine.analyze(this.state.trades || [], this.state.initialBalance || 10000);
+    const riskSnap = this.riskManager.getSnapshot(this.state.equity, this.state.positions);
+    const html = formatDailyTradingReportHtml({
+      dateLabel: riskSnap.dayKey,
+      startingEquity: riskSnap.dailyStartEquity,
+      closingEquity: this.state.equity,
+      report,
+      learning: this.learningCoordinator.getLearningCenterState()
+    });
+    return this.notifier.sendFormattedHtml(html, `DAILY:${riskSnap.dayKey}`, 3600_000);
+  }
+
   getTradeIntelligence() {
     return this.tradeIntelligence.analyze();
   }
@@ -414,7 +465,7 @@ export class PaperTrader {
     const res = this.learningCoordinator.approveChallenger(versionId);
     if (res.ok && res.appliedSettings) {
       this.state.settings = { ...this.state.settings, ...res.appliedSettings };
-      this.saveState();
+      this.saveState(false);
       this.appendLog('INFO', `Deployed Champion ${versionId}: ${res.message}`);
     }
     return res;
@@ -424,10 +475,23 @@ export class PaperTrader {
     const res = this.learningCoordinator.rollbackToVersion(versionId);
     if (res.ok && res.appliedSettings) {
       this.state.settings = { ...this.state.settings, ...res.appliedSettings };
-      this.saveState();
+      this.saveState(false);
       this.appendLog('WARN', `Rolled back Champion to ${versionId}: ${res.message}`);
     }
     return res;
+  }
+
+  setRiskProfile(profile: RiskProfileName) {
+    const cfg = this.riskManager.setRiskProfile(profile);
+    this.state.settings.riskPerTradePercent = cfg.riskPerTradePercent;
+    this.state.settings.maxDailyLossPercent = cfg.maxDailyLossPercent;
+    this.state.settings.maxPortfolioHeatPercent = cfg.maxPortfolioHeatPercent;
+    this.state.settings.minRiskRewardRatio = cfg.minRiskRewardRatio;
+    this.state.maxDailyLossPercent = cfg.maxDailyLossPercent;
+    this.state.riskConfig = cfg;
+    this.saveState();
+    this.appendLog('RISK', `Risk Profile switched to ${profile} (${cfg.riskPerTradePercent}% risk/trade)`);
+    return cfg;
   }
 
   getState(): PaperWorkerState {
@@ -709,7 +773,7 @@ export class PaperTrader {
     if (this.state.running) {
       this.state.running = false;
       this.appendLog('WARN', 'Worker STOPPED by user.');
-      this.saveState();
+      this.saveState(false);
     }
     return this.getState();
   }
@@ -834,20 +898,34 @@ export class PaperTrader {
     appendJsonl(this.journalPath, { kind: 'OPEN', position: execResult.position });
 
     const rrCalc = Math.abs(tp - execResult.position.entryPrice) / Math.max(1e-8, Math.abs(execResult.position.entryPrice - sl));
+    const partialR = this.state.settings.partialTpR ?? 1.6;
+    const riskUnit = Math.abs(execResult.position.entryPrice - sl);
+    const tp1Price = side === 'LONG'
+      ? execResult.position.entryPrice + riskUnit * partialR
+      : execResult.position.entryPrice - riskUnit * partialR;
+    const marginUsed = this.state.positions.reduce((s, p) => s + (p.amount * p.entryPrice) + (p.entryFeePaid || 0), 0);
+    const councilSnap = this.state.lastCouncilDecision?.symbol === symbol ? this.state.lastCouncilDecision : null;
+
     this.appendLog(
       'TRADE',
       `PAIR: ${symbol} | TF: ${this.state.timeframe} | DIRECTION: ${side} | ENTRY: ${execResult.position.entryPrice.toFixed(2)} | SL: ${sl.toFixed(2)} | TP: ${tp.toFixed(2)} | R:R 1:${rrCalc.toFixed(2)} | RISK: $${sizing.riskUsd.toFixed(2)} | CONFIRMATION: ${reason || 'Chart Confluence'} | COUNCIL DECISION: ${side} EXECUTED`
     );
-    this.sendTradeTelegramAlert(
-      `OPENED ${side} ${symbol} (${this.state.timeframe})`,
-      [
-        `📍 <b>Entry:</b> <code>${execResult.position.entryPrice.toFixed(2)}</code>`,
-        `🛑 <b>SL:</b> <code>${sl.toFixed(2)}</code> | 🎯 <b>TP:</b> <code>${tp.toFixed(2)}</code> (1:${rrCalc.toFixed(2)} R:R)`,
-        `📦 <b>Qty:</b> ${execResult.position.amount.toFixed(4)} · <b>Risk:</b> $${sizing.riskUsd.toFixed(2)} · <b>Fee:</b> $${execResult.order.feePaid.toFixed(2)}`,
-        `💼 <b>Equity:</b> $${this.state.equity.toFixed(2)} · <b>Strategy:</b> ${escapeTelegramHtml(this.state.strategyName)}`,
-        `📝 <i>${escapeTelegramHtml(reason || 'Signal')}</i>`
-      ].join('\n')
-    );
+    if (this.notifier) {
+      const openHtml = formatTradeOpenedHtml({
+        position: execResult.position,
+        exchange: this.exchange.getExchangeName(),
+        timeframe: this.state.timeframe,
+        strategyName: this.state.strategyName,
+        expectedRiskUsd: sizing.riskUsd,
+        tp1Price,
+        equity: this.state.equity,
+        availableBalance: this.state.cashBalance,
+        marginUsed,
+        reason,
+        council: councilSnap
+      });
+      void this.notifier.sendFormattedHtml(openHtml, `OPEN:${execResult.position.id || symbol}:${execResult.position.entryTime}`);
+    }
     return true;
   }
 
@@ -889,7 +967,7 @@ export class PaperTrader {
       councilVotes,
       this.state.lastCouncilDecision?.strategyProfile || 'MULTI_AGENT_CONFLUENCE'
     );
-    this.learningCoordinator.onTradeClosed(
+    const learningAnalysis = this.learningCoordinator.onTradeClosed(
       closeRes.trade,
       councilVotes,
       this.state.lastMarketRegime?.atrPercentile && this.state.lastMarketRegime.atrPercentile >= 80 ? 'EXPANSION' : 'NORMAL',
@@ -916,15 +994,16 @@ export class PaperTrader {
       'TRADE',
       `${tag} ${side} ${pos.symbol} @ ${closeRes.trade.exitPrice.toFixed(2)} | Net PnL: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} (${pnlPercent.toFixed(2)}%) [${closeRes.trade.rMultiple ?? 0}R] — ${exitReason}`
     );
-    this.sendTradeTelegramAlert(
-      `${tag} ${side} ${pos.symbol}`,
-      [
-        `📍 <b>Entry:</b> <code>${pos.entryPrice.toFixed(2)}</code> → <b>Exit:</b> <code>${closeRes.trade.exitPrice.toFixed(2)}</code>`,
-        `${pnl >= 0 ? '✅' : '❌'} <b>Net PnL:</b> <b>${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} (${pnlPercent.toFixed(2)}%)</b> · <b>R:</b> ${closeRes.trade.rMultiple ?? 0}R`,
-        `💸 <b>Fees:</b> $${(closeRes.trade.feesPaid ?? 0).toFixed(2)} · 💼 <b>Equity:</b> $${this.state.equity.toFixed(2)}`,
-        `📝 <i>${escapeTelegramHtml(exitReason)}</i>`
-      ].join('\n')
-    );
+    if (this.notifier) {
+      const closedHtml = formatTradeClosedHtml({
+        trade: closeRes.trade,
+        strategyName: this.state.strategyName,
+        equityAfter: this.state.equity,
+        council: this.state.lastCouncilDecision?.symbol === pos.symbol ? this.state.lastCouncilDecision : null,
+        classification: learningAnalysis?.mistakeClass
+      });
+      void this.notifier.sendFormattedHtml(closedHtml, `CLOSE:${closeRes.trade.id || pos.symbol}:${closeRes.trade.exitTime}`);
+    }
   }
 
   private recomputeEquity(fallbackPrice?: number): void {
@@ -1031,7 +1110,7 @@ export class PaperTrader {
         const guard = await this.dexRiskScorer.evaluateTradeGuard(payload.symbol);
         if (!guard.allowed) {
           this.appendLog('WARN', `DEX Risk Guard BLOCKED BUY on ${payload.symbol}: ${guard.reason}`);
-          this.saveState();
+          this.saveState(false);
           return this.getState();
         }
         if (existingPos && existingPos.side === 'SHORT') {
@@ -1118,7 +1197,7 @@ export class PaperTrader {
 
       this.syncPrimaryPosition();
       this.recomputeEquity(livePrice);
-      this.saveState();
+      this.saveState(false);
       return this.getState();
     });
   }
@@ -1274,7 +1353,7 @@ export class PaperTrader {
     if (autoTrade) {
       await this.tick();
     } else {
-      this.saveState();
+      this.saveState(false);
     }
     return { headlineItem: item, snapshot, state: this.getState() };
   }
@@ -1312,7 +1391,8 @@ export class PaperTrader {
       equity: this.state.equity,
       availableCash: this.state.cashBalance,
       openPositions: this.state.positions,
-      riskManager: this.riskManager
+      riskManager: this.riskManager,
+      learningState: this.learningCoordinator.getLearningCenterState()
     });
     if (sym === this.state.symbol) {
       this.state.lastCouncilDecision = councilDecision;
@@ -1612,7 +1692,7 @@ export class PaperTrader {
             `📊 Monitoring ${this.state.positions.length}/${this.state.maxConcurrentPositions} active positions | Unrealized: ${this.state.unrealizedPnl >= 0 ? '+' : ''}$${this.state.unrealizedPnl.toFixed(2)} | Equity: $${this.state.equity.toFixed(2)}`
           );
         }
-        this.saveState();
+        this.saveState(false);
       } catch (error: any) {
         const msg = error?.message || String(error);
         this.appendLog('ERROR', `Tick failed: ${msg}`);

@@ -451,9 +451,9 @@ test('PaperTrader sends HTML-safe Telegram alerts whenever a trade opens or clos
     await new Promise(resolve => setTimeout(resolve, 30));
 
     assert.equal(sentMessages.length, 2);
-    assert.match(sentMessages[0].text, /OPENED LONG BTC\/USDT/);
+    assert.match(sentMessages[0].text, /LONG POSITION OPENED[\s\S]*BTC\/USDT/);
     assert.match(sentMessages[0].text, /&lt;EMA&gt; &amp; VWAP &gt; 100/);
-    assert.match(sentMessages[1].text, /CLOSED LONG BTC\/USDT/);
+    assert.match(sentMessages[1].text, /(?:WINNING|LOSING) TRADE CLOSED[\s\S]*BTC\/USDT/);
     assert.match(sentMessages[1].text, /Manual exit &lt;target&gt;/);
   } finally {
     global.fetch = origFetch;
@@ -627,7 +627,7 @@ test('PatternAnalyzer & QuantChatAgent analyze markets, chart patterns, MTF, and
     assert.equal(res.timeframe, '15m');
     assert.ok(res.reply.includes('BTC/USDT'));
     assert.ok(res.toolsUsed.length >= 3);
-    assert.ok(Array.isArray(res.quickMetrics.councilVotes) && res.quickMetrics.councilVotes.length === 6);
+    assert.ok(Array.isArray(res.quickMetrics.councilVotes) && res.quickMetrics.councilVotes.length === 15);
     assert.ok(Array.isArray(res.followUps) && res.followUps.length >= 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

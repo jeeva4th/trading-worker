@@ -1,9 +1,14 @@
 import { MtfContext } from '../engine/confluenceEngine';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
+import { OpportunityRankingEngine, RankedOpportunity } from '../engine/opportunityRanker';
 import { RiskManager } from '../engine/riskManager';
 import { buildSharedMarketContext, SharedMarketContext } from '../intelligence/marketContext';
 import { MarketIntelligenceEngine, MarketRegimeReport, RegimeStrategyProfile } from '../intelligence/marketRegime';
+import { LearningCenterPayload } from '../learning/learningCoordinator';
+import { globalPerfMonitor } from '../monitoring/perfMonitor';
 import { MacroNewsSnapshot } from '../news';
+import { NewsIntelligenceReport } from '../news/newsIntelligence';
+import { evaluateSpecializedAgents7To15 } from './specializedAgents';
 import {
   Candle,
   CouncilAgentVote,
@@ -21,6 +26,7 @@ export interface CouncilRiskContext {
   availableCash: number;
   openPositions: Position[];
   riskManager?: RiskManager;
+  learningState?: LearningCenterPayload | null;
 }
 
 export interface CouncilDecision {
@@ -34,6 +40,10 @@ export interface CouncilDecision {
   votes: CouncilAgentVote[];
   vetoReasons: string[];
   modelBreakdown: Array<{ id: string; vote: SignalType; weight: number; reason: string }>;
+  rankedOpportunities: RankedOpportunity[];
+  newsReport?: NewsIntelligenceReport;
+  supportingAgents: string[];
+  opposingAgents: string[];
   kalmanZScore: number;
   kalmanFairPrice: number;
   suggestedPositionSize?: number;
@@ -83,9 +93,60 @@ function computeCausalKalmanEdge(candles: Candle[]) {
  */
 export class MultiAgentTradingCouncil {
   private settings: StrategySettings;
+  private evalCache = new Map<string, { decision: CouncilDecision; expiresAt: number }>();
 
   constructor(settings: Partial<StrategySettings> = {}) {
     this.settings = { ...DEFAULT_STRATEGY_SETTINGS, ...settings };
+  }
+
+  /**
+   * Asynchronous parallel-aware evaluation with configurable timeout and graceful degradation.
+   * Never executes a trade if critical Risk Management checks fail or time out.
+   */
+  async evaluateAsync(
+    candles: Candle[],
+    symbol = 'ASSET',
+    mtf?: MtfContext | null,
+    newsSnapshot?: MacroNewsSnapshot | null,
+    enforceSessionHours = false,
+    riskContext?: CouncilRiskContext,
+    timeoutMs = 2000
+  ): Promise<CouncilDecision> {
+    const t0 = performance.now();
+    try {
+      const work = Promise.resolve().then(() =>
+        this.evaluate(candles, symbol, mtf, newsSnapshot, enforceSessionHours, riskContext)
+      );
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Council evaluation timeout')), timeoutMs)
+      );
+      return await Promise.race([work, timeout]);
+    } catch {
+      // Graceful degradation: HOLD on timeout — never trade without full risk check
+      const last = candles[candles.length - 1];
+      const fallbackRegime = MarketIntelligenceEngine.analyze(candles, symbol);
+      return {
+        symbol,
+        action: 'HOLD',
+        consensusScore: 0,
+        verdict: 'DANGER',
+        riskMultiplier: 0,
+        strategyProfile: 'CAPITAL_PRESERVATION',
+        regime: fallbackRegime,
+        votes: [],
+        vetoReasons: ['Agent evaluation timeout — risk-safe HOLD'],
+        modelBreakdown: [],
+        rankedOpportunities: [],
+        supportingAgents: [],
+        opposingAgents: ['Risk Management Specialist'],
+        kalmanZScore: 0,
+        kalmanFairPrice: last?.close ?? 0,
+        signal: { type: 'HOLD', price: last?.close ?? 0, timestamp: Date.now(), reason: 'Evaluation timeout — WAIT' },
+        summary: 'WAIT: Evaluation timeout (risk-safe)'
+      };
+    } finally {
+      globalPerfMonitor.record('agentEvaluation', performance.now() - t0, `CouncilAsync(${symbol})`);
+    }
   }
 
   evaluate(
@@ -96,6 +157,18 @@ export class MultiAgentTradingCouncil {
     enforceSessionHours = false,
     riskContext?: CouncilRiskContext
   ): CouncilDecision {
+    const lastC = candles[candles.length - 1];
+    const cacheKey = lastC
+      ? `${symbol}:${candles.length}:${lastC.timestamp}:${lastC.close}:${mtf?.bias || 'N'}:${newsSnapshot?.updatedAt || 0}:${riskContext?.openPositions?.length || 0}`
+      : '';
+    if (cacheKey) {
+      const hit = this.evalCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.decision;
+      }
+    }
+
+    const tStart = performance.now();
     const ctx = buildSharedMarketContext(candles, symbol, this.settings, newsSnapshot, enforceSessionHours);
     const fallbackRegime = ctx?.regime ?? MarketIntelligenceEngine.analyze(candles, symbol, {
       adxPeriod: this.settings.adxPeriod,
@@ -123,6 +196,9 @@ export class MultiAgentTradingCouncil {
         votes: [],
         vetoReasons: ['Insufficient closed candle history'],
         modelBreakdown: [],
+        rankedOpportunities: [],
+        supportingAgents: [],
+        opposingAgents: [],
         kalmanZScore: 0,
         kalmanFairPrice: last?.close ?? 0,
         signal: holdSig,
@@ -315,7 +391,40 @@ export class MultiAgentTradingCouncil {
     };
 
     // =========================================================================
-    // PRELIMINARY DIRECTIONAL SYNTHESIS (for SL/TP & Risk Evaluation)
+    // AGENTS 7-15 + 10-STRATEGY OPPORTUNITY RANKER (Event-Driven Extensions)
+    // =========================================================================
+    const ext = evaluateSpecializedAgents7To15({
+      symbol,
+      ctx,
+      mtf,
+      newsSnapshot,
+      openPositions: riskContext?.openPositions || [],
+      learningState: riskContext?.learningState
+    });
+
+    const rankedOpportunities = OpportunityRankingEngine.evaluateAllFamilies({
+      symbol,
+      ctx,
+      settings: this.settings,
+      newsReport: ext.newsReport,
+      correlationPenalty: ext.correlationPenalty,
+      learningAdjustment: ext.learningAdjustment
+    });
+    const topOpp = rankedOpportunities.find(o => o.passed) || rankedOpportunities[0] || null;
+
+    // Update Agent 13 (Trade Opportunity Scanner) with top ranked discovery
+    const agent13Idx = ext.votes.findIndex(v => v.agent === 'Trade Opportunity Scanner');
+    if (agent13Idx >= 0 && topOpp) {
+      ext.votes[agent13Idx] = {
+        ...ext.votes[agent13Idx],
+        vote: topOpp.passed ? topOpp.side : 'HOLD',
+        confidence: topOpp.confidenceScore,
+        reason: `${topOpp.family} ${topOpp.side} (${topOpp.confidenceScore}/100, EV +${topOpp.expectedValueR}R, R:R 1:${topOpp.riskRewardRatio}) [${rankedOpportunities.length} setups]`
+      };
+    }
+
+    // =========================================================================
+    // PRELIMINARY DIRECTIONAL SYNTHESIS (Agents 1-4 + Agent 9/10 + Ranker)
     // =========================================================================
     const specialistAgents = [agent1, agent2, agent3, agent4];
     let buyScore = 0;
@@ -337,29 +446,34 @@ export class MultiAgentTradingCouncil {
       }
     }
 
+    const minConf = this.settings.minSetupConfidence ?? 65;
     let candidateSide: SignalType =
       buyScore > sellScore && buyCount >= 2 && sellCount === 0
         ? 'BUY'
         : sellScore > buyScore && sellCount >= 2 && buyCount === 0
           ? 'SELL'
-          : 'HOLD';
+          : (topOpp && topOpp.passed && topOpp.confidenceScore >= minConf && (topOpp.side === 'BUY' ? sellCount === 0 : buyCount === 0))
+            ? topOpp.side
+            : 'HOLD';
 
     // Regime-aware directional gating (Phase 3)
     if (strategyProfile === 'CAPITAL_PRESERVATION') {
       candidateSide = 'HOLD';
     }
 
-    // Optimal Structural Stop-Loss & Take-Profit
+    // Optimal Structural Stop-Loss & Take-Profit (prefer topOpp if aligned, else structural)
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
     const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.30);
-    const minStopDist = Math.max(atr * 1.8, Math.min(atr * 4.5, minCostSafeStopDist));
+    const minStopDist = Math.max(atr * 1.6, Math.min(atr * 4.5, minCostSafeStopDist));
     const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2);
 
     const nearestSupport = sr.supportLevels[0] ?? sweeps.sellSideLiquidity;
     const nearestResistance = sr.resistanceLevels[0] ?? sweeps.buySideLiquidity;
-    const rawAutoSl = candidateSide === 'SELL'
-      ? Math.max(current.close + minStopDist, Math.min(current.close + atr * 3.5, nearestResistance + atr * 0.5))
-      : Math.min(current.close - minStopDist, Math.max(current.close - atr * 3.5, nearestSupport - atr * 0.5));
+    const rawAutoSl = (topOpp && topOpp.side === candidateSide)
+      ? topOpp.stopLoss
+      : candidateSide === 'SELL'
+        ? Math.max(current.close + minStopDist, Math.min(current.close + atr * 3.5, nearestResistance + atr * 0.5))
+        : Math.min(current.close - minStopDist, Math.max(current.close - atr * 3.5, nearestSupport - atr * 0.5));
 
     const sl = (this.settings.slPercent && this.settings.slPercent > 0)
       ? (candidateSide === 'SELL' ? current.close * (1 + this.settings.slPercent / 100) : current.close * (1 - this.settings.slPercent / 100))
@@ -368,7 +482,9 @@ export class MultiAgentTradingCouncil {
     const riskDist = Math.max(atr * 0.8, Math.abs(current.close - sl));
     const tp = (this.settings.tpPercent && this.settings.tpPercent > 0)
       ? (candidateSide === 'SELL' ? current.close * (1 - this.settings.tpPercent / 100) : current.close * (1 + this.settings.tpPercent / 100))
-      : (candidateSide === 'SELL' ? current.close - riskDist * minRr : current.close + riskDist * minRr);
+      : (topOpp && topOpp.side === candidateSide)
+        ? topOpp.takeProfit
+        : (candidateSide === 'SELL' ? current.close - riskDist * minRr : current.close + riskDist * minRr);
 
     // =========================================================================
     // AGENT 5 — RISK MANAGEMENT SPECIALIST (Veto Authority)
@@ -421,7 +537,9 @@ export class MultiAgentTradingCouncil {
           stopLoss: sl,
           openPositions: riskContext.openPositions,
           feeBps: this.settings.feeBps,
-          slippageBps: this.settings.slippageBps
+          slippageBps: this.settings.slippageBps,
+          correlationPenalty: ext.correlationPenalty,
+          atrPercentile: regime.atrPercentile
         });
         suggestedPositionSize = sizeRes.quantity;
         if (sizeRes.quantity <= 0 || sizeRes.notionalUsd < 10) {
@@ -456,23 +574,26 @@ export class MultiAgentTradingCouncil {
         : Math.max(buyScore, sellScore);
 
     const alignedCount = candidateSide === 'BUY' ? buyCount : candidateSide === 'SELL' ? sellCount : 0;
-    const alignMult = alignedCount >= 4 ? 1.12 : alignedCount === 3 ? 1.03 : alignedCount === 2 ? 0.94 : 0.85;
-    let consensusScore = Math.max(0, Math.min(100, Math.round(activeConf * alignMult)));
+    const alignMult = alignedCount >= 4 ? 1.12 : alignedCount === 3 ? 1.03 : alignedCount === 2 ? 0.94 : 0.96;
+    const baseConsensus = (topOpp && topOpp.passed && topOpp.side === candidateSide && alignedCount < 2)
+      ? topOpp.confidenceScore
+      : Math.round(activeConf * alignMult + ext.learningAdjustment);
+    let consensusScore = Math.max(0, Math.min(100, baseConsensus));
     if (riskVeto) consensusScore = Math.min(consensusScore, 39);
 
-    const minConf = this.settings.minSetupConfidence ?? 65;
+    const strategyTriggered = Boolean(topOpp && topOpp.passed && topOpp.side === candidateSide && topOpp.confidenceScore >= minConf);
     const directorApproved =
       candidateSide !== 'HOLD' &&
       !riskVeto &&
-      alignedCount >= 2 &&
+      (alignedCount >= 2 || strategyTriggered) &&
       consensusScore >= minConf;
 
     const finalAction: SignalType = directorApproved ? candidateSide : 'HOLD';
     const directorReason = directorApproved
-      ? `${finalAction} [${strategyProfile}]: ${alignedCount}/4 specialists aligned (${consensusScore}/100), R:R 1:${rrActual.toFixed(2)}`
+      ? `${finalAction} [${topOpp?.family || strategyProfile}]: ${alignedCount}/4 core + 15-agent council (${consensusScore}/100, R:R 1:${rrActual.toFixed(2)})`
       : riskVeto
         ? `WAIT (Veto): ${vetoReasons[0]}`
-        : `WAIT: ${alignedCount}/4 aligned, score ${consensusScore}/100 (need >= ${minConf})`;
+        : `WAIT: ${alignedCount}/4 core aligned, score ${consensusScore}/100 (need >= ${minConf})`;
 
     const agent6: CouncilAgentVote = {
       agent: 'Strategy Director',
@@ -483,7 +604,9 @@ export class MultiAgentTradingCouncil {
       reason: directorReason
     };
 
-    const votes = [agent1, agent2, agent3, agent4, agent5, agent6];
+    const votes = [agent1, agent2, agent3, agent4, agent5, agent6, ...ext.votes];
+    const supportingAgents = votes.filter(v => finalAction !== 'HOLD' && v.vote === finalAction).map(v => v.agent);
+    const opposingAgents = votes.filter(v => (finalAction !== 'HOLD' && v.vote !== 'HOLD' && v.vote !== finalAction) || v.veto).map(v => v.agent);
     const verdict: CouncilDecision['verdict'] =
       riskVeto || consensusScore < 40
         ? 'DANGER'
@@ -568,7 +691,7 @@ export class MultiAgentTradingCouncil {
           diagnostics
         };
 
-    return {
+    const decision: CouncilDecision = {
       symbol,
       action: finalAction,
       consensusScore,
@@ -584,12 +707,23 @@ export class MultiAgentTradingCouncil {
         weight: v.weight,
         reason: v.reason
       })),
+      rankedOpportunities,
+      newsReport: ext.newsReport,
+      supportingAgents,
+      opposingAgents,
       kalmanZScore: Number(kalman.zScore.toFixed(3)),
       kalmanFairPrice: Number(kalman.fairPrice.toFixed(4)),
       suggestedPositionSize,
       signal,
       summary
     };
+
+    if (cacheKey) {
+      if (this.evalCache.size > 60) this.evalCache.clear();
+      this.evalCache.set(cacheKey, { decision, expiresAt: Date.now() + 1500 });
+    }
+    globalPerfMonitor.record('agentEvaluation', performance.now() - tStart, `Council(${symbol})`);
+    return decision;
   }
 }
 

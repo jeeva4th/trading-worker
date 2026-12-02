@@ -224,6 +224,21 @@ export class TelegramNotifier {
     return this.getPublicConfig();
   }
 
+  async sendFormattedHtml(html: string, dedupKey?: string, dedupMs = 60_000): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
+    if (!this.config.enabled || !this.config.botToken || !this.config.chatId) {
+      return { ok: false, skipped: true };
+    }
+    if (dedupKey) {
+      const now = Date.now();
+      const prev = this.lastAlertByKey.get(dedupKey);
+      if (prev && now - prev < dedupMs) {
+        return { ok: true, skipped: true };
+      }
+      this.lastAlertByKey.set(dedupKey, now);
+    }
+    return this.sendChunkedMessage(html, this.config.chatId);
+  }
+
   async sendRawMessage(text: string, targetChatId?: string): Promise<{ ok: boolean; error?: string }> {
     const chatId = targetChatId || this.config.chatId;
     if (!this.config.botToken || !chatId) {

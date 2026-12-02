@@ -126,7 +126,10 @@
           const res = await fetch('/api/learning/experiment', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({})
+            body: JSON.stringify({
+              symbol: (window.state && window.state.symbol) || 'XAU/USD',
+              timeframe: (window.state && window.state.timeframe) || '1h'
+            })
           });
           const j = await res.json();
           if (j.learningState) renderLearningCenter(j.learningState);
@@ -137,6 +140,8 @@
       });
     }
     fetchLearningStatus();
-    setInterval(fetchLearningStatus, 15000);
+    setInterval(() => {
+      if (!document.hidden) fetchLearningStatus();
+    }, 5000);
   });
 })();

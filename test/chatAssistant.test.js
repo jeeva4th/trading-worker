@@ -72,7 +72,7 @@ test('QuantChatAgent answers 6-agent status, why losing money, F&O honesty, and 
   });
 
   assert.equal(res1.symbol, 'XAU/USD');
-  assert.equal(res1.quickMetrics.councilVotes.length, 6);
+  assert.equal(res1.quickMetrics.councilVotes.length, 15);
   assert.ok(res1.reply.includes('6-Agent Council Status'));
   assert.ok(chunks.length > 0);
 

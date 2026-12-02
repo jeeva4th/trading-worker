@@ -327,11 +327,18 @@ export class AgentMemoryStore {
   }
 
   computeAgentProfiles(): AgentPerformanceProfile[] {
-    const names = new Set([...DEFAULT_AGENT_NAMES, ...this.state.decisions.map(d => d.agent)]);
+    const legacyMap: Record<string, string> = {
+      'Regime Sentinel': 'Strategy Director',
+      'Structure & Liquidity': 'Market Structure Analyst',
+      'Multi-Model Alpha': 'Technical Analyst',
+      'Kalman & Flow': 'Price Action Specialist',
+      'Risk Critic': 'Risk Management Specialist'
+    };
+    const normalizeAgent = (name: string) => legacyMap[name] || name;
     const profiles: AgentPerformanceProfile[] = [];
 
-    for (const agent of names) {
-      const all = this.state.decisions.filter(d => d.agent === agent);
+    for (const agent of DEFAULT_AGENT_NAMES) {
+      const all = this.state.decisions.filter(d => normalizeAgent(d.agent) === agent);
       const isAligned = (d: AgentDecisionRecord) =>
         (d.tradeSide === 'LONG' && d.vote === 'BUY') || (d.tradeSide === 'SHORT' && d.vote === 'SELL');
       const aligned = all.filter(isAligned);

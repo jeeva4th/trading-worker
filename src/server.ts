@@ -22,6 +22,7 @@ import { TelegramNotifier } from './notifications/telegram';
 import { createStrategy, EmaVwapLiquidityStrategy, STRATEGY_CATALOG } from './strategies';
 import { ConfluenceEntryEngine } from './engine/confluenceEngine';
 import { MultiAgentTradingCouncil } from './agents/tradingCouncil';
+import { globalPerfMonitor } from './monitoring/perfMonitor';
 import { Candle, DEFAULT_STRATEGY_SETTINGS, StrategyId, StrategySettings } from './types';
 import { parseTradingViewInput } from './utils/tradingviewParser';
 import { registerPersistMirror } from './utils/logger';
@@ -108,7 +109,15 @@ const aiConfigStore = new AiConfigStore(DATA_DIR);
 const quantChatAgent = new QuantChatAgent(exchange, paperTrader, economicNewsEngine, aiConfigStore);
 const dexRiskScorer = new DexRiskScorer();
 const dexPoolAggregator = new DexPoolAggregator();
-const liveTickStateCache = new Map<string, { candles: Candle[]; open24h: number; open24hAt: number }>();
+const liveTickStateCache = new Map<string, {
+  candles: Candle[];
+  open24h: number;
+  open24hAt: number;
+  lastKlineAt?: number;
+  lastAnalytics?: ReturnType<typeof computeMarketAnalytics>;
+  lastAnalyticsAt?: number;
+  lastAnalyticsPrice?: number;
+}>();
 const fastPriceCache = new Map<string, { price: number; expiresAt: number }>();
 const brainPayloadCache = new Map<string, { data: unknown; expiresAt: number }>();
 
@@ -460,6 +469,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/system/performance' && req.method === 'GET') {
+      sendJson(res, 200, globalPerfMonitor.getReport());
+      return true;
+    }
+
     if (url.pathname === '/api/sync/status' && req.method === 'GET') {
       sendJson(res, 200, {
         syncEnabled: Boolean(SYNC_SECRET),
@@ -574,12 +588,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
       const cacheKey = `${symbol}:${timeframe}:${strategyId}`;
 
+      let entry = liveTickStateCache.get(cacheKey);
+      const needsKlineRefresh = !entry || !entry.lastKlineAt || (Date.now() - entry.lastKlineAt > 1800);
       const [recentCandles, fastPrice] = await Promise.all([
-        exchange.fetchFastKlines(symbol, timeframe, 2).catch(() => null),
+        needsKlineRefresh ? exchange.fetchFastKlines(symbol, timeframe, 2).catch(() => null) : Promise.resolve(null),
         exchange.fetchFastPrice(symbol).catch(() => null)
       ]);
-
-      let entry = liveTickStateCache.get(cacheKey);
+      if (entry && needsKlineRefresh) entry.lastKlineAt = Date.now();
       if (!entry) {
         const [baseCandles, ticker24h] = await Promise.all([
           exchange.fetchCandles(symbol, timeframe, 260),
@@ -623,11 +638,26 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         close: livePrice
       };
 
-      const analytics = computeMarketAnalytics(entry.candles, symbol, timeframe, strategyId, settings);
+      const tTick0 = performance.now();
+      const priceMovedEnough = !entry.lastAnalyticsPrice || Math.abs(livePrice - entry.lastAnalyticsPrice) / entry.lastAnalyticsPrice >= 0.0005;
+      const analyticsExpired = !entry.lastAnalytics || !entry.lastAnalyticsAt || (Date.now() - entry.lastAnalyticsAt > 1200);
+      const analytics = (needsKlineRefresh || priceMovedEnough || analyticsExpired)
+        ? globalPerfMonitor.measureSync('calculation', `LiveTickAnalytics(${symbol})`, () =>
+            computeMarketAnalytics(entry.candles, symbol, timeframe, strategyId, settings)
+          )
+        : entry.lastAnalytics!;
+      if (needsKlineRefresh || priceMovedEnough || analyticsExpired) {
+        entry.lastAnalytics = analytics;
+        entry.lastAnalyticsAt = Date.now();
+        entry.lastAnalyticsPrice = livePrice;
+      }
+
+      paperTrader.updateMarkPriceIncremental(symbol, livePrice);
       const changePercent = entry.open24h > 0 ? ((livePrice - entry.open24h) / entry.open24h) * 100 : 0;
 
       const workerState = paperTrader.getState();
       const liveStats = await computeLivePortfolioStats(workerState, symbol, livePrice);
+      globalPerfMonitor.record('httpApi', performance.now() - tTick0, `GET /api/live-tick (${symbol})`);
 
       sendJson(res, 200, {
         symbol,
@@ -1137,6 +1167,39 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/risk/profile' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const profile = String(body.profile || 'BALANCED').toUpperCase() as any;
+      const cfg = paperTrader.setRiskProfile(profile);
+      sendJson(res, 200, { ok: true, profile, riskConfig: cfg });
+      return true;
+    }
+
+    if (url.pathname === '/api/opportunities/rank' && req.method === 'GET') {
+      const state = paperTrader.getState();
+      const targetSymbol = url.searchParams.get('symbol') || state.symbol || 'XAU/USD';
+      const targetTf = url.searchParams.get('timeframe') || state.timeframe || '15m';
+      const candles = await exchange.fetchCandles(targetSymbol, targetTf, 250);
+      const council = new MultiAgentTradingCouncil(state.settings).evaluate(candles, targetSymbol, null, null, false, {
+        equity: state.equity,
+        availableCash: state.cashBalance,
+        openPositions: state.positions,
+        learningState: paperTrader.getLearningCenterState()
+      });
+      sendJson(res, 200, {
+        symbol: targetSymbol,
+        timeframe: targetTf,
+        regime: council.regime.detailedRegime,
+        action: council.action,
+        consensusScore: council.consensusScore,
+        rankedOpportunities: council.rankedOpportunities,
+        supportingAgents: council.supportingAgents,
+        opposingAgents: council.opposingAgents,
+        newsReport: council.newsReport
+      });
+      return true;
+    }
+
     if (url.pathname === '/api/analyst/briefing' && req.method === 'GET') {
       const state = paperTrader.getState();
       const targetSymbol = url.searchParams.get('symbol') || state.symbol || 'XAU/USD';
@@ -1487,7 +1550,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (url.pathname === '/api/worker/brain' && req.method === 'GET') {
       const state = paperTrader.getState();
       const targetSymbol = url.searchParams.get('symbol') || state.symbol || 'XAU/USD';
-      const cacheKey = `${targetSymbol}:${state.timeframe}:${state.strategyId}:${state.trades.length}:${state.positions.length}:${state.logs.length}`;
+      const targetTf = url.searchParams.get('timeframe') || state.timeframe || '15m';
+      const cacheKey = `${targetSymbol}:${targetTf}:${state.strategyId}:${state.trades.length}:${state.positions.length}:${state.logs.length}`;
       const cached = brainPayloadCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         sendJson(res, 200, cached.data);
@@ -1496,9 +1560,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
       const tStart = Date.now();
       const liveStats = await computeLivePortfolioStats(state);
-      const candles = await exchange.fetchCandles(targetSymbol, state.timeframe, 260).catch(() => []);
+      const candles = await exchange.fetchCandles(targetSymbol, targetTf, 260).catch(() => []);
       const analytics = candles.length >= 25
-        ? computeMarketAnalytics(candles, targetSymbol, state.timeframe, state.strategyId, state.settings)
+        ? computeMarketAnalytics(candles, targetSymbol, targetTf, state.strategyId, state.settings)
         : null;
       const kalman = computeKalmanSeries(candles.slice(-60));
       const council = candles.length >= 48
@@ -1606,7 +1670,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         latencyMs: Date.now() - tStart,
         running: state.running,
         symbol: targetSymbol,
-        timeframe: state.timeframe,
+        timeframe: targetTf,
         strategyId: state.strategyId,
         strategyName: analytics?.strategyName || state.strategyName,
         regime: analytics?.metrics?.regime || 'ADAPTIVE SCAN',
@@ -1684,7 +1748,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         council,
         quant: buildQuantIntelligence({
           symbol: targetSymbol,
-          timeframe: state.timeframe,
+          timeframe: targetTf,
           candles,
           council,
           riskSnapshot: riskSnap,

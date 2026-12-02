@@ -2020,11 +2020,15 @@
         const cls = v.veto ? 'veto' : v.vote === 'BUY' ? 'buy' : v.vote === 'SELL' ? 'sell' : '';
         return `<div class="qo-log-row"><span class="qo-log-tag ${cls}">${v.veto ? 'VETO' : v.vote}</span><span style="color:#e2e8f0;">${v.agent} (${v.confidence}%)</span><span class="muted">· ${v.reason}</span></div>`;
       });
-      const modelLine = models.length
-        ? [`<div class="qo-log-row"><span class="qo-log-tag link">MODELS</span><span>${models.map(m => `${m.id.replace('_liquidity', '')}:${m.vote}`).join(' · ')}</span></div>`]
+      const opps = council.rankedOpportunities || [];
+      const oppLine = opps.length
+        ? [`<div class="qo-log-row"><span class="qo-log-tag link">TOP OPP</span><span>${opps.slice(0, 3).map(o => `${o.family}:${o.side}(${o.confidenceScore}%, EV +${o.expectedValueR}R)`).join(' · ')}</span></div>`]
+        : [];
+      const newsLine = council.newsReport
+        ? [`<div class="qo-log-row"><span class="qo-log-tag score">NEWS</span><span>${council.newsReport.summary}</span></div>`]
         : [];
       const scoreLine = [`<div class="qo-log-row"><span class="qo-log-tag score">SCORE</span><span>${vp.score ?? 50} · ${vp.verdict || 'RISKY'} · Kalman z=${council.kalmanZScore ?? 0}</span></div>`];
-      councilEl.innerHTML = [...agentLines, ...modelLine, ...scoreLine].join('') || '<div class="muted">Warming up 6-agent intelligence council...</div>';
+      councilEl.innerHTML = [...agentLines, ...oppLine, ...newsLine, ...scoreLine].join('') || '<div class="muted">Warming up 15-agent intelligence...</div>';
     }
 
     const traceEl = document.getElementById('brain-decision-trace');
@@ -2042,8 +2046,8 @@
 
     // Operator Map Inspector stats
     const aligned = (council.votes || []).filter(v => v.vote !== 'HOLD' && !v.veto).length;
-    setText('brain-op-aligned', `${aligned} / ${(council.votes || []).length || 6}`);
-    setText('brain-op-models', `${(council.modelBreakdown || []).length || 6} / 6`);
+    setText('brain-op-aligned', `${aligned} / ${(council.votes || []).length || 15}`);
+    setText('brain-op-models', `${(council.rankedOpportunities || []).length || 0} / 10`);
     setText('brain-op-clusters', '3');
     setText('brain-op-z', `${Number(council.kalmanZScore || 0).toFixed(2)}`);
     setText('brain-op-score', `${vp.score ?? 50}`, vp.verdict === 'CLEAN' ? 'green' : vp.verdict === 'DANGER' ? 'red' : 'amber');
@@ -2146,7 +2150,11 @@
   async function refreshBrain(tickBoost = false) {
     try {
       const sym = window.state?.symbol || '';
-      const q = sym ? `?symbol=${encodeURIComponent(sym)}` : '';
+      const tf = window.state?.timeframe || '';
+      const params = new URLSearchParams();
+      if (sym) params.set('symbol', sym);
+      if (tf) params.set('timeframe', tf);
+      const q = params.toString() ? `?${params.toString()}` : '';
       const res = await fetch(`/api/worker/brain${q}`);
       if (!res.ok) return;
       const data = await res.json();

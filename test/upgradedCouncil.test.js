@@ -47,8 +47,8 @@ test('6 Specialized Agents evaluate independently and Strategy Director synthesi
   const council = new MultiAgentTradingCouncil({ minSetupConfidence: 60 });
   const decision = council.evaluate(bullCandles, 'BTC/USDT');
 
-  assert.equal(decision.votes.length, 6);
-  const expectedNames = [
+  assert.equal(decision.votes.length, 15);
+  const expectedCoreNames = [
     'Market Structure Analyst',
     'Liquidity Intelligence',
     'Technical Analyst',
@@ -56,7 +56,7 @@ test('6 Specialized Agents evaluate independently and Strategy Director synthesi
     'Risk Management Specialist',
     'Strategy Director'
   ];
-  assert.deepEqual(decision.votes.map(v => v.agent), expectedNames);
+  assert.deepEqual(decision.votes.slice(0, 6).map(v => v.agent), expectedCoreNames);
   assert.ok(['BUY', 'SELL', 'HOLD'].includes(decision.action));
   assert.ok(decision.strategyProfile);
 });

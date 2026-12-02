@@ -1,16 +1,26 @@
 import { Position, RiskStateSnapshot } from '../types';
 
+export type RiskProfileName = 'CONSERVATIVE' | 'BALANCED' | 'AGGRESSIVE' | 'VERY_AGGRESSIVE';
+
+export const RISK_PROFILES: Record<RiskProfileName, { riskPerTradePercent: number; maxDailyLossPercent: number; maxPortfolioHeatPercent: number; minRiskRewardRatio: number }> = {
+  CONSERVATIVE: { riskPerTradePercent: 0.25, maxDailyLossPercent: 1.5, maxPortfolioHeatPercent: 1.5, minRiskRewardRatio: 2.2 },
+  BALANCED: { riskPerTradePercent: 0.5, maxDailyLossPercent: 2.0, maxPortfolioHeatPercent: 2.0, minRiskRewardRatio: 2.0 },
+  AGGRESSIVE: { riskPerTradePercent: 0.75, maxDailyLossPercent: 3.0, maxPortfolioHeatPercent: 3.0, minRiskRewardRatio: 1.8 },
+  VERY_AGGRESSIVE: { riskPerTradePercent: 1.0, maxDailyLossPercent: 4.0, maxPortfolioHeatPercent: 4.0, minRiskRewardRatio: 1.6 }
+};
+
 export interface RiskConfig {
-  riskPerTradePercent: number;      // Default: 0.5%
+  riskProfile?: RiskProfileName;
+  riskPerTradePercent: number;      // Default: 0.5% (BALANCED)
   maxDailyLossPercent: number;      // Default: 2.0%
   maxDailyTrades: number;           // Default: 12
   maxConsecutiveLosses: number;     // Default: 3
   dailyProfitTargetPercent: number; // Default: 6.0% (0 disables)
-  maxOpenPositions: number;         // Default: 5
+  maxOpenPositions: number;         // Default: 1
   lossCooldownMinutes: number;      // Default: 30
   minRiskRewardRatio: number;       // Default: 2.0 (1:2)
-  maxPortfolioHeatPercent: number;  // Default: 3.0% max total open risk
-  maxPositionAllocationPercent: number; // Cap single-trade capital allocation (default 35%)
+  maxPortfolioHeatPercent: number;  // Default: 2.0% max total open risk
+  maxPositionAllocationPercent: number; // Cap single-trade capital allocation (default 25%)
 }
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
@@ -107,6 +117,12 @@ export class RiskManager {
 
   getConfig(): RiskConfig {
     return { ...this.config };
+  }
+
+  setRiskProfile(profile: RiskProfileName): RiskConfig {
+    const preset = RISK_PROFILES[profile];
+    if (!preset) return this.getConfig();
+    return this.updateConfig({ ...preset, riskProfile: profile });
   }
 
   updateConfig(partial: Partial<RiskConfig>): RiskConfig {
@@ -293,6 +309,8 @@ export class RiskManager {
     feeBps?: number;
     slippageBps?: number;
     convictionMultiplier?: number;
+    correlationPenalty?: number; // 0 to 0.5
+    atrPercentile?: number;      // 0 to 100
   }): PositionSizeResult {
     const safePrice = Math.max(1e-12, params.entryPrice);
     const stopDistance = Math.max(safePrice * 0.001, Math.abs(safePrice - params.stopLoss));
@@ -300,9 +318,14 @@ export class RiskManager {
     const remainingHeatPct = Math.max(0, this.config.maxPortfolioHeatPercent - currentHeatPct);
 
     const convMult = params.convictionMultiplier && params.convictionMultiplier > 0
-      ? Math.min(1.5, Math.max(0.5, params.convictionMultiplier))
+      ? Math.min(1.35, Math.max(0.5, params.convictionMultiplier))
       : 1.0;
-    const scaledRiskPct = this.config.riskPerTradePercent * convMult;
+    const corrScale = 1 - Math.min(0.5, Math.max(0, params.correlationPenalty ?? 0));
+    const volScale = params.atrPercentile && params.atrPercentile >= 85 ? 0.75 : 1.0;
+    // Anti-martingale: never increase size after consecutive losses
+    const lossScale = this.state.consecutiveLosses >= 2 ? 0.75 : 1.0;
+
+    const scaledRiskPct = this.config.riskPerTradePercent * convMult * corrScale * volScale * lossScale;
     const effectiveRiskPct = Math.min(scaledRiskPct, remainingHeatPct);
     const cappedByHeat = effectiveRiskPct < this.config.riskPerTradePercent;
     const riskUsd = Math.max(0, params.equity * (effectiveRiskPct / 100));
