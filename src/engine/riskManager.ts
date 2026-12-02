@@ -13,6 +13,7 @@ export interface RiskConfig {
   riskProfile?: RiskProfileName;
   riskPerTradePercent: number;      // Default: 0.5% (BALANCED)
   maxDailyLossPercent: number;      // Default: 2.0%
+  maxWeeklyLossPercent?: number;    // Default: 5.0%
   maxDailyTrades: number;           // Default: 12
   maxConsecutiveLosses: number;     // Default: 3
   dailyProfitTargetPercent: number; // Default: 6.0% (0 disables)
@@ -26,6 +27,7 @@ export interface RiskConfig {
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
   riskPerTradePercent: 0.5,
   maxDailyLossPercent: 2.0,
+  maxWeeklyLossPercent: 5.0,
   maxDailyTrades: 12,
   maxConsecutiveLosses: 3,
   dailyProfitTargetPercent: 6.0,
@@ -57,6 +59,13 @@ function getUtcDayKey(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
 
+function getUtcWeekKey(ts: number): string {
+  const d = new Date(ts);
+  const utcDay = d.getUTCDay() || 7;
+  const monday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - utcDay + 1));
+  return monday.toISOString().slice(0, 10);
+}
+
 function getCorrelationBucket(symbol: string): string {
   const upper = symbol.trim().toUpperCase();
   if (upper.includes('XAU') || upper.includes('GOLD')) return 'GOLD';
@@ -83,13 +92,16 @@ export class RiskManager {
   private config: RiskConfig;
   private state: {
     dayKey: string;
+    weekKey: string;
     dailyStartEquity: number;
+    weeklyStartEquity: number;
     dailyTradesCount: number;
     consecutiveLosses: number;
     lastLossAt: number | null;
     cooldownUntil: number | null;
     dailyProfitTargetHit: boolean;
     dailyLossLimitHit: boolean;
+    weeklyLossLimitHit: boolean;
     emergencyShutdown: boolean;
     killSwitchReason: string | null;
   };
@@ -103,13 +115,16 @@ export class RiskManager {
     this.config = { ...DEFAULT_RISK_CONFIG, ...config };
     this.state = {
       dayKey: savedState?.dayKey || getUtcDayKey(now),
+      weekKey: getUtcWeekKey(now),
       dailyStartEquity: savedState?.dailyStartEquity && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : initialEquity,
+      weeklyStartEquity: savedState?.dailyStartEquity && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : initialEquity,
       dailyTradesCount: savedState?.dailyTradesCount ?? 0,
       consecutiveLosses: savedState?.consecutiveLosses ?? 0,
       lastLossAt: savedState?.lastLossAt ?? null,
       cooldownUntil: savedState?.cooldownUntil ?? null,
       dailyProfitTargetHit: Boolean(savedState?.dailyProfitTargetHit),
       dailyLossLimitHit: Boolean(savedState?.dailyLossLimitHit),
+      weeklyLossLimitHit: false,
       emergencyShutdown: Boolean(savedState?.emergencyShutdown),
       killSwitchReason: savedState?.killSwitchReason ?? null
     };
@@ -145,16 +160,23 @@ export class RiskManager {
 
   rollDayIfNeeded(currentEquity: number, now = Date.now()): boolean {
     const today = getUtcDayKey(now);
+    const thisWeek = getUtcWeekKey(now);
+    let rolled = false;
+    if (thisWeek !== this.state.weekKey) {
+      this.state.weekKey = thisWeek;
+      this.state.weeklyStartEquity = Math.max(1, currentEquity);
+      this.state.weeklyLossLimitHit = false;
+      rolled = true;
+    }
     if (today !== this.state.dayKey) {
       this.state.dayKey = today;
       this.state.dailyStartEquity = Math.max(1, currentEquity);
       this.state.dailyTradesCount = 0;
       this.state.dailyProfitTargetHit = false;
       this.state.dailyLossLimitHit = false;
-      // Preserve consecutiveLosses/cooldown across midnight unless emergency was daily-only; manual kill switch stays active
-      return true;
+      rolled = true;
     }
-    return false;
+    return rolled;
   }
 
   computePortfolioHeatPercent(openPositions: Position[], currentEquity: number): number {
@@ -185,6 +207,12 @@ export class RiskManager {
     if (dailyPnlPct <= -Math.abs(this.config.maxDailyLossPercent)) {
       this.state.dailyLossLimitHit = true;
     }
+    const weekBase = Math.max(1, this.state.weeklyStartEquity);
+    const weeklyPnlPct = ((currentEquity - weekBase) / weekBase) * 100;
+    const maxWeekly = this.config.maxWeeklyLossPercent ?? 5.0;
+    if (weeklyPnlPct <= -Math.abs(maxWeekly)) {
+      this.state.weeklyLossLimitHit = true;
+    }
     if (this.config.dailyProfitTargetPercent > 0 && dailyPnlPct >= this.config.dailyProfitTargetPercent) {
       this.state.dailyProfitTargetHit = true;
     }
@@ -214,6 +242,9 @@ export class RiskManager {
     }
     if (this.state.dailyLossLimitHit) {
       reasons.push(`Maximum daily loss limit (${this.config.maxDailyLossPercent}%) reached`);
+    }
+    if (this.state.weeklyLossLimitHit) {
+      reasons.push(`Maximum weekly loss limit (${this.config.maxWeeklyLossPercent ?? 5.0}%) reached`);
     }
     if (this.state.dailyProfitTargetHit) {
       reasons.push(`Daily profit target (+${this.config.dailyProfitTargetPercent}%) reached — capital locked`);
