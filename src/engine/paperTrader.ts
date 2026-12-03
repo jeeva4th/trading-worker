@@ -238,6 +238,7 @@ export class PaperTrader {
       lossCooldownMinutes: this.state.settings.lossCooldownMinutes ?? 30,
       minRiskRewardRatio: this.state.settings.minRiskRewardRatio ?? 2.0,
       maxPortfolioHeatPercent: this.state.settings.maxPortfolioHeatPercent ?? 3.0,
+      maxPositionAllocationPercent: this.state.maxConcurrentPositions >= 8 ? 10.0 : 25.0,
       ...(this.state.riskConfig || {})
     };
     this.riskManager = new RiskManager(
@@ -602,7 +603,7 @@ export class PaperTrader {
     return this.getState();
   }
 
-  reset(initialBalance = 10000): PaperWorkerState {
+  reset(initialBalance = 100000): PaperWorkerState {
     const wasRunning = this.state.running;
     if (wasRunning) this.stop();
     this.state = this.createDefaultState(
@@ -1401,18 +1402,22 @@ export class PaperTrader {
     if (!this.notifier) return;
     const d = evalRes.signal.diagnostics;
 
-    if (opened && d?.isGreatEntry) {
+    const is80PlusEntry =
+      evalRes.score >= 80 &&
+      (evalRes.fused.action === 'BUY' || evalRes.fused.action === 'SELL' || evalRes.signal.type !== 'HOLD');
+
+    if ((opened && d?.isGreatEntry) || is80PlusEntry) {
       void this.notifier.notifyEntrySetup({
         symbol: evalRes.sym,
         timeframe: this.state.timeframe,
         price: evalRes.latest.close,
         stopLoss: evalRes.signal.stopLoss ?? evalRes.latest.close - 2 * evalRes.atr,
         takeProfit: evalRes.signal.takeProfit ?? evalRes.latest.close + 4 * evalRes.atr,
-        reason: evalRes.signal.reason,
+        reason: evalRes.signal.reason || evalRes.fused.reason,
         candleTimestamp: evalRes.latest.timestamp,
         diagnostics: d
       });
-      return;
+      if (opened) return;
     }
 
     if (!opened && evalRes.fused.action === 'HOLD' && d) {
