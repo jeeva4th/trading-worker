@@ -584,16 +584,45 @@ export class MultiAgentTradingCouncil {
 
     const alignedCount = candidateSide === 'BUY' ? buyCount : candidateSide === 'SELL' ? sellCount : 0;
     const alignMult = alignedCount >= 4 ? 1.12 : alignedCount === 3 ? 1.03 : alignedCount === 2 ? 0.94 : 0.96;
+    const orderFlowSnap = riskContext?.orderFlow;
+    let precisionAdj = ext.learningAdjustment;
+    if (candidateSide !== 'HOLD' && mtf) {
+      if ((candidateSide === 'BUY' && mtf.bias === 'BULLISH') || (candidateSide === 'SELL' && mtf.bias === 'BEARISH')) {
+        precisionAdj += 5;
+      } else if ((candidateSide === 'BUY' && mtf.bias === 'BEARISH') || (candidateSide === 'SELL' && mtf.bias === 'BULLISH')) {
+        precisionAdj -= 7;
+      }
+    }
+    if (candidateSide !== 'HOLD' && orderFlowSnap) {
+      if ((candidateSide === 'BUY' && orderFlowSnap.flowBias === 'BULLISH') || (candidateSide === 'SELL' && orderFlowSnap.flowBias === 'BEARISH')) {
+        precisionAdj += 5;
+      } else if (
+        orderFlowSnap.flowConfidence >= 65 &&
+        ((candidateSide === 'BUY' && orderFlowSnap.flowBias === 'BEARISH') || (candidateSide === 'SELL' && orderFlowSnap.flowBias === 'BULLISH'))
+      ) {
+        precisionAdj -= 7;
+      }
+    }
+
+    const closePos = barRange > 0 ? (current.close - current.low) / barRange : 0.5;
+    const candleMomentumConflict =
+      (candidateSide === 'BUY' && closePos < 0.25 && !sweeps.bullishReactionConfirmed) ||
+      (candidateSide === 'SELL' && closePos > 0.75 && !sweeps.bearishReactionConfirmed);
+    if (candleMomentumConflict) {
+      vetoReasons.push(`Candle close opposes ${candidateSide} momentum (${(closePos * 100).toFixed(0)}% bar pos)`);
+    }
+
     const baseConsensus = (topOpp && topOpp.passed && topOpp.side === candidateSide && alignedCount < 2)
       ? topOpp.confidenceScore
-      : Math.round(activeConf * alignMult + ext.learningAdjustment);
+      : Math.round(activeConf * alignMult + precisionAdj);
     let consensusScore = Math.max(0, Math.min(100, baseConsensus));
-    if (riskVeto) consensusScore = Math.min(consensusScore, 39);
+    if (riskVeto || candleMomentumConflict) consensusScore = Math.min(consensusScore, 39);
 
     const strategyTriggered = Boolean(topOpp && topOpp.passed && topOpp.side === candidateSide && topOpp.confidenceScore >= minConf);
     const directorApproved =
       candidateSide !== 'HOLD' &&
       !riskVeto &&
+      !candleMomentumConflict &&
       (alignedCount >= 2 || strategyTriggered) &&
       consensusScore >= minConf;
 

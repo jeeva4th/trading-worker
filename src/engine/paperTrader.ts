@@ -1,5 +1,6 @@
 import path from 'path';
 import { ExchangeConnector } from '../connectors/exchange';
+import { isIndianMarketSymbol } from '../connectors/indianMarket';
 import { OrderFlowConnector } from '../connectors/orderFlowConnector';
 import { TechnicalIndicators } from '../indicators';
 import { createStrategy } from '../strategies';
@@ -35,7 +36,7 @@ import { globalPerfMonitor } from '../monitoring/perfMonitor';
 import { CouncilDecision, MultiAgentTradingCouncil } from '../agents/tradingCouncil';
 import { TradeIntelligenceEngine } from '../analytics/tradeIntelligence';
 import { ContinuousLearningCoordinator } from '../learning/learningCoordinator';
-import { MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
+import { getMarketSessionStatus, MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
 import { ConfluenceEntryEngine, MtfContext } from './confluenceEngine';
 
 export interface WorkerLog {
@@ -569,7 +570,10 @@ export class PaperTrader {
     }
     if (options.maxConcurrentPositions && options.maxConcurrentPositions >= 1) {
       this.state.maxConcurrentPositions = Math.min(15, Math.max(1, Number(options.maxConcurrentPositions)));
-      this.riskManager.updateConfig({ maxOpenPositions: this.state.maxConcurrentPositions });
+      this.riskManager.updateConfig({
+        maxOpenPositions: this.state.maxConcurrentPositions,
+        ...(this.state.maxConcurrentPositions >= 8 ? { maxPositionAllocationPercent: 10.0 } : {})
+      });
     }
     if (options.settings) {
       this.state.settings = { ...this.state.settings, ...options.settings };
@@ -623,7 +627,8 @@ export class PaperTrader {
         maxOpenPositions: this.state.maxConcurrentPositions,
         lossCooldownMinutes: this.state.settings.lossCooldownMinutes ?? 30,
         minRiskRewardRatio: this.state.settings.minRiskRewardRatio ?? 2.0,
-        maxPortfolioHeatPercent: this.state.settings.maxPortfolioHeatPercent ?? 3.0
+        maxPortfolioHeatPercent: this.state.settings.maxPortfolioHeatPercent ?? 3.0,
+        maxPositionAllocationPercent: this.state.maxConcurrentPositions >= 8 ? 10.0 : 25.0
       },
       initialBalance
     );
@@ -1749,7 +1754,10 @@ export class PaperTrader {
           if (Date.now() - this.lastPortfolioScanAt >= 10000) {
             this.lastPortfolioScanAt = Date.now();
             const activeSet = new Set(this.state.positions.map(p => p.symbol));
-            const candidates = (this.state.watchlist || DEFAULT_WATCHLIST).filter(s => !activeSet.has(s));
+            const nowMs = Date.now();
+            const candidates = (this.state.watchlist || DEFAULT_WATCHLIST).filter(
+              s => !activeSet.has(s) && (!isIndianMarketSymbol(s) || getMarketSessionStatus(s, nowMs).isOpen)
+            );
 
             const scanned = await Promise.all(
               candidates.map(sym => this.evaluateCandidateEntry(sym, strategy, macroSnap).catch(() => null))
