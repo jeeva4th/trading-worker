@@ -146,6 +146,7 @@ export class PaperTrader {
   private lastDiskSaveAt = 0;
   private readonly bootedAt = Date.now();
   private lastHeartbeatAt = 0;
+  private lastHourlyExperimentAt = 0;
 
   constructor(
     exchangeId = 'binance',
@@ -460,7 +461,7 @@ export class PaperTrader {
   }
 
   runLearningExperiment(candles: Candle[], symbol: string) {
-    return this.learningCoordinator.runExperiment(candles, symbol, this.state.settings, 'MANUAL');
+    return this.learningCoordinator.runHourlyFailureAuditAndExperiment(candles, symbol, this.state.trades, this.state.settings);
   }
 
   approveChallengerModel(versionId: string) {
@@ -1135,6 +1136,34 @@ export class PaperTrader {
         if (!guard.allowed) {
           this.appendLog('WARN', `DEX Risk Guard BLOCKED BUY on ${payload.symbol}: ${guard.reason}`);
           const nowMs = Date.now();
+        if (nowMs - this.lastHourlyExperimentAt >= 3600_000) {
+          this.lastHourlyExperimentAt = nowMs;
+          const expSym = isIndianMarketSymbol(this.state.symbol) && !getMarketSessionStatus(this.state.symbol, nowMs).isOpen
+            ? 'BTC/USDT'
+            : this.state.symbol;
+          void this.exchange.fetchCandles(expSym, this.state.timeframe, 260).then(expCandles => {
+            if (expCandles.length < 180) return;
+            const audit = this.learningCoordinator.runHourlyFailureAuditAndExperiment(
+              expCandles,
+              expSym,
+              this.state.trades,
+              this.state.settings
+            );
+            this.appendLog('INFO', `🧪 [1H EXPERIMENT] ${audit.experiment.summary}`);
+            if (this.notifier) {
+              const failLines = audit.failingAgents.length > 0
+                ? audit.failingAgents.slice(0, 4).map(f => `• <b>${escapeTelegramHtml(f.agent)}</b>: ${f.accuracy}% in ${escapeTelegramHtml(f.worstRegime)} (${escapeTelegramHtml(f.topMistake)})`).join('\n')
+                : '• ✅ All tracked agents ≥ 52% accuracy';
+              void this.notifier.notifyTradeEvent(
+                '1H AI EXPERIMENT & FAILURE AUDIT',
+                `🧪 <b>Symbol:</b> ${escapeTelegramHtml(expSym)} | <b>Failed Trades:</b> ${audit.failedTradesCount}\n` +
+                `<b>Top Mistake:</b> ${escapeTelegramHtml(audit.topMistake)}\n` +
+                `<b>Agent Failure Check:</b>\n${failLines}\n` +
+                `📊 <i>${escapeTelegramHtml(audit.reason)}</i>`
+              );
+            }
+          }).catch(() => {});
+        }
         const lastTelegramAt = Math.max(
           this.bootedAt,
           this.lastHeartbeatAt,
@@ -1811,6 +1840,34 @@ export class PaperTrader {
           );
         }
         const nowMs = Date.now();
+        if (nowMs - this.lastHourlyExperimentAt >= 3600_000) {
+          this.lastHourlyExperimentAt = nowMs;
+          const expSym = isIndianMarketSymbol(this.state.symbol) && !getMarketSessionStatus(this.state.symbol, nowMs).isOpen
+            ? 'BTC/USDT'
+            : this.state.symbol;
+          void this.exchange.fetchCandles(expSym, this.state.timeframe, 260).then(expCandles => {
+            if (expCandles.length < 180) return;
+            const audit = this.learningCoordinator.runHourlyFailureAuditAndExperiment(
+              expCandles,
+              expSym,
+              this.state.trades,
+              this.state.settings
+            );
+            this.appendLog('INFO', `🧪 [1H EXPERIMENT] ${audit.experiment.summary}`);
+            if (this.notifier) {
+              const failLines = audit.failingAgents.length > 0
+                ? audit.failingAgents.slice(0, 4).map(f => `• <b>${escapeTelegramHtml(f.agent)}</b>: ${f.accuracy}% in ${escapeTelegramHtml(f.worstRegime)} (${escapeTelegramHtml(f.topMistake)})`).join('\n')
+                : '• ✅ All tracked agents ≥ 52% accuracy';
+              void this.notifier.notifyTradeEvent(
+                '1H AI EXPERIMENT & FAILURE AUDIT',
+                `🧪 <b>Symbol:</b> ${escapeTelegramHtml(expSym)} | <b>Failed Trades:</b> ${audit.failedTradesCount}\n` +
+                `<b>Top Mistake:</b> ${escapeTelegramHtml(audit.topMistake)}\n` +
+                `<b>Agent Failure Check:</b>\n${failLines}\n` +
+                `📊 <i>${escapeTelegramHtml(audit.reason)}</i>`
+              );
+            }
+          }).catch(() => {});
+        }
         const lastTelegramAt = Math.max(
           this.bootedAt,
           this.lastHeartbeatAt,

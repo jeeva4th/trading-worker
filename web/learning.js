@@ -18,7 +18,7 @@
 
     const schedEl = document.getElementById('lc-schedule-line');
     if (schedEl && data.schedule) {
-      schedEl.textContent = `Next: 20-Review in ${data.schedule.nextReview20} · 50-Deep in ${data.schedule.nextDeepAnalysis50} · 100-Opt in ${data.schedule.nextOptimization100} · 200-WF in ${data.schedule.nextWalkForward200}`;
+      schedEl.textContent = `1H Auto-Audit: ACTIVE · Next: 20-Review in ${data.schedule.nextReview20} · 50-Deep in ${data.schedule.nextDeepAnalysis50} · 100-Opt in ${data.schedule.nextOptimization100}`;
     }
 
     // 1. Six Agent Intelligence Scores & Rolling Performance
@@ -31,6 +31,11 @@
         const w100 = p.rolling?.w100 ? `${p.rolling.w100.directionalAccuracy}%` : '--';
         const w200 = p.rolling?.w200 ? `${p.rolling.w200.directionalAccuracy}%` : '--';
         const calText = (p.calibration || []).filter(c => c.count > 0).map(c => `${c.bucket}:${c.winRate}%`).join(' | ') || 'Warming up';
+        const worstReg = [...(p.byRegime || [])].filter(r => r.decisions >= 1).sort((a, b) => a.accuracy - b.accuracy)[0];
+        const topFail = (p.topMistakes || [])[0];
+        const failingLine = (worstReg || topFail)
+          ? `<div class="mono" style="font-size:10px;color:#fda4af;margin-top:2px;">Failing At: ${worstReg ? `${esc(worstReg.regime)} (${worstReg.accuracy}%)` : '—'}${topFail ? ` · ${esc(topFail.mistake)} (${topFail.count}x)` : ''}</div>`
+          : `<div class="mono" style="font-size:10px;color:#6ee7b7;margin-top:2px;">Failing At: None detected</div>`;
         const notes = (p.improvementHistory || []).slice(0, 2).map(n => `<div class="muted" style="font-size:10px;">• ${esc(n)}</div>`).join('');
         return `
           <div style="border:1px solid rgba(148,163,184,0.16);border-radius:8px;padding:8px 10px;background:rgba(15,23,42,0.55);">
@@ -45,6 +50,7 @@
             </div>
             <div class="mono muted" style="font-size:10px;margin-top:3px;">Rolling (20/50/100/200): ${w20} / ${w50} / ${w100} / ${w200}</div>
             <div class="mono muted" style="font-size:10px;">Calib: ${esc(calText)}</div>
+            ${failingLine}
             ${notes}
           </div>
         `;

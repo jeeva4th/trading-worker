@@ -88,6 +88,74 @@ export class ContinuousLearningCoordinator {
     return ChampionChallengerOptimizer.runExperiment(this.memory, candles, symbol, baseSettings, trigger);
   }
 
+  /**
+   * 1-Hour Automated Failure Audit & Walk-Forward Experiment:
+   * Inspects historical failed trades, identifies where each agent is failing (regime + mistake class),
+   * feeds targeted improvement notes back to the agents, and runs an OOS Challenger experiment.
+   */
+  runHourlyFailureAuditAndExperiment(
+    candles: Candle[],
+    symbol: string,
+    trades: TradeRecord[],
+    baseSettings: StrategySettings
+  ) {
+    const failedTrades = (trades || []).filter(t => t.pnl <= 0);
+    const st = this.memory.getState();
+    const mistakeCounts = new Map<string, number>();
+    for (const m of st.recentMistakes || []) {
+      if (m.mistakeClass !== 'NONE' && m.mistakeClass !== 'NORMAL_STATISTICAL_VARIANCE') {
+        mistakeCounts.set(m.mistakeClass, (mistakeCounts.get(m.mistakeClass) || 0) + 1);
+      }
+    }
+    const topMistakeEntry = [...mistakeCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+    const topMistake = topMistakeEntry ? `${topMistakeEntry[0]} (${topMistakeEntry[1]}x)` : 'Normal variance';
+
+    const profiles = this.memory.computeAgentProfiles();
+    const failingAgents: Array<{ agent: string; accuracy: number; worstRegime: string; topMistake: string }> = [];
+
+    for (const p of profiles) {
+      if (p.alignedDecisions < 2) continue;
+      const worstRegimeRow = [...(p.byRegime || [])]
+        .filter(r => r.decisions >= 2)
+        .sort((a, b) => a.accuracy - b.accuracy)[0];
+      const topAgentMistake = p.topMistakes?.[0]?.mistake || 'NONE';
+
+      if (p.directionalAccuracy < 52 || (worstRegimeRow && worstRegimeRow.accuracy < 48)) {
+        const worstRegimeStr = worstRegimeRow ? `${worstRegimeRow.regime} (${worstRegimeRow.accuracy}%)` : 'ALL';
+        failingAgents.push({
+          agent: p.agent,
+          accuracy: p.directionalAccuracy,
+          worstRegime: worstRegimeStr,
+          topMistake: topAgentMistake
+        });
+        this.memory.addAgentImprovementNote(
+          p.agent,
+          `[1H Audit] Failing in ${worstRegimeStr} · Acc ${p.directionalAccuracy}% · Top error: ${topAgentMistake}`
+        );
+      }
+    }
+
+    const evalRes = ChampionChallengerOptimizer.runExperiment(this.memory, candles, symbol, baseSettings, 'SCHEDULED');
+    const failSummary = failingAgents.length > 0
+      ? failingAgents.slice(0, 3).map(f => `${f.agent} (${f.accuracy}% @ ${f.worstRegime})`).join('; ')
+      : 'All tracked agents >= 52% accuracy';
+    evalRes.experiment.summary = `1H Audit (${failedTrades.length} historical losses · Top: ${topMistake}): ${failSummary} | ${evalRes.experiment.summary}`;
+    evalRes.experiment.hypotheses = [
+      `Failed Trades Analyzed: ${failedTrades.length} | Top Mistake: ${topMistake}`,
+      ...failingAgents.map(f => `Agent Failure -> ${f.agent}: ${f.accuracy}% acc in ${f.worstRegime} (${f.topMistake})`),
+      ...(evalRes.experiment.hypotheses || [])
+    ].slice(0, 8);
+
+    this.memory.appendAudit('HOURLY_EXPERIMENT', evalRes.experiment.summary);
+    this.memory.save();
+    return {
+      ...evalRes,
+      failedTradesCount: failedTrades.length,
+      topMistake,
+      failingAgents
+    };
+  }
+
   approveChallenger(versionId: string): { ok: boolean; champion: ModelVersionRecord; appliedSettings?: Partial<StrategySettings>; message: string } {
     const st = this.memory.getState();
     const target = st.modelVersions.find(v => v.versionId === versionId);
