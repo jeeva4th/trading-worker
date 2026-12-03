@@ -17,7 +17,7 @@ import { AiConfigStore } from './analyst/aiConfig';
 import { AiTradingAnalyst } from './analyst/aiAnalyst';
 import { ChatTurn, QuantChatAgent } from './analyst/chatAgent';
 import { PatternAnalyzer } from './analyst/patternAnalyzer';
-import { MarketIntelligenceEngine } from './intelligence/marketRegime';
+import { getMarketSessionStatus, MarketIntelligenceEngine } from './intelligence/marketRegime';
 import { buildQuantIntelligence } from './intelligence/quantIntelligence';
 import { TelegramNotifier } from './notifications/telegram';
 import { formatPreMarketTelegramHtml, MarketOpenNotifier } from './notifications/marketOpenNotifier';
@@ -676,6 +676,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         timeframe,
         strategyId,
         strategyName: analytics.strategyName,
+        marketStatus: getMarketSessionStatus(symbol, Date.now()),
         settings,
         candles: candles.map(c => ({
           time: Math.floor(c.timestamp / 1000),

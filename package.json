@@ -18,7 +18,7 @@
     "orderflow:build": "npm --prefix order-flow-screener run build -- --webpack",
     "orderflow:dev": "npm --prefix order-flow-screener run dev -- -p 4568",
     "orderflow:start": "npm --prefix order-flow-screener run start -- -p 4568",
-    "test": "node --test test/quantAndDex.test.js test/platformUpgrade.test.js test/circuitBreakerRollover.test.js"
+    "test": "node --test test/quantAndDex.test.js test/platformUpgrade.test.js test/circuitBreakerRollover.test.js test/marketSessionDetection.test.js"
   },
   "keywords": ["algorithmic-trading", "tradingview", "ccxt", "trading-bot", "backtesting", "quant"],
   "author": "jeevaV4",

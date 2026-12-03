@@ -36,7 +36,69 @@ export type MarketSessionName =
   | 'US_AFTER_HOURS'
   | 'NSE_OPEN_VOL'
   | 'NSE_ACTIVE'
-  | 'NSE_CLOSED';
+  | 'BSE_ACTIVE'
+  | 'MARKET_CLOSED';
+
+export interface MarketSessionStatus {
+  symbol: string;
+  exchange: 'NSE' | 'BSE' | 'GLOBAL';
+  session: MarketSessionName;
+  isOpen: boolean;
+  isHoliday: boolean;
+  isWeekend: boolean;
+  istDate: string;
+  istTime: string;
+  istTimestamp: string;
+  reason: string;
+}
+
+// Official NSE/BSE equity trading holidays (YYYY-MM-DD in Asia/Kolkata)
+export const INDIAN_MARKET_HOLIDAYS = new Set<string>([
+  '2025-02-26', '2025-03-14', '2025-03-31', '2025-04-10', '2025-04-14',
+  '2025-04-18', '2025-05-01', '2025-08-15', '2025-08-27', '2025-10-02',
+  '2025-10-21', '2025-10-22', '2025-11-05', '2025-12-25',
+  '2026-01-26', '2026-03-03', '2026-03-26', '2026-03-31', '2026-04-03',
+  '2026-04-14', '2026-05-01', '2026-05-28', '2026-06-26', '2026-09-14',
+  '2026-10-02', '2026-10-20', '2026-11-10', '2026-11-24', '2026-12-25'
+]);
+
+const IST_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false
+});
+
+export function getIstClockParts(timestampMs: number) {
+  const parts = IST_FORMATTER.formatToParts(new Date(timestampMs));
+  const map: Record<string, string> = {};
+  for (const p of parts) map[p.type] = p.value;
+  const hour = Number(map.hour === '24' ? '0' : map.hour);
+  const minute = Number(map.minute || '0');
+  const second = Number(map.second || '0');
+  const istDate = `${map.year}-${map.month}-${map.day}`;
+  const istTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:${String(second).padStart(2, '0')}`;
+  return {
+    istDate,
+    istTime,
+    istTimestamp: `${istDate} ${istTime} IST`,
+    weekday: map.weekday || '',
+    hour,
+    minute,
+    second,
+    istMinutes: hour * 60 + minute
+  };
+}
+
+function isBseMarketSymbol(symbol: string): boolean {
+  const upper = symbol.trim().toUpperCase();
+  return upper === 'SENSEX' || upper === '^BSESN' || upper.endsWith('.BO') || upper.startsWith('BSE:');
+}
 
 export interface MarketRegimeReport {
   regime: MarketRegimeType;
@@ -56,27 +118,112 @@ export interface MarketRegimeReport {
   summary: string;
 }
 
-/**
- * Classifies current trading session from candle timestamp (UTC for global/crypto, IST for NSE/BSE).
- */
-export function detectMarketSession(symbol: string, timestampMs: number): MarketSessionName {
-  const d = new Date(timestampMs);
+export function getMarketSessionStatus(symbol: string, timestampMs = Date.now()): MarketSessionStatus {
+  const ist = getIstClockParts(timestampMs);
   if (isIndianMarketSymbol(symbol)) {
-    const istMinutes = ((d.getUTCHours() * 60 + d.getUTCMinutes()) + 330) % 1440;
-    const istDay = new Date(timestampMs + 330 * 60000).getUTCDay();
-    if (istDay === 0 || istDay === 6) return 'NSE_CLOSED';
-    // NSE cash/F&O: 09:15 (555) to 15:30 (930) IST
-    if (istMinutes < 555 || istMinutes > 930) return 'NSE_CLOSED';
-    if (istMinutes < 575) return 'NSE_OPEN_VOL'; // First 20m opening volatility
-    return 'NSE_ACTIVE';
+    const exchange: 'NSE' | 'BSE' = isBseMarketSymbol(symbol) ? 'BSE' : 'NSE';
+    const isWeekend = ist.weekday === 'Sat' || ist.weekday === 'Sun';
+    const isHoliday = INDIAN_MARKET_HOLIDAYS.has(ist.istDate);
+
+    if (isWeekend) {
+      return {
+        symbol,
+        exchange,
+        session: 'MARKET_CLOSED',
+        isOpen: false,
+        isHoliday: false,
+        isWeekend: true,
+        istDate: ist.istDate,
+        istTime: ist.istTime,
+        istTimestamp: ist.istTimestamp,
+        reason: `${exchange} closed (Weekend)`
+      };
+    }
+    if (isHoliday) {
+      return {
+        symbol,
+        exchange,
+        session: 'MARKET_CLOSED',
+        isOpen: false,
+        isHoliday: true,
+        isWeekend: false,
+        istDate: ist.istDate,
+        istTime: ist.istTime,
+        istTimestamp: ist.istTimestamp,
+        reason: `${exchange} closed (Official Holiday)`
+      };
+    }
+    // Regular Indian equity session: 09:15 (555m) inclusive to 15:30 (930m) exclusive IST
+    if (ist.istMinutes < 555 || ist.istMinutes >= 930) {
+      return {
+        symbol,
+        exchange,
+        session: 'MARKET_CLOSED',
+        isOpen: false,
+        isHoliday: false,
+        isWeekend: false,
+        istDate: ist.istDate,
+        istTime: ist.istTime,
+        istTimestamp: ist.istTimestamp,
+        reason: `${exchange} regular trading hours 09:15–15:30 IST`
+      };
+    }
+    if (ist.istMinutes < 575) {
+      return {
+        symbol,
+        exchange,
+        session: 'NSE_OPEN_VOL',
+        isOpen: true,
+        isHoliday: false,
+        isWeekend: false,
+        istDate: ist.istDate,
+        istTime: ist.istTime,
+        istTimestamp: ist.istTimestamp,
+        reason: `${exchange} opening 20m volatility window`
+      };
+    }
+    const activeSession: MarketSessionName = exchange === 'BSE' ? 'BSE_ACTIVE' : 'NSE_ACTIVE';
+    return {
+      symbol,
+      exchange,
+      session: activeSession,
+      isOpen: true,
+      isHoliday: false,
+      isWeekend: false,
+      istDate: ist.istDate,
+      istTime: ist.istTime,
+      istTimestamp: ist.istTimestamp,
+      reason: `${exchange} regular trading active`
+    };
   }
 
+  const d = new Date(timestampMs);
   const utcHour = d.getUTCHours();
-  if (utcHour >= 12 && utcHour < 16) return 'LDN_NY_OVERLAP';
-  if (utcHour >= 7 && utcHour < 12) return 'LONDON';
-  if (utcHour >= 16 && utcHour < 21) return 'NEW_YORK';
-  if (utcHour >= 0 && utcHour < 7) return 'ASIA';
-  return 'US_AFTER_HOURS';
+  let session: MarketSessionName = 'US_AFTER_HOURS';
+  if (utcHour >= 12 && utcHour < 16) session = 'LDN_NY_OVERLAP';
+  else if (utcHour >= 7 && utcHour < 12) session = 'LONDON';
+  else if (utcHour >= 16 && utcHour < 21) session = 'NEW_YORK';
+  else if (utcHour >= 0 && utcHour < 7) session = 'ASIA';
+
+  return {
+    symbol,
+    exchange: 'GLOBAL',
+    session,
+    isOpen: true,
+    isHoliday: false,
+    isWeekend: false,
+    istDate: ist.istDate,
+    istTime: ist.istTime,
+    istTimestamp: ist.istTimestamp,
+    reason: `Global 24/7 session (${session})`
+  };
+}
+
+/**
+ * Classifies current trading session from timestamp (explicitly Asia/Kolkata for NSE/BSE, UTC for global/crypto).
+ */
+export function detectMarketSession(symbol: string, timestampMs: number): MarketSessionName {
+  return getMarketSessionStatus(symbol, timestampMs).session;
 }
 
 /**
@@ -94,10 +241,12 @@ export class MarketIntelligenceEngine {
       maxAtrPercentile?: number;
       newsSnapshot?: MacroNewsSnapshot | null;
       enforceSessionHours?: boolean;
+      sessionTimestampMs?: number;
     } = {}
   ): MarketRegimeReport {
     const latest = candles[candles.length - 1];
-    const ts = latest ? latest.timestamp : Date.now();
+    const barTs = latest ? latest.timestamp : Date.now();
+    const ts = options.sessionTimestampMs ?? (options.enforceSessionHours ? Math.max(barTs, Date.now()) : barTs);
     const session = detectMarketSession(symbol, ts);
 
     if (candles.length < 30) {
@@ -166,8 +315,8 @@ export class MarketIntelligenceEngine {
       }
     }
 
-    if (options.enforceSessionHours && session === 'NSE_CLOSED') {
-      blockReasons.push('Indian market session is closed');
+    if (options.enforceSessionHours && session === 'MARKET_CLOSED') {
+      blockReasons.push('Indian market session is closed (MARKET_CLOSED)');
     }
     if (options.enforceSessionHours && session === 'NSE_OPEN_VOL') {
       blockReasons.push('NSE opening 20m volatility window — awaiting stabilization');

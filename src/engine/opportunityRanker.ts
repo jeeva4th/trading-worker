@@ -196,7 +196,7 @@ export class OpportunityRankingEngine {
     );
 
     // 9. OPENING RANGE BREAKOUT (ORB)
-    const isOrbSession = regime.session === 'NSE_ACTIVE' || regime.session === 'LONDON' || regime.session === 'LDN_NY_OVERLAP' || regime.session === 'NEW_YORK';
+    const isOrbSession = regime.session === 'NSE_ACTIVE' || regime.session === 'BSE_ACTIVE' || regime.session === 'LONDON' || regime.session === 'LDN_NY_OVERLAP' || regime.session === 'NEW_YORK';
     add('OPENING_RANGE_BREAKOUT', 'BUY',
       isOrbSession && volStrong && current.close > sweeps.buySideLiquidity && bullBar && notOverextended,
       2.2, atr * 1.9, 71, 0.49, 'GOOD',

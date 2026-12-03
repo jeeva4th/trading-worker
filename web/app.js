@@ -729,6 +729,10 @@ async function loadMarket() {
     regimeEl.className = `regime-tag ${data.metrics.regimeBadge}`;
     document.getElementById('metric-adx').textContent = `ADX ${data.metrics.adx} · RSI ${data.metrics.rsi} · ATR ${cs}${data.metrics.atr}`;
     document.getElementById('metric-ema200').textContent = `200 EMA Anchor: ${cs}${data.metrics.ema200 ?? '—'}`;
+    if (data.marketStatus) {
+      state.marketStatus = data.marketStatus;
+      renderMarketStatusBadge(data.marketStatus);
+    }
 
     const sigEl = document.getElementById('metric-signal');
     sigEl.textContent = data.signal.type;
@@ -764,7 +768,24 @@ function getTimeframeSeconds(tf) {
   return map[tf] || 3600;
 }
 
+function renderMarketStatusBadge(ms) {
+  const el = document.getElementById('metric-market-status');
+  if (!el || !ms) return;
+  const nowIst = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+  const datePart = ms.istDate || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  el.textContent = `${ms.session} · ${datePart} ${nowIst} IST`;
+  el.title = ms.reason || ms.istTimestamp || '';
+  if (ms.session === 'MARKET_CLOSED') {
+    el.className = 'regime-tag bear';
+  } else if (ms.session === 'NSE_OPEN_VOL') {
+    el.className = 'regime-tag chop';
+  } else {
+    el.className = 'regime-tag bull';
+  }
+}
+
 function updateCountdownClock() {
+  if (state.marketStatus) renderMarketStatusBadge(state.marketStatus);
   const el = document.getElementById('candle-countdown');
   if (!el) return;
   const step = getTimeframeSeconds(state.timeframe);
