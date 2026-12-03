@@ -1715,13 +1715,32 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
       const tStart = Date.now();
       const liveStats = await computeLivePortfolioStats(state);
-      const candles = await exchange.fetchCandles(targetSymbol, targetTf, 260).catch(() => []);
+      const [rawCandles, fastMark] = await Promise.all([
+        exchange.fetchCandles(targetSymbol, targetTf, 260).catch(() => []),
+        resolveFastMarkPrice(targetSymbol, 0).catch(() => 0)
+      ]);
+      const candles = rawCandles.slice();
+      if (candles.length > 0 && fastMark > 0) {
+        const tail = candles[candles.length - 1];
+        candles[candles.length - 1] = {
+          ...tail,
+          close: fastMark,
+          high: Math.max(tail.high, fastMark),
+          low: Math.min(tail.low, fastMark)
+        };
+      }
       const analytics = candles.length >= 25
         ? computeMarketAnalytics(candles, targetSymbol, targetTf, state.strategyId, state.settings)
         : null;
       const kalman = computeKalmanSeries(candles.slice(-60));
+      const orderFlowSnap = orderFlowConnector.getCachedOrRefresh(targetSymbol);
       const council = candles.length >= 48
-        ? new MultiAgentTradingCouncil(state.settings).evaluate(candles, targetSymbol, null, null, true)
+        ? new MultiAgentTradingCouncil(state.settings).evaluate(candles, targetSymbol, null, null, true, {
+            equity: liveStats.liveEquity,
+            availableCash: state.cashBalance,
+            openPositions: liveStats.positions,
+            orderFlow: orderFlowSnap
+          })
         : (state.lastCouncilDecision || null);
 
       const watchlistSyms = (state.watchlist || []).slice(0, 8);
@@ -1916,7 +1935,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         decisionLogs: (state.logs || []).slice(0, 24)
       };
 
-      brainPayloadCache.set(cacheKey, { data: brainData, expiresAt: Date.now() + 1200 });
+      brainPayloadCache.set(cacheKey, { data: brainData, expiresAt: Date.now() + 500 });
       sendJson(res, 200, brainData);
       return true;
     }

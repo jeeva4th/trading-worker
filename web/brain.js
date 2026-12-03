@@ -1318,7 +1318,7 @@
 
       if (tickBoost && brainState.matrixSeed[rIdx]) {
         brainState.matrixSeed[rIdx].shift();
-        const val = item.side === 'LONG' ? 2 : item.side === 'SHORT' ? -2 : (item.pnlUsd > 0 ? 1 : (Math.random() > 0.78 ? 1 : 0));
+        const val = item.side === 'LONG' ? 2 : item.side === 'SHORT' ? -2 : (item.pnlUsd > 0 ? 1 : 0);
         brainState.matrixSeed[rIdx].push(val);
       }
 

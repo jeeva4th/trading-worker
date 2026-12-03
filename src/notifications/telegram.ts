@@ -123,6 +123,7 @@ export class TelegramNotifier {
   private isPolling = false;
   private lastError: string | null = null;
   private lastSentAt = 0;
+  private recentMessageHashes = new Map<string, number>();
 
   constructor(dataDir = path.join(process.cwd(), 'data')) {
     this.configPath = path.join(dataDir, 'telegram_config.json');
@@ -257,6 +258,19 @@ export class TelegramNotifier {
       const error = `Invalid Chat ID "${chatId}": Telegram bots cannot send messages to a bot @username. Open your bot in Telegram, press Start (/start), and click Auto-Detect Chat ID.`;
       this.lastError = error;
       return { ok: false, error };
+    }
+
+    const dedupKey = `${chatId}:${text.replace(/\s+/g, ' ').trim()}`;
+    const now = Date.now();
+    const prevSent = this.recentMessageHashes.get(dedupKey);
+    if (prevSent && now - prevSent < 45_000) {
+      return { ok: true };
+    }
+    this.recentMessageHashes.set(dedupKey, now);
+    if (this.recentMessageHashes.size > 100) {
+      for (const [k, ts] of this.recentMessageHashes.entries()) {
+        if (now - ts >= 45_000) this.recentMessageHashes.delete(k);
+      }
     }
 
     try {
