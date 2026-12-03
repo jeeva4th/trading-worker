@@ -420,7 +420,8 @@ export class ExecutionEngine {
       const profitDist = (pos.highestSinceEntry ?? bar.high) - pos.entryPrice;
       if (useTrailing) {
         if (profitDist >= initRisk * Math.max(1.25, breakEvenR + 0.25)) {
-          const trail = (pos.highestSinceEntry ?? bar.high) - atrMult * atr;
+          const beFloor = pos.entryPrice * (1 + Math.max(0.002, roundTripCostFrac * 1.1));
+          const trail = Math.max(beFloor, (pos.highestSinceEntry ?? bar.high) - atrMult * atr);
           if (updatedStopLoss === undefined || trail > updatedStopLoss) {
             updatedStopLoss = trail;
             stopTrailed = true;
@@ -492,7 +493,8 @@ export class ExecutionEngine {
       const profitDist = pos.entryPrice - (pos.lowestSinceEntry ?? bar.low);
       if (useTrailing) {
         if (profitDist >= initRisk * Math.max(1.25, breakEvenR + 0.25)) {
-          const trail = (pos.lowestSinceEntry ?? bar.low) + atrMult * atr;
+          const beCeiling = pos.entryPrice * (1 - Math.max(0.002, roundTripCostFrac * 1.1));
+          const trail = Math.min(beCeiling, (pos.lowestSinceEntry ?? bar.low) + atrMult * atr);
           if (updatedStopLoss === undefined || trail < updatedStopLoss) {
             updatedStopLoss = trail;
             stopTrailed = true;
