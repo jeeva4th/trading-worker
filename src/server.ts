@@ -551,6 +551,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/orderflow/screener' && req.method === 'GET') {
+      const watchlist = paperTrader.getState().watchlist || ['XAU/USD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'];
+      const snapshots = await orderFlowConnector.fetchScreenerBatch(watchlist);
+      sendJson(res, 200, { ok: true, count: snapshots.length, snapshots });
+      return true;
+    }
+
     if (url.pathname === '/api/orderflow/start' && req.method === 'POST') {
       if (!isOrderflowInstalled()) {
         sendJson(res, 400, { error: 'order-flow-screener is not installed. Run npm run orderflow:install first.' });

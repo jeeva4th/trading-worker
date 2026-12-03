@@ -2796,3 +2796,90 @@ async function startAndLoadOrderflowScreener() {
     showToast(`Order Flow Screener start failed: ${err.message}`);
   }
 }
+
+async function refreshTerminalOrderFlow() {
+  const symEl = document.getElementById('of-symbol-label');
+  const biasEl = document.getElementById('of-bias-pill');
+  const sumEl = document.getElementById('of-summary-meta');
+  const domEl = document.getElementById('of-dom-ladder');
+  const fpEl = document.getElementById('of-footprint-list');
+  const btEl = document.getElementById('of-big-trades');
+  const stripEl = document.getElementById('of-screener-strip');
+  if (!domEl) return;
+
+  const activeSym = state.symbol || 'BTC/USDT';
+  if (symEl) symEl.textContent = activeSym;
+
+  try {
+    const [snapRes, scrRes] = await Promise.all([
+      fetch(`/api/orderflow/snapshot?symbol=${encodeURIComponent(activeSym)}`).then(r => r.ok ? r.json() : null),
+      fetch('/api/orderflow/screener').then(r => r.ok ? r.json() : null)
+    ]);
+
+    const s = snapRes?.snapshot;
+    if (s) {
+      if (biasEl) {
+        biasEl.textContent = `${s.flowBias} (${s.flowConfidence}%)`;
+        biasEl.className = `regime-tag ${s.flowBias === 'BULLISH' ? 'bull' : s.flowBias === 'BEARISH' ? 'bear' : 'chop'}`;
+      }
+      if (sumEl) {
+        const oiText = s.openInterestUsd ? ` · OI $${(s.openInterestUsd / 1e6).toFixed(1)}M` : '';
+        sumEl.textContent = `${s.summary}${oiText}`;
+      }
+      const maxDomUsd = Math.max(1, ...((s.topBids || []).map(x => x.usd)), ...((s.topAsks || []).map(x => x.usd)));
+      const asksHtml = (s.topAsks || []).slice(0, 5).reverse().map(a => {
+        const w = Math.min(100, Math.round((a.usd / maxDomUsd) * 100));
+        return `<div style="display:flex;justify-content:space-between;background:linear-gradient(90deg,transparent ${100 - w}%,rgba(244,63,94,0.18) ${100 - w}%);padding:1px 4px;"><span style="color:#fda4af;">${a.price}</span><span>$${a.usd.toLocaleString()}</span></div>`;
+      }).join('');
+      const bidsHtml = (s.topBids || []).slice(0, 5).map(b => {
+        const w = Math.min(100, Math.round((b.usd / maxDomUsd) * 100));
+        return `<div style="display:flex;justify-content:space-between;background:linear-gradient(90deg,rgba(16,185,129,0.18) ${w}%,transparent ${w}%);padding:1px 4px;"><span style="color:#6ee7b7;">${b.price}</span><span>$${b.usd.toLocaleString()}</span></div>`;
+      }).join('');
+      domEl.innerHTML = (asksHtml || bidsHtml)
+        ? `${asksHtml}<div style="border-top:1px dashed rgba(148,163,184,0.25);margin:2px 0;"></div>${bidsHtml}`
+        : '<span class="muted">No L2 DOM feed for this asset</span>';
+
+      if (fpEl) {
+        fpEl.innerHTML = (s.footprintLevels || []).slice(0, 8).map(f => {
+          const col = f.deltaUsd >= 0 ? '#6ee7b7' : '#fda4af';
+          const sign = f.deltaUsd >= 0 ? '+' : '';
+          return `<div style="display:flex;justify-content:space-between;"><span>${f.price}</span><span style="color:#94a3b8;">${(f.bidUsd / 1000).toFixed(1)}k / ${(f.askUsd / 1000).toFixed(1)}k</span><span style="color:${col};">${sign}$${f.deltaUsd.toLocaleString()}</span></div>`;
+        }).join('') || '<span class="muted">No footprint tape</span>';
+      }
+
+      if (btEl) {
+        btEl.innerHTML = (s.recentBigTrades || []).slice(0, 8).map(t => {
+          const col = t.side === 'BUY' ? '#10b981' : '#f43f5e';
+          return `<div style="display:flex;justify-content:space-between;"><span style="color:${col};font-weight:600;">${t.side}</span><span>${t.price}</span><span>$${t.usd.toLocaleString()}</span></div>`;
+        }).join('') || '<span class="muted">No recent trades</span>';
+      }
+    } else {
+      if (biasEl) {
+        biasEl.textContent = 'NO L2 FEED';
+        biasEl.className = 'regime-tag chop';
+      }
+      if (sumEl) sumEl.textContent = 'Ohlcv/RVOL proxy active';
+      domEl.innerHTML = '<span class="muted">L2 DOM available on Crypto &amp; XAU/USD</span>';
+      if (fpEl) fpEl.innerHTML = '<span class="muted">—</span>';
+      if (btEl) btEl.innerHTML = '<span class="muted">—</span>';
+    }
+
+    if (stripEl && Array.isArray(scrRes?.snapshots)) {
+      stripEl.innerHTML = scrRes.snapshots.map(item => {
+        const cls = item.flowBias === 'BULLISH' ? 'buy' : item.flowBias === 'BEARISH' ? 'sell' : 'hold';
+        const dSign = item.tradeDeltaPct >= 0 ? '+' : '';
+        return `<button type="button" class="chip-btn" onclick="selectScannedAsset('${item.symbol}')" style="font-size:11px;padding:4px 8px;"><strong>${item.symbol}</strong> <span class="signal-tag ${cls}" style="font-size:10px;padding:1px 5px;">${item.flowBias}</span> <span class="mono">${dSign}${item.tradeDeltaPct}%</span></button>`;
+      }).join('');
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+setInterval(() => {
+  const term = document.getElementById('view-terminal');
+  if (term && term.classList.contains('active') && !document.hidden) {
+    void refreshTerminalOrderFlow();
+  }
+}, 5000);
+setTimeout(() => { void refreshTerminalOrderFlow(); }, 1500);

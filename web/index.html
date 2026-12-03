@@ -253,6 +253,35 @@
                 </div>
               </div>
             </div>
+
+            <!-- Native Order Flow Intelligence (DOM · CVD · Footprint · Big Trades · Screener) -->
+            <div class="glass-card" id="terminal-orderflow-card" data-collapse-id="terminal-orderflow">
+              <div class="card-toolbar">
+                <span>⚡ Order Flow Intelligence (<span id="of-symbol-label">BTC/USDT</span> · L2 DOM · CVD · Footprint · Whales)</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="regime-tag" id="of-bias-pill">SCANNING</span>
+                  <span class="toolbar-meta mono" id="of-summary-meta">—</span>
+                  <button type="button" class="collapse-btn" data-collapse-target="terminal-orderflow" title="Collapse/Expand Order Flow">▾</button>
+                </div>
+              </div>
+              <div class="collapsible-body" style="padding:10px 14px;">
+                <div id="of-screener-strip" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
+                  <div>
+                    <div class="muted mono" style="font-size:11px;margin-bottom:4px;">DEPTH OF MARKET (TOP BIDS / ASKS)</div>
+                    <div id="of-dom-ladder" class="mono" style="font-size:11px;line-height:1.45;">Loading L2 DOM...</div>
+                  </div>
+                  <div>
+                    <div class="muted mono" style="font-size:11px;margin-bottom:4px;">FOOTPRINT DELTA LEVELS</div>
+                    <div id="of-footprint-list" class="mono" style="font-size:11px;line-height:1.45;">Loading Footprint...</div>
+                  </div>
+                  <div>
+                    <div class="muted mono" style="font-size:11px;margin-bottom:4px;">WHALE &amp; BIG TRADES TAPE</div>
+                    <div id="of-big-trades" class="mono" style="font-size:11px;line-height:1.45;">Loading Tape...</div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Execution & Setup Sidebar -->

@@ -1,5 +1,25 @@
 import { isIndianMarketSymbol } from './indianMarket';
 
+export interface DomLevel {
+  price: number;
+  qty: number;
+  usd: number;
+}
+
+export interface BigTradeItem {
+  side: 'BUY' | 'SELL';
+  price: number;
+  usd: number;
+  time: number;
+}
+
+export interface FootprintLevel {
+  price: number;
+  bidUsd: number;
+  askUsd: number;
+  deltaUsd: number;
+}
+
 export interface OrderFlowSnapshot {
   symbol: string;
   timestamp: number;
@@ -11,13 +31,18 @@ export interface OrderFlowSnapshot {
   bookImbalance: number; // -1 (heavy ask) to +1 (heavy bid)
   bestBidWall: { price: number; usd: number } | null;
   bestAskWall: { price: number; usd: number } | null;
+  topBids: DomLevel[];
+  topAsks: DomLevel[];
   buyVolumeUsd: number;
   sellVolumeUsd: number;
   cvdUsd: number;
   tradeDeltaPct: number; // -100 to +100
   whaleBuyCount: number;
   whaleSellCount: number;
+  recentBigTrades: BigTradeItem[];
+  footprintLevels: FootprintLevel[];
   fundingRatePct: number | null;
+  openInterestUsd: number | null;
   flowBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   flowConfidence: number; // 0-100
   summary: string;
@@ -99,11 +124,13 @@ export class OrderFlowConnector {
         const depthUrl = `${base}/depth?symbol=${target.restSymbol}&limit=50`;
         const tradesUrl = `${base}/trades?symbol=${target.restSymbol}&limit=100`;
         const fundingUrl = target.isFuture ? `${base}/premiumIndex?symbol=${target.restSymbol}` : null;
+        const oiUrl = target.isFuture ? `${base}/openInterest?symbol=${target.restSymbol}` : null;
 
-        const [depth, trades, funding] = await Promise.all([
+        const [depth, trades, funding, oiRes] = await Promise.all([
           this.fetchJson(depthUrl),
           this.fetchJson(tradesUrl),
-          fundingUrl ? this.fetchJson(fundingUrl) : Promise.resolve(null)
+          fundingUrl ? this.fetchJson(fundingUrl) : Promise.resolve(null),
+          oiUrl ? this.fetchJson(oiUrl) : Promise.resolve(null)
         ]);
 
         if (!depth || !Array.isArray(depth.bids) || !Array.isArray(depth.asks) || depth.bids.length === 0 || depth.asks.length === 0) {
@@ -122,12 +149,15 @@ export class OrderFlowConnector {
         let askDepthUsd = 0;
         let bestBidWall: { price: number; usd: number } | null = null;
         let bestAskWall: { price: number; usd: number } | null = null;
+        const topBids: DomLevel[] = [];
+        const topAsks: DomLevel[] = [];
 
         for (const [pStr, qStr] of depth.bids) {
           const p = Number(pStr);
           const q = Number(qStr);
           if (!Number.isFinite(p) || !Number.isFinite(q)) continue;
           const usd = p * q;
+          if (topBids.length < 8) topBids.push({ price: p, qty: q, usd: Math.round(usd) });
           if (p >= midPrice * (1 - bandPct)) bidDepthUsd += usd;
           if (!bestBidWall || usd > bestBidWall.usd) bestBidWall = { price: p, usd };
         }
@@ -137,6 +167,7 @@ export class OrderFlowConnector {
           const q = Number(qStr);
           if (!Number.isFinite(p) || !Number.isFinite(q)) continue;
           const usd = p * q;
+          if (topAsks.length < 8) topAsks.push({ price: p, qty: q, usd: Math.round(usd) });
           if (p <= midPrice * (1 + bandPct)) askDepthUsd += usd;
           if (!bestAskWall || usd > bestAskWall.usd) bestAskWall = { price: p, usd };
         }
@@ -149,6 +180,9 @@ export class OrderFlowConnector {
         let whaleBuyCount = 0;
         let whaleSellCount = 0;
         const whaleThresholdUsd = 20000;
+        const allTrades: BigTradeItem[] = [];
+        const fpBuckets = new Map<number, { bidUsd: number; askUsd: number }>();
+        const fpStep = midPrice >= 10000 ? 10 : midPrice >= 1000 ? 1 : midPrice >= 50 ? 0.1 : 0.002;
 
         if (Array.isArray(trades)) {
           for (const t of trades) {
@@ -157,15 +191,39 @@ export class OrderFlowConnector {
             if (!Number.isFinite(p) || !Number.isFinite(q)) continue;
             const usd = p * q;
             const isSellerMaker = Boolean(t.isBuyerMaker ?? t.m); // m=true => buyer is maker => aggressive SELL
+            const bucketPrice = Number((Math.round(p / fpStep) * fpStep).toFixed(4));
+            const fp = fpBuckets.get(bucketPrice) || { bidUsd: 0, askUsd: 0 };
             if (isSellerMaker) {
               sellVolumeUsd += usd;
+              fp.bidUsd += usd;
               if (usd >= whaleThresholdUsd) whaleSellCount += 1;
             } else {
               buyVolumeUsd += usd;
+              fp.askUsd += usd;
               if (usd >= whaleThresholdUsd) whaleBuyCount += 1;
             }
+            fpBuckets.set(bucketPrice, fp);
+            allTrades.push({
+              side: isSellerMaker ? 'SELL' : 'BUY',
+              price: p,
+              usd: Math.round(usd),
+              time: Number(t.time ?? t.T ?? Date.now())
+            });
           }
         }
+
+        const recentBigTrades = [...allTrades]
+          .sort((a, b) => b.usd - a.usd)
+          .slice(0, 10);
+        const footprintLevels: FootprintLevel[] = Array.from(fpBuckets.entries())
+          .map(([price, v]) => ({
+            price,
+            bidUsd: Math.round(v.bidUsd),
+            askUsd: Math.round(v.askUsd),
+            deltaUsd: Math.round(v.askUsd - v.bidUsd)
+          }))
+          .sort((a, b) => b.price - a.price)
+          .slice(0, 10);
 
         const totalTradeUsd = buyVolumeUsd + sellVolumeUsd;
         const cvdUsd = buyVolumeUsd - sellVolumeUsd;
@@ -173,6 +231,9 @@ export class OrderFlowConnector {
 
         const fundingRatePct = funding && funding.lastFundingRate != null
           ? Number((Number(funding.lastFundingRate) * 100).toFixed(4))
+          : null;
+        const openInterestUsd = oiRes && oiRes.openInterest != null
+          ? Math.round(Number(oiRes.openInterest) * midPrice)
           : null;
 
         // Composite Order Flow Bias
@@ -198,13 +259,18 @@ export class OrderFlowConnector {
           bookImbalance: Number(bookImbalance.toFixed(3)),
           bestBidWall,
           bestAskWall,
+          topBids,
+          topAsks,
           buyVolumeUsd: Math.round(buyVolumeUsd),
           sellVolumeUsd: Math.round(sellVolumeUsd),
           cvdUsd: Math.round(cvdUsd),
           tradeDeltaPct: Number(tradeDeltaPct.toFixed(1)),
           whaleBuyCount,
           whaleSellCount,
+          recentBigTrades,
+          footprintLevels,
           fundingRatePct,
+          openInterestUsd,
           flowBias,
           flowConfidence,
           summary: `L2 Imb ${Number(imbPct) >= 0 ? '+' : ''}${imbPct}% · Tape CVD ${deltaStr}${whaleStr}${fundStr}`
@@ -222,5 +288,12 @@ export class OrderFlowConnector {
 
     this.inFlight.set(target.restSymbol, work);
     return work;
+  }
+
+  async fetchScreenerBatch(symbols: string[]): Promise<OrderFlowSnapshot[]> {
+    const results = await Promise.all(
+      symbols.map(s => this.fetchSnapshot(s).catch(() => null))
+    );
+    return results.filter((r): r is OrderFlowSnapshot => Boolean(r));
   }
 }
