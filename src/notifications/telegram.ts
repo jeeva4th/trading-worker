@@ -124,10 +124,59 @@ export class TelegramNotifier {
   private lastError: string | null = null;
   private lastSentAt = 0;
   private recentMessageHashes = new Map<string, number>();
+  private processedUpdateIds = new Set<number>();
+  private pollStatePath: string;
+  private dedupStatePath: string;
 
   constructor(dataDir = path.join(process.cwd(), 'data')) {
     this.configPath = path.join(dataDir, 'telegram_config.json');
+    this.pollStatePath = path.join(dataDir, '.tg_poll_state.json');
+    this.dedupStatePath = path.join(dataDir, '.tg_dedup.json');
     this.config = this.loadConfig();
+    this.loadPollState();
+  }
+
+  private loadPollState(): void {
+    try {
+      if (fs.existsSync(this.pollStatePath)) {
+        const raw = JSON.parse(fs.readFileSync(this.pollStatePath, 'utf-8')) as { lastUpdateId?: number };
+        if (Number.isFinite(raw?.lastUpdateId)) {
+          this.lastUpdateId = Number(raw.lastUpdateId);
+        }
+      }
+    } catch {
+      // Ignore corrupt poll state
+    }
+  }
+
+  private savePollState(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.pollStatePath), { recursive: true });
+      fs.writeFileSync(this.pollStatePath, JSON.stringify({ lastUpdateId: this.lastUpdateId }));
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private isCrossProcessDuplicate(dedupKey: string, now: number, windowMs = 30_000): boolean {
+    try {
+      let map: Record<string, number> = {};
+      if (fs.existsSync(this.dedupStatePath)) {
+        map = JSON.parse(fs.readFileSync(this.dedupStatePath, 'utf-8')) as Record<string, number>;
+      }
+      const prev = map[dedupKey];
+      if (prev && now - prev < windowMs) return true;
+      const pruned: Record<string, number> = {};
+      for (const [k, ts] of Object.entries(map)) {
+        if (now - ts < windowMs) pruned[k] = ts;
+      }
+      pruned[dedupKey] = now;
+      fs.mkdirSync(path.dirname(this.dedupStatePath), { recursive: true });
+      fs.writeFileSync(this.dedupStatePath, JSON.stringify(pruned));
+    } catch {
+      // Non-fatal
+    }
+    return false;
   }
 
   private loadConfig(): TelegramConfig {
@@ -264,6 +313,9 @@ export class TelegramNotifier {
     const now = Date.now();
     const prevSent = this.recentMessageHashes.get(dedupKey);
     if (prevSent && now - prevSent < 45_000) {
+      return { ok: true };
+    }
+    if (this.isCrossProcessDuplicate(dedupKey, now, 30_000)) {
       return { ok: true };
     }
     this.recentMessageHashes.set(dedupKey, now);
@@ -566,7 +618,19 @@ export class TelegramNotifier {
         }
 
         for (const upd of data.result) {
-          this.lastUpdateId = Math.max(this.lastUpdateId, Number(upd.update_id || 0));
+          const updId = Number(upd.update_id || 0);
+          if (updId > 0 && (updId <= this.lastUpdateId || this.processedUpdateIds.has(updId))) {
+            continue;
+          }
+          if (updId > 0) {
+            this.processedUpdateIds.add(updId);
+            if (this.processedUpdateIds.size > 200) {
+              const first = this.processedUpdateIds.values().next().value;
+              if (first !== undefined) this.processedUpdateIds.delete(first);
+            }
+            this.lastUpdateId = Math.max(this.lastUpdateId, updId);
+            this.savePollState();
+          }
           const msg = upd.message || upd.edited_message;
           const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
           const text = typeof msg?.text === 'string' ? msg.text : '';

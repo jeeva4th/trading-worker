@@ -2202,6 +2202,10 @@ export function startServer(port = PORT): http.Server {
   const tryListen = (targetPort: number) => {
     server.once('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {
+        if (require.main === module && process.env.ALLOW_PORT_FALLBACK !== 'true') {
+          console.error(`⚠️ Port ${targetPort} already in use. Exiting to prevent duplicate Trading Worker / Telegram alerts.`);
+          process.exit(0);
+        }
         console.warn(`Port ${targetPort} in use, trying ${targetPort + 1}...`);
         tryListen(targetPort + 1);
       } else {
