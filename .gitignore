@@ -6,3 +6,5 @@ build/
 data/
 *.log
 .task_spec.md
+order-flow-screener/
+order-flow-mcp/

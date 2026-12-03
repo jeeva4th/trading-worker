@@ -6,6 +6,7 @@ import os from 'os';
 import { spawn } from 'child_process';
 import { URL } from 'url';
 import { ExchangeConnector } from './connectors/exchange';
+import { OrderFlowConnector } from './connectors/orderFlowConnector';
 import { INDIAN_INDEX_CATALOG, isIndianMarketSymbol } from './connectors/indianMarket';
 import { TechnicalIndicators } from './indicators';
 import { BacktestEngine } from './engine/backtester';
@@ -19,6 +20,8 @@ import { PatternAnalyzer } from './analyst/patternAnalyzer';
 import { MarketIntelligenceEngine } from './intelligence/marketRegime';
 import { buildQuantIntelligence } from './intelligence/quantIntelligence';
 import { TelegramNotifier } from './notifications/telegram';
+import { formatPreMarketTelegramHtml, MarketOpenNotifier } from './notifications/marketOpenNotifier';
+import { AssetPredictor, DEFAULT_PREDICTION_ASSETS } from './intelligence/assetPredictor';
 import { createStrategy, EmaVwapLiquidityStrategy, STRATEGY_CATALOG } from './strategies';
 import { ConfluenceEntryEngine } from './engine/confluenceEngine';
 import { MultiAgentTradingCouncil } from './agents/tradingCouncil';
@@ -36,6 +39,48 @@ const WEB_DIR = path.join(process.cwd(), 'web');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const REMOTE_DB_URL = (process.env.REMOTE_DB_URL || '').trim();
 const SYNC_SECRET = (process.env.SYNC_SECRET || '').trim();
+const ORDERFLOW_PORT = Number(process.env.ORDERFLOW_PORT || 4568);
+const ORDERFLOW_DIR = path.join(process.cwd(), 'order-flow-screener');
+let orderflowProcess: ReturnType<typeof spawn> | null = null;
+let orderflowLastError: string | null = null;
+
+function isOrderflowInstalled(): boolean {
+  return fs.existsSync(path.join(ORDERFLOW_DIR, 'package.json')) && fs.existsSync(path.join(ORDERFLOW_DIR, 'node_modules'));
+}
+
+function isOrderflowBuilt(): boolean {
+  return fs.existsSync(path.join(ORDERFLOW_DIR, '.next', 'BUILD_ID'));
+}
+
+function probeOrderflowScreener(timeoutMs = 1500): Promise<boolean> {
+  return new Promise(resolve => {
+    const req = http.get({ host: '127.0.0.1', port: ORDERFLOW_PORT, path: '/', timeout: timeoutMs }, res => {
+      res.resume();
+      resolve((res.statusCode || 500) < 500);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+    req.on('error', () => resolve(false));
+  });
+}
+
+async function getOrderflowStatus() {
+  const installed = isOrderflowInstalled();
+  const built = isOrderflowBuilt();
+  const running = await probeOrderflowScreener();
+  return {
+    installed,
+    built,
+    running,
+    managed: Boolean(orderflowProcess && !orderflowProcess.killed),
+    pid: orderflowProcess?.pid || null,
+    port: ORDERFLOW_PORT,
+    url: `http://localhost:${ORDERFLOW_PORT}`,
+    lastError: orderflowLastError
+  };
+}
 
 const remoteDbClient = REMOTE_DB_URL ? new RemoteDbClient(REMOTE_DB_URL, SYNC_SECRET) : null;
 if (remoteDbClient) {
@@ -46,9 +91,12 @@ if (remoteDbClient) {
 }
 
 const exchange = new ExchangeConnector('binance');
+const orderFlowConnector = new OrderFlowConnector(6000);
 const telegramNotifier = new TelegramNotifier(DATA_DIR);
 const economicNewsEngine = new EconomicNewsEngine();
 const paperTrader = new PaperTrader('binance', DATA_DIR, telegramNotifier, economicNewsEngine);
+const assetPredictor = new AssetPredictor(exchange, economicNewsEngine, paperTrader.getState().settings);
+const marketOpenNotifier = new MarketOpenNotifier(assetPredictor, telegramNotifier, DATA_DIR);
 
 const telegramChatHistories = new Map<string, ChatTurn[]>();
 
@@ -102,6 +150,23 @@ function buildTelegramCommandContext() {
     },
     clearChatHistory: (chatId: string) => {
       telegramChatHistories.delete(chatId);
+    },
+    getPredictionsSummary: async (symbolArg?: string) => {
+      const symbols = symbolArg
+        ? symbolArg.split(/[,\s]+/).map(s => s.trim()).filter(Boolean)
+        : DEFAULT_PREDICTION_ASSETS;
+      const report = await assetPredictor.predictBatch(symbols, '1h', { refreshNews: true });
+      return formatPreMarketTelegramHtml('Live Multi-Agent Asset Predictions', 0, report);
+    },
+    getPreMarketSummary: async () => {
+      const status = marketOpenNotifier.getStatus();
+      const lines = status.sessions.map(s =>
+        `• <b>${s.session.label}</b>: ${s.isTradingDay ? (s.minutesUntilOpen > 0 ? `opens in ${s.minutesUntilOpen}m` : 'opened/passed') : 'weekend'} (${s.localTime} ${s.session.timeZone})${s.alreadyNotifiedToday ? ' ✅ notified' : ''}`
+      );
+      return [
+        `🔔 <b>Pre-Market Opening Notifier</b> (${status.enabled ? 'ACTIVE' : 'PAUSED'}, lead ${status.leadMinutes}m)`,
+        ...lines
+      ].join('\n');
     }
   };
 }
@@ -471,6 +536,60 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
     if (url.pathname === '/api/system/performance' && req.method === 'GET') {
       sendJson(res, 200, globalPerfMonitor.getReport());
+      return true;
+    }
+
+    if (url.pathname === '/api/orderflow/status' && req.method === 'GET') {
+      sendJson(res, 200, await getOrderflowStatus());
+      return true;
+    }
+
+    if (url.pathname === '/api/orderflow/snapshot' && req.method === 'GET') {
+      const symbol = url.searchParams.get('symbol') || paperTrader.getState().symbol || 'BTC/USDT';
+      const snap = await orderFlowConnector.fetchSnapshot(symbol);
+      sendJson(res, 200, { ok: Boolean(snap), symbol, snapshot: snap });
+      return true;
+    }
+
+    if (url.pathname === '/api/orderflow/start' && req.method === 'POST') {
+      if (!isOrderflowInstalled()) {
+        sendJson(res, 400, { error: 'order-flow-screener is not installed. Run npm run orderflow:install first.' });
+        return true;
+      }
+      const alreadyRunning = await probeOrderflowScreener();
+      if (!alreadyRunning && (!orderflowProcess || orderflowProcess.killed)) {
+        orderflowLastError = null;
+        const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+        const script = isOrderflowBuilt() ? 'start' : 'dev';
+        const child = spawn(npmBin, ['run', script, '--', '-p', String(ORDERFLOW_PORT)], {
+          cwd: ORDERFLOW_DIR,
+          windowsHide: true,
+          shell: process.platform === 'win32',
+          stdio: ['ignore', 'ignore', 'pipe']
+        });
+        orderflowProcess = child;
+        child.stderr?.on('data', chunk => {
+          const msg = String(chunk || '').trim();
+          if (msg) orderflowLastError = msg.slice(-400);
+        });
+        child.on('exit', () => {
+          if (orderflowProcess === child) orderflowProcess = null;
+        });
+        for (let i = 0; i < 10; i++) {
+          await new Promise(r => setTimeout(r, 500));
+          if (await probeOrderflowScreener(800)) break;
+        }
+      }
+      sendJson(res, 200, await getOrderflowStatus());
+      return true;
+    }
+
+    if (url.pathname === '/api/orderflow/stop' && req.method === 'POST') {
+      if (orderflowProcess && !orderflowProcess.killed) {
+        orderflowProcess.kill();
+        orderflowProcess = null;
+      }
+      sendJson(res, 200, await getOrderflowStatus());
       return true;
     }
 
@@ -950,6 +1069,42 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const autoTrade = Boolean(body.autoTrade);
       const result = await paperTrader.analyzeAndTradeNewsHeadline(headline, autoTrade);
       sendJson(res, 200, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/predictions' && req.method === 'GET') {
+      const rawSymbols = url.searchParams.get('symbols');
+      const symbols = rawSymbols
+        ? rawSymbols.split(',').map(s => s.trim()).filter(Boolean)
+        : DEFAULT_PREDICTION_ASSETS;
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const refreshNews = url.searchParams.get('refresh') === 'true';
+      const report = await assetPredictor.predictBatch(symbols, timeframe, { refreshNews });
+      sendJson(res, 200, report);
+      return true;
+    }
+
+    if (url.pathname === '/api/predictions/premarket' && req.method === 'GET') {
+      sendJson(res, 200, marketOpenNotifier.getStatus());
+      return true;
+    }
+
+    if (url.pathname === '/api/predictions/premarket/notify' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const sessionId = body.sessionId ? String(body.sessionId) : undefined;
+      const symbols = Array.isArray(body.symbols)
+        ? body.symbols.map((s: unknown) => String(s).trim()).filter(Boolean)
+        : undefined;
+      const force = body.force !== false;
+      const record = await marketOpenNotifier.triggerManual(sessionId, symbols, force);
+      sendJson(res, 200, record);
+      return true;
+    }
+
+    if (url.pathname === '/api/predictions/premarket/config' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const updated = marketOpenNotifier.configure(body);
+      sendJson(res, 200, updated);
       return true;
     }
 
@@ -2044,6 +2199,7 @@ export function startServer(port = PORT): http.Server {
       if (require.main === module) {
         void paperTrader.autoStartIfEnabled();
         telegramNotifier.startCommandPolling(buildTelegramCommandContext());
+        marketOpenNotifier.startScheduler();
       }
     });
   };

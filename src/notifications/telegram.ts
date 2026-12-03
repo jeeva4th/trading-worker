@@ -50,6 +50,8 @@ export interface TelegramCommandContext {
     mode?: string;
   }>;
   clearChatHistory?: (chatId: string) => void;
+  getPredictionsSummary?: (symbol?: string) => Promise<string>;
+  getPreMarketSummary?: () => Promise<string>;
 }
 
 export function isInvalidBotUsernameChatId(chatId: string): boolean {
@@ -120,6 +122,7 @@ export class TelegramNotifier {
   private lastUpdateId = 0;
   private isPolling = false;
   private lastError: string | null = null;
+  private lastSentAt = 0;
 
   constructor(dataDir = path.join(process.cwd(), 'data')) {
     this.configPath = path.join(dataDir, 'telegram_config.json');
@@ -239,6 +242,10 @@ export class TelegramNotifier {
     return this.sendChunkedMessage(html, this.config.chatId);
   }
 
+  getLastSentAt(): number {
+    return this.lastSentAt;
+  }
+
   async sendRawMessage(text: string, targetChatId?: string): Promise<{ ok: boolean; error?: string }> {
     const chatId = targetChatId || this.config.chatId;
     if (!this.config.botToken || !chatId) {
@@ -280,6 +287,7 @@ export class TelegramNotifier {
         return { ok: false, error };
       }
       this.lastError = null;
+      this.lastSentAt = Date.now();
       return { ok: true };
     } catch (err: any) {
       const error = err?.message || 'Network error sending Telegram message';
@@ -466,8 +474,20 @@ export class TelegramNotifier {
         const rep = PerformanceAnalyticsEngine.analyze(s.trades, s.initialBalance);
         return this.formatPerformanceReport(rep);
       }
+      case '/predict': {
+        if (ctx.getPredictionsSummary) {
+          return await ctx.getPredictionsSummary(argText || undefined);
+        }
+        return '🔮 Multi-agent prediction engine is not attached.';
+      }
+      case '/premarket': {
+        if (ctx.getPreMarketSummary) {
+          return await ctx.getPreMarketSummary();
+        }
+        return '🔔 Pre-market scheduler is not attached.';
+      }
       default:
-        return `ℹ️ Send any message to talk to the AI Chat Agent, or use:\n/start /status /balance /positions /pnl /trades /analysis /risk /ask /clear /pause /resume /report /help`;
+        return `ℹ️ Send any message to talk to the AI Chat Agent, or use:\n/start /status /balance /positions /pnl /trades /analysis /risk /predict /premarket /ask /clear /pause /resume /report /help`;
     }
   }
 
@@ -728,6 +748,72 @@ export class TelegramNotifier {
     return this.sendRawMessage(`🤖 <b>${escapeTelegramHtml(title)}</b>\n${details}`);
   }
 
+  async notifyWarningSignal(params: {
+    kind: 'SETUP_WARMING' | 'TRAP_WARNING';
+    symbol: string;
+    timeframe: string;
+    direction?: 'LONG' | 'SHORT' | 'NEUTRAL';
+    price: number;
+    score?: number;
+    summary: string;
+    entry?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    diagnostics?: SetupDiagnostics;
+    cooldownMinutes?: number;
+  }): Promise<{ sent: boolean; reason: string }> {
+    if (!this.config.enabled || !this.config.botToken || !this.config.chatId) {
+      return { sent: false, reason: 'Telegram alerts disabled or unconfigured' };
+    }
+
+    const dedupKey = `WARN:${params.kind}:${params.symbol}:${params.timeframe}`;
+    const cooldownMs = Math.max(5, params.cooldownMinutes ?? 15) * 60 * 1000;
+    const prev = this.lastAlertByKey.get(dedupKey);
+    if (prev && Date.now() - prev < cooldownMs) {
+      return { sent: false, reason: 'Warning cooldown active' };
+    }
+
+    const dirBadge = params.direction === 'LONG' ? '🟢 LONG' : params.direction === 'SHORT' ? '🔴 SHORT' : '🟡 WATCH';
+    const d = params.diagnostics;
+    const lines: string[] = [];
+
+    if (params.kind === 'SETUP_WARMING') {
+      lines.push(`🔥 <b>WARMING SIGNAL — A+ SETUP FORMING</b>`);
+      lines.push(``);
+      lines.push(`<b>Asset:</b> ${escapeTelegramHtml(params.symbol)} (${escapeTelegramHtml(params.timeframe)}) · ${dirBadge}`);
+      if (params.score !== undefined) {
+        lines.push(`<b>Score:</b> ${params.score}/100 (approaching A+ threshold)`);
+      }
+      lines.push(`📍 <b>Current Price:</b> <code>${params.price.toFixed(4)}</code>`);
+      if (params.entry && params.stopLoss && params.takeProfit) {
+        lines.push(`🎯 <b>Projected Plan:</b> Entry <code>${params.entry.toFixed(4)}</code> | SL <code>${params.stopLoss.toFixed(4)}</code> | TP <code>${params.takeProfit.toFixed(4)}</code>`);
+      }
+      if (d) {
+        lines.push(``);
+        lines.push(`<b>Pre-Entry Checklist:</b>`);
+        lines.push(`• EMA Structure: ${d.emaAligned ? '✅ PASS' : '⏳ FORMING'}`);
+        lines.push(`• VWAP Reaction: ${d.vwapReaction ? '✅ PASS' : '⏳ FORMING'}`);
+        lines.push(`• Liquidity Sweep: ${d.liquiditySwept ? '✅ PASS' : '⏳ FORMING'}`);
+        lines.push(`• Rejection Wick: ${d.wickConfirmed ? '✅ PASS' : '⏳ FORMING'}`);
+      }
+      lines.push(``);
+      lines.push(`⚠️ <i>${escapeTelegramHtml(params.summary)}</i>`);
+    } else {
+      lines.push(`⚠️ <b>WARNING SIGNAL — TRAP / VOLATILITY ALERT</b>`);
+      lines.push(``);
+      lines.push(`<b>Asset:</b> ${escapeTelegramHtml(params.symbol)} (${escapeTelegramHtml(params.timeframe)})`);
+      lines.push(`📍 <b>Price:</b> <code>${params.price.toFixed(4)}</code>`);
+      lines.push(`🚨 <b>Alert:</b> ${escapeTelegramHtml(params.summary)}`);
+    }
+
+    const res = await this.sendRawMessage(lines.join('\n'));
+    if (res.ok) {
+      this.lastAlertByKey.set(dedupKey, Date.now());
+      return { sent: true, reason: 'Warning signal delivered' };
+    }
+    return { sent: false, reason: res.error || 'Telegram delivery failed' };
+  }
+
   formatDexRiskMessage(report: TokenRiskReport): string {
     const liq = report.market.liquidityTotalUsd != null
       ? `$${report.market.liquidityTotalUsd.toLocaleString(undefined, { maximumFractionDigits: 0 })}`
@@ -769,6 +855,20 @@ export class TelegramNotifier {
     const res = await this.sendRawMessage(preview);
     return res.ok
       ? { sent: true, reason: 'DEX risk report delivered', preview }
+      : { sent: false, reason: res.error || 'Telegram delivery failed', preview };
+  }
+
+  async sendHtmlNotification(html: string, force = false): Promise<{ sent: boolean; reason: string; preview: string }> {
+    const preview = String(html || '').trim();
+    if (!force && !this.config.enabled) {
+      return { sent: false, reason: 'Telegram alerts disabled', preview };
+    }
+    if (!this.config.botToken || !this.config.chatId) {
+      return { sent: false, reason: 'Telegram credentials missing', preview };
+    }
+    const res = await this.sendRawMessage(preview);
+    return res.ok
+      ? { sent: true, reason: 'Notification delivered', preview }
       : { sent: false, reason: res.error || 'Telegram delivery failed', preview };
   }
 

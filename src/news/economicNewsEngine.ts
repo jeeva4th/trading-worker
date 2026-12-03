@@ -1,6 +1,7 @@
 import { isIndianMarketSymbol } from '../connectors/indianMarket';
 
 export type AssetBucket = 'gold' | 'crypto' | 'india';
+export type NewsScope = 'INTERNATIONAL' | 'LOCAL';
 export type MacroRegime =
   | 'DOVISH_LIQUIDITY'
   | 'RISK_ON'
@@ -13,6 +14,7 @@ export interface ScoredNewsItem {
   title: string;
   link: string;
   source: string;
+  scope: NewsScope;
   publishedAt: number;
   catalyst: string;
   impactLevel: 'HIGH' | 'MEDIUM' | 'LOW';
@@ -21,6 +23,15 @@ export interface ScoredNewsItem {
   cryptoScore: number; // -100 to +100
   indiaScore: number;  // -100 to +100
   weight: number;
+}
+
+export interface ScopeSentiment {
+  scope: NewsScope;
+  label: string;
+  count: number;
+  score: number; // -100 to +100
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  topDrivers: string[];
 }
 
 export interface BucketSentiment {
@@ -41,8 +52,12 @@ export interface MacroNewsSnapshot {
     crypto: BucketSentiment;
     india: BucketSentiment;
   };
+  scopeBreakdown?: {
+    international: ScopeSentiment;
+    local: ScopeSentiment;
+  };
   headlines: ScoredNewsItem[];
-  feedStatus: { url: string; ok: boolean; count: number }[];
+  feedStatus: { url: string; ok: boolean; count: number; scope?: NewsScope }[];
 }
 
 export interface AssetNewsSignal {
@@ -54,24 +69,42 @@ export interface AssetNewsSignal {
   catalystSummary: string;
 }
 
-const RSS_SOURCES = [
+const RSS_SOURCES: Array<{ name: string; scope: NewsScope; url: string }> = [
   {
     name: 'Global Macro',
+    scope: 'INTERNATIONAL',
     url: 'https://news.google.com/rss/search?q=Federal+Reserve+OR+CPI+inflation+OR+interest+rates+OR+gold+OR+bitcoin+OR+nifty&hl=en-US&gl=US&ceid=US:en'
   },
   {
     name: 'Yahoo Finance',
+    scope: 'INTERNATIONAL',
     url: 'https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5ENSEI,GC=F,BTC-USD&region=US&lang=en-US'
   },
   {
     name: 'FXStreet Macro',
+    scope: 'INTERNATIONAL',
     url: 'https://www.fxstreet.com/rss/news'
   },
   {
     name: 'India Markets',
+    scope: 'LOCAL',
     url: 'https://news.google.com/rss/search?q=RBI+OR+Nifty+50+OR+Sensex+OR+India+GDP+OR+rupee&hl=en-IN&gl=IN&ceid=IN:en'
+  },
+  {
+    name: 'Economic Times Markets',
+    scope: 'LOCAL',
+    url: 'https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms'
   }
 ];
+
+export function detectNewsScope(title: string, source: string, explicitScope?: NewsScope): NewsScope {
+  if (explicitScope) return explicitScope;
+  const combined = `${title} ${source}`.toLowerCase();
+  if (/\b(rbi|nifty|sensex|banknifty|bank nifty|india|rupee|inr|sebi|nse|bse|fii|dii|economic times|livemint|moneycontrol|mumbai|dalal street)\b/i.test(combined)) {
+    return 'LOCAL';
+  }
+  return 'INTERNATIONAL';
+}
 
 function decodeXmlEntities(str: string): string {
   return str
@@ -115,7 +148,8 @@ export function classifyHeadlineImpact(
   title: string,
   source: string,
   publishedAt: number = Date.now(),
-  link: string = ''
+  link: string = '',
+  explicitScope?: NewsScope
 ): ScoredNewsItem {
   const t = title.toLowerCase();
   let gold = 0;
@@ -228,11 +262,14 @@ export function classifyHeadlineImpact(
   const impactLevel: 'HIGH' | 'MEDIUM' | 'LOW' = maxAbs >= 35 ? 'HIGH' : maxAbs >= 18 ? 'MEDIUM' : 'LOW';
   const sentiment: 'GOOD' | 'BAD' | 'NEUTRAL' = netSum >= 15 ? 'GOOD' : netSum <= -15 ? 'BAD' : 'NEUTRAL';
 
+  const scope = detectNewsScope(title, source, explicitScope);
+
   return {
     id: `${publishedAt}_${title.slice(0, 24).replace(/[^a-z0-9]/gi, '')}`,
     title,
     link,
     source,
+    scope,
     publishedAt,
     catalyst: tags.length > 0 ? [...new Set(tags)].slice(0, 2).join(' · ') : 'General Macro',
     impactLevel,
@@ -249,6 +286,37 @@ export function getAssetBucket(symbol: string): AssetBucket {
   if (upper.includes('XAU') || upper.includes('GOLD')) return 'gold';
   if (isIndianMarketSymbol(upper)) return 'india';
   return 'crypto';
+}
+
+function summarizeScope(scope: NewsScope, label: string, items: ScoredNewsItem[]): ScopeSentiment {
+  const scoped = items.filter(i => i.scope === scope);
+  if (scoped.length === 0) {
+    return {
+      scope,
+      label,
+      count: 0,
+      score: 0,
+      bias: 'NEUTRAL',
+      topDrivers: [`No recent ${label.toLowerCase()} headlines`]
+    };
+  }
+  const weightedSum = scoped.reduce((s, i) => {
+    const net = (i.goldScore + i.cryptoScore + i.indiaScore) / 3;
+    return s + net * i.weight;
+  }, 0);
+  const totalWeight = scoped.reduce((s, i) => s + i.weight, 0);
+  const score = totalWeight > 0 ? Math.max(-100, Math.min(100, Math.round(weightedSum / Math.max(1.2, totalWeight)))) : 0;
+  const bias: ScopeSentiment['bias'] = score >= 12 ? 'BULLISH' : score <= -12 ? 'BEARISH' : 'NEUTRAL';
+  const topDrivers = [...scoped]
+    .sort((a, b) => {
+      const aMag = Math.max(Math.abs(a.goldScore), Math.abs(a.cryptoScore), Math.abs(a.indiaScore)) * a.weight;
+      const bMag = Math.max(Math.abs(b.goldScore), Math.abs(b.cryptoScore), Math.abs(b.indiaScore)) * b.weight;
+      return bMag - aMag;
+    })
+    .slice(0, 3)
+    .map(i => `[${i.catalyst}] ${i.title.slice(0, 95)}`);
+
+  return { scope, label, count: scoped.length, score, bias, topDrivers };
 }
 
 function summarizeBucket(
@@ -340,13 +408,13 @@ export class EconomicNewsEngine {
             if (!res.ok) return { url: src.url, ok: false, items: [] as ScoredNewsItem[] };
             const xml = await res.text();
             const parsed = parseRssItems(xml, src.name).slice(0, 15);
-            const scored = parsed.map(p => classifyHeadlineImpact(p.title, p.source, p.pubDate, p.link));
-            return { url: src.url, ok: true, items: scored };
+            const scored = parsed.map(p => classifyHeadlineImpact(p.title, p.source, p.pubDate, p.link, src.scope));
+            return { url: src.url, scope: src.scope, ok: true, items: scored };
           } finally {
             clearTimeout(timeout);
           }
         } catch {
-          return { url: src.url, ok: false, items: [] as ScoredNewsItem[] };
+          return { url: src.url, scope: src.scope, ok: false, items: [] as ScoredNewsItem[] };
         }
       })
     );
@@ -365,6 +433,8 @@ export class EconomicNewsEngine {
     const gold = summarizeBucket('gold', 'Gold (XAU/USD)', combined);
     const crypto = summarizeBucket('crypto', 'Crypto (BTC/ETH/SOL)', combined);
     const india = summarizeBucket('india', 'India Indices (NIFTY/SENSEX)', combined);
+    const international = summarizeScope('INTERNATIONAL', 'International / Global News', combined);
+    const local = summarizeScope('LOCAL', 'Local / India Market News', combined);
     const { overallRegime, regimeSummary } = classifyMacroRegime(gold, crypto, india);
 
     const snapshot: MacroNewsSnapshot = {
@@ -372,8 +442,9 @@ export class EconomicNewsEngine {
       overallRegime,
       regimeSummary,
       buckets: { gold, crypto, india },
-      headlines: combined.slice(0, 30),
-      feedStatus: feedResults.map(f => ({ url: f.url, ok: f.ok, count: f.items.length }))
+      scopeBreakdown: { international, local },
+      headlines: combined.slice(0, 35),
+      feedStatus: feedResults.map(f => ({ url: f.url, ok: f.ok, count: f.items.length, scope: f.scope }))
     };
 
     this.cache = { expiresAt: Date.now() + 120000, snapshot };

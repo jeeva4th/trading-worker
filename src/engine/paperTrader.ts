@@ -1,5 +1,6 @@
 import path from 'path';
 import { ExchangeConnector } from '../connectors/exchange';
+import { OrderFlowConnector } from '../connectors/orderFlowConnector';
 import { TechnicalIndicators } from '../indicators';
 import { createStrategy } from '../strategies';
 import {
@@ -123,6 +124,7 @@ function getHigherTimeframe(tf: string): string {
 
 export class PaperTrader {
   private exchange: ExchangeConnector;
+  private orderFlow = new OrderFlowConnector(6000);
   private state: PaperWorkerState;
   private timer: NodeJS.Timeout | null = null;
   private isTicking = false;
@@ -141,6 +143,8 @@ export class PaperTrader {
   private learningCoordinator: ContinuousLearningCoordinator;
   private portfolioEngine = new IncrementalPortfolioEngine();
   private lastDiskSaveAt = 0;
+  private readonly bootedAt = Date.now();
+  private lastHeartbeatAt = 0;
 
   constructor(
     exchangeId = 'binance',
@@ -241,10 +245,6 @@ export class PaperTrader {
       this.state.equity || this.state.initialBalance,
       this.state.riskState
     );
-    if (this.state.circuitBreakerTriggered && !this.riskManager.getSnapshot(this.state.equity, this.state.positions).emergencyShutdown) {
-      this.riskManager.triggerEmergencyShutdown('Recovered circuit breaker lock from saved state');
-    }
-
     this.recomputeEquity(this.state.lastPrice);
     this.shouldResumeOnBoot = loaded ? loaded.running !== false : true;
     this.state.running = false;
@@ -994,6 +994,12 @@ export class PaperTrader {
       'TRADE',
       `${tag} ${side} ${pos.symbol} @ ${closeRes.trade.exitPrice.toFixed(2)} | Net PnL: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} (${pnlPercent.toFixed(2)}%) [${closeRes.trade.rMultiple ?? 0}R] — ${exitReason}`
     );
+    if (learningAnalysis && learningAnalysis.mistakeClass !== 'NONE' && learningAnalysis.mistakeClass !== 'NORMAL_STATISTICAL_VARIANCE') {
+      this.appendLog(
+        'INFO',
+        `🧠 [AI LEARNED: ${learningAnalysis.mistakeClass}] ${learningAnalysis.diagnosis}${learningAnalysis.hypothesis ? ` → Solution: ${learningAnalysis.hypothesis}` : ''}`
+      );
+    }
     if (this.notifier) {
       const closedHtml = formatTradeClosedHtml({
         trade: closeRes.trade,
@@ -1033,11 +1039,23 @@ export class PaperTrader {
     this.state.realizedPnl = this.state.trades.reduce((sum, t) => sum + t.pnl, 0);
     this.state.winRate = totalTrades > 0 ? (wins / totalTrades) * 100 : 0;
 
+    const wasCircuitBreaker = this.state.circuitBreakerTriggered;
     this.riskManager.evaluateDailyLimits(this.state.equity);
     const riskSnap = this.riskManager.getSnapshot(this.state.equity, this.state.positions);
     this.state.riskState = riskSnap;
     if (riskSnap.dailyLossLimitHit || riskSnap.emergencyShutdown) {
       this.state.circuitBreakerTriggered = true;
+      if (!wasCircuitBreaker) {
+        const reason = riskSnap.emergencyShutdown
+          ? (riskSnap.killSwitchReason || 'Emergency shutdown active')
+          : `Daily loss limit hit (${riskSnap.dailyPnlPercent.toFixed(2)}%)`;
+        this.appendLog('RISK', `🛡️ Circuit breaker triggered: ${reason}`);
+        void this.notifier?.notifyTradeEvent('CIRCUIT BREAKER TRIGGERED', `🛡️ <b>Trading Halted</b>\n${escapeTelegramHtml(reason)}`);
+      }
+    } else if (wasCircuitBreaker) {
+      this.state.circuitBreakerTriggered = false;
+      this.appendLog('INFO', `New trading day (${riskSnap.dayKey}): daily circuit breaker automatically cleared.`);
+      void this.notifier?.notifyTradeEvent('CIRCUIT BREAKER CLEARED', `✅ <b>New Trading Day (${escapeTelegramHtml(riskSnap.dayKey)})</b>\nDaily circuit breaker auto-cleared. Trading resumed.`);
     }
   }
 
@@ -1110,7 +1128,25 @@ export class PaperTrader {
         const guard = await this.dexRiskScorer.evaluateTradeGuard(payload.symbol);
         if (!guard.allowed) {
           this.appendLog('WARN', `DEX Risk Guard BLOCKED BUY on ${payload.symbol}: ${guard.reason}`);
-          this.saveState(false);
+          const nowMs = Date.now();
+        const lastTelegramAt = Math.max(
+          this.bootedAt,
+          this.lastHeartbeatAt,
+          this.notifier?.getLastSentAt() ?? 0
+        );
+        if (this.notifier && nowMs - lastTelegramAt >= 4 * 3600_000) {
+          this.lastHeartbeatAt = nowMs;
+          const cbLabel = this.state.circuitBreakerTriggered ? '🛑 CIRCUIT BREAKER' : (this.state.paused ? '⏸️ PAUSED' : '✅ ACTIVE');
+          const dayPnl = this.state.riskState?.dailyPnl ?? 0;
+          const dayPct = this.state.riskState?.dailyPnlPercent ?? 0;
+          void this.notifier.notifyTradeEvent(
+            'WORKER HEARTBEAT',
+            `🤖 <b>Status:</b> ${cbLabel}\n` +
+            `💰 <b>Equity:</b> $${this.state.equity.toFixed(2)} | <b>Daily:</b> ${dayPnl >= 0 ? '+' : ''}$${dayPnl.toFixed(2)} (${dayPct >= 0 ? '+' : ''}${dayPct.toFixed(2)}%)\n` +
+            `📊 <b>Open Positions:</b> ${this.state.positions.length}/${this.state.maxConcurrentPositions}`
+          );
+        }
+        this.saveState(false);
           return this.getState();
         }
         if (existingPos && existingPos.side === 'SHORT') {
@@ -1358,6 +1394,73 @@ export class PaperTrader {
     return { headlineItem: item, snapshot, state: this.getState() };
   }
 
+  private maybeNotifySetupAndWarnings(
+    evalRes: NonNullable<Awaited<ReturnType<PaperTrader['evaluateCandidateEntry']>>>,
+    opened: boolean
+  ): void {
+    if (!this.notifier) return;
+    const d = evalRes.signal.diagnostics;
+
+    if (opened && d?.isGreatEntry) {
+      void this.notifier.notifyEntrySetup({
+        symbol: evalRes.sym,
+        timeframe: this.state.timeframe,
+        price: evalRes.latest.close,
+        stopLoss: evalRes.signal.stopLoss ?? evalRes.latest.close - 2 * evalRes.atr,
+        takeProfit: evalRes.signal.takeProfit ?? evalRes.latest.close + 4 * evalRes.atr,
+        reason: evalRes.signal.reason,
+        candleTimestamp: evalRes.latest.timestamp,
+        diagnostics: d
+      });
+      return;
+    }
+
+    if (!opened && evalRes.fused.action === 'HOLD' && d) {
+      const hasWarmingConfluence =
+        evalRes.score >= 62 &&
+        evalRes.score < 85 &&
+        (d.emaAligned || d.liquiditySwept || d.vwapReaction) &&
+        (d.entryQuality === 'WATCH' || d.entryQuality === 'HIGH');
+
+      if (hasWarmingConfluence) {
+        const dir: 'LONG' | 'SHORT' | 'NEUTRAL' =
+          d.structureState === 'SWEEP_RECLAIM' || d.structureState === 'BULLISH_BOS'
+            ? 'LONG'
+            : d.structureState === 'BEARISH_BOS'
+              ? 'SHORT'
+              : 'NEUTRAL';
+        void this.notifier.notifyWarningSignal({
+          kind: 'SETUP_WARMING',
+          symbol: evalRes.sym,
+          timeframe: this.state.timeframe,
+          direction: dir,
+          price: evalRes.latest.close,
+          score: evalRes.score,
+          summary: evalRes.fused.reason || evalRes.signal.reason,
+          entry: d.suggestedEntry ?? evalRes.latest.close,
+          stopLoss: d.suggestedStopLoss,
+          takeProfit: d.suggestedTakeProfit,
+          diagnostics: d,
+          cooldownMinutes: 15
+        });
+      }
+    }
+
+    if (evalRes.regime.newsVolatilityRisk || evalRes.regime.atrPercentile >= 94) {
+      const warnMsg = evalRes.regime.newsVolatilityRisk
+        ? `High-impact macro news volatility risk (${evalRes.regime.summary})`
+        : `Extreme volatility spike (ATR ${evalRes.regime.atrPercentile}th pct · ${evalRes.regime.summary})`;
+      void this.notifier.notifyWarningSignal({
+        kind: 'TRAP_WARNING',
+        symbol: evalRes.sym,
+        timeframe: this.state.timeframe,
+        price: evalRes.latest.close,
+        summary: warnMsg,
+        cooldownMinutes: 20
+      });
+    }
+  }
+
   private async evaluateCandidateEntry(
     sym: string,
     strategy: ReturnType<typeof createStrategy>,
@@ -1386,13 +1489,15 @@ export class PaperTrader {
     });
 
     const mtf = await this.fetchMtfContext(sym);
+    const orderFlowSnap = this.orderFlow.getCachedOrRefresh(sym);
     const council = new MultiAgentTradingCouncil(this.state.settings);
     const councilDecision = council.evaluate(candles, sym, mtf, macroSnap, true, {
       equity: this.state.equity,
       availableCash: this.state.cashBalance,
       openPositions: this.state.positions,
       riskManager: this.riskManager,
-      learningState: this.learningCoordinator.getLearningCenterState()
+      learningState: this.learningCoordinator.getLearningCenterState(),
+      orderFlow: orderFlowSnap
     });
     if (sym === this.state.symbol) {
       this.state.lastCouncilDecision = councilDecision;
@@ -1587,7 +1692,7 @@ export class PaperTrader {
 
               if (!this.state.circuitBreakerTriggered) {
                 if (evalRes.fused.action === 'BUY') {
-                  this.openPosition(
+                  const opened = this.openPosition(
                     this.state.symbol,
                     'LONG',
                     evalRes.latest.close,
@@ -1602,8 +1707,9 @@ export class PaperTrader {
                       idempotencyKey: `${this.state.symbol}:LONG:${evalRes.closedBar.timestamp}`
                     }
                   );
+                  this.maybeNotifySetupAndWarnings(evalRes, opened);
                 } else if (evalRes.fused.action === 'SELL') {
-                  this.openPosition(
+                  const opened = this.openPosition(
                     this.state.symbol,
                     'SHORT',
                     evalRes.latest.close,
@@ -1618,8 +1724,12 @@ export class PaperTrader {
                       idempotencyKey: `${this.state.symbol}:SHORT:${evalRes.closedBar.timestamp}`
                     }
                   );
-                } else if (evalRes.fused.blocked) {
-                  this.appendLog('WARN', evalRes.fused.reason);
+                  this.maybeNotifySetupAndWarnings(evalRes, opened);
+                } else {
+                  if (evalRes.fused.blocked) {
+                    this.appendLog('WARN', evalRes.fused.reason);
+                  }
+                  this.maybeNotifySetupAndWarnings(evalRes, false);
                 }
               }
             }
@@ -1663,17 +1773,12 @@ export class PaperTrader {
                 }
               );
 
-              if (opened && this.notifier && opp.signal.diagnostics?.isGreatEntry) {
-                void this.notifier.notifyEntrySetup({
-                  symbol: opp.sym,
-                  timeframe: this.state.timeframe,
-                  price: opp.latest.close,
-                  stopLoss: opp.signal.stopLoss ?? opp.latest.close - 2 * opp.atr,
-                  takeProfit: opp.signal.takeProfit ?? opp.latest.close + 4 * opp.atr,
-                  reason: opp.signal.reason,
-                  candleTimestamp: opp.latest.timestamp,
-                  diagnostics: opp.signal.diagnostics
-                });
+              this.maybeNotifySetupAndWarnings(opp, opened);
+            }
+
+            for (const cand of scanned) {
+              if (cand && cand.fused.action === 'HOLD') {
+                this.maybeNotifySetupAndWarnings(cand, false);
               }
             }
 
@@ -1690,6 +1795,24 @@ export class PaperTrader {
           this.appendLog(
             'SIGNAL',
             `📊 Monitoring ${this.state.positions.length}/${this.state.maxConcurrentPositions} active positions | Unrealized: ${this.state.unrealizedPnl >= 0 ? '+' : ''}$${this.state.unrealizedPnl.toFixed(2)} | Equity: $${this.state.equity.toFixed(2)}`
+          );
+        }
+        const nowMs = Date.now();
+        const lastTelegramAt = Math.max(
+          this.bootedAt,
+          this.lastHeartbeatAt,
+          this.notifier?.getLastSentAt() ?? 0
+        );
+        if (this.notifier && nowMs - lastTelegramAt >= 4 * 3600_000) {
+          this.lastHeartbeatAt = nowMs;
+          const cbLabel = this.state.circuitBreakerTriggered ? '🛑 CIRCUIT BREAKER' : (this.state.paused ? '⏸️ PAUSED' : '✅ ACTIVE');
+          const dayPnl = this.state.riskState?.dailyPnl ?? 0;
+          const dayPct = this.state.riskState?.dailyPnlPercent ?? 0;
+          void this.notifier.notifyTradeEvent(
+            'WORKER HEARTBEAT',
+            `🤖 <b>Status:</b> ${cbLabel}\n` +
+            `💰 <b>Equity:</b> $${this.state.equity.toFixed(2)} | <b>Daily:</b> ${dayPnl >= 0 ? '+' : ''}$${dayPnl.toFixed(2)} (${dayPct >= 0 ? '+' : ''}${dayPct.toFixed(2)}%)\n` +
+            `📊 <b>Open Positions:</b> ${this.state.positions.length}/${this.state.maxConcurrentPositions}`
           );
         }
         this.saveState(false);

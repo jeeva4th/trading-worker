@@ -65,6 +65,10 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>
           <span>TV Pro</span>
         </button>
+        <button class="rail-btn" data-view="orderflow" title="Order Flow Screener (Footprint, CVD, Liquidations)">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h7v4H4zM13 4h7v4h-7zM4 14h10v4H4zM16 14h4v4h-4z"/></svg>
+          <span>Order Flow</span>
+        </button>
         <button class="rail-btn" data-view="shell" title="Next-Gen AI Command Shell">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           <span>AI Shell</span>
@@ -1016,6 +1020,41 @@
           </div>
         </div>
 
+        <div class="glass-card pad" style="margin-bottom: 12px;">
+          <div class="card-head">
+            <div>
+              <h3>🤖 Multi-Agent Asset Predictions &amp; Pre-Market Notifier</h3>
+              <span class="muted" id="pred-scope-summary">Combining 15-Agent Council + International &amp; Local News · Auto-notifies before market open</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button id="btn-run-predictions" class="btn btn-primary">🔮 Predict All Assets</button>
+              <button id="btn-notify-premarket" class="btn btn-ghost">🔔 Send Pre-Market Telegram Alert</button>
+            </div>
+          </div>
+
+          <div id="premarket-sessions-bar" style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px;"></div>
+
+          <div class="table-wrap">
+            <table class="modern-table">
+              <thead>
+                <tr>
+                  <th>Asset</th>
+                  <th>Direction</th>
+                  <th>Action</th>
+                  <th>Conf</th>
+                  <th>Price / Target</th>
+                  <th>Intl News</th>
+                  <th>Local News</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="predictions-tbody">
+                <tr><td colspan="8" class="empty-msg">Click "Predict All Assets" to run multi-agent predictions...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="glass-card pad">
           <div class="card-head">
             <div>
@@ -1349,6 +1388,25 @@
             <button class="chip-btn" id="btn-fullscreen-tvpro" title="Toggle TV Pro Fullscreen">⛶ Fullscreen</button>
           </div>
           <div id="tradingview_pro_widget" class="tv-pro-container"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 7B: ORDER FLOW SCREENER -->
+      <section class="view-pane" id="view-orderflow">
+        <div class="glass-card tvpro-card" id="orderflow-card">
+          <div class="card-toolbar">
+            <span>Order Flow Screener — Footprint · Spot/Perp CVD · Liquidation Heatmap</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="mono" id="orderflow-status-badge" style="font-size:11px;color:var(--text-muted);">CHECKING...</span>
+              <button class="chip-btn" id="btn-orderflow-start">Start</button>
+              <button class="chip-btn" id="btn-orderflow-reload">Reload</button>
+              <a class="chip-btn" id="btn-orderflow-external" href="http://localhost:4568" target="_blank" rel="noopener noreferrer">Open Tab ↗</a>
+              <button class="chip-btn" id="btn-fullscreen-orderflow" title="Toggle Order Flow Fullscreen">⛶ Fullscreen</button>
+            </div>
+          </div>
+          <div class="tv-pro-container" style="position:relative;">
+            <iframe id="orderflow-frame" class="orderflow-frame" src="about:blank" title="Order Flow Screener"></iframe>
+          </div>
         </div>
       </section>
 

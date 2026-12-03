@@ -90,44 +90,54 @@ export function getIndianMeta(symbol: string): { yahooTicker: string; tvSymbol: 
   return { yahooTicker: upper, tvSymbol: `NSE:${upper}`, displayName: upper };
 }
 
-function mapTimeframeToYahoo(timeframe: string): { interval: string; range: string; aggregateFactor: number } {
+function mapTimeframeToYahoo(timeframe: string): { interval: string; range: string; bucketMinutes: number } {
   switch (timeframe) {
     case '1m':
-      return { interval: '1m', range: '5d', aggregateFactor: 1 };
+      return { interval: '1m', range: '5d', bucketMinutes: 1 };
     case '3m':
-      return { interval: '1m', range: '5d', aggregateFactor: 3 };
+      return { interval: '1m', range: '5d', bucketMinutes: 3 };
     case '5m':
-      return { interval: '5m', range: '30d', aggregateFactor: 1 };
+      return { interval: '5m', range: '30d', bucketMinutes: 5 };
     case '15m':
-      return { interval: '15m', range: '60d', aggregateFactor: 1 };
+      return { interval: '15m', range: '60d', bucketMinutes: 15 };
     case '30m':
-      return { interval: '30m', range: '60d', aggregateFactor: 1 };
+      return { interval: '30m', range: '60d', bucketMinutes: 30 };
     case '1h':
-      return { interval: '60m', range: '90d', aggregateFactor: 1 };
+      return { interval: '60m', range: '90d', bucketMinutes: 60 };
     case '4h':
-      return { interval: '60m', range: '180d', aggregateFactor: 4 };
+      return { interval: '60m', range: '180d', bucketMinutes: 240 };
     case '1d':
     default:
-      return { interval: '1d', range: '2y', aggregateFactor: 1 };
+      return { interval: '1d', range: '2y', bucketMinutes: 0 };
   }
 }
 
-function aggregateCandles(candles: Candle[], factor: number): Candle[] {
-  if (factor <= 1 || candles.length === 0) return candles;
-  const out: Candle[] = [];
-  for (let i = 0; i < candles.length; i += factor) {
-    const group = candles.slice(i, i + factor);
-    if (group.length === 0) continue;
-    out.push({
-      timestamp: group[0].timestamp,
-      open: group[0].open,
-      high: Math.max(...group.map(c => c.high)),
-      low: Math.min(...group.map(c => c.low)),
-      close: group[group.length - 1].close,
-      volume: group.reduce((s, c) => s + c.volume, 0)
-    });
+function aggregateCandlesByBucket(candles: Candle[], bucketMinutes: number): Candle[] {
+  if (bucketMinutes <= 0 || candles.length === 0) return candles;
+  const bucketMs = bucketMinutes * 60_000;
+  const buckets = new Map<number, Candle>();
+
+  for (const c of candles) {
+    const bucketTs = Math.floor(c.timestamp / bucketMs) * bucketMs;
+    const existing = buckets.get(bucketTs);
+    if (!existing) {
+      buckets.set(bucketTs, {
+        timestamp: bucketTs,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume
+      });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+      existing.volume += c.volume;
+    }
   }
-  return out;
+
+  return Array.from(buckets.values()).sort((a, b) => a.timestamp - b.timestamp);
 }
 
 /**
@@ -189,7 +199,7 @@ export class IndianMarketConnector {
 
   async fetchCandles(symbol: string, timeframe: string = '1h', limit: number = 260): Promise<Candle[]> {
     const { yahooTicker } = getIndianMeta(symbol);
-    const { interval, range, aggregateFactor } = mapTimeframeToYahoo(timeframe);
+    const { interval, range, bucketMinutes } = mapTimeframeToYahoo(timeframe);
     const cacheKey = `${yahooTicker}:${timeframe}`;
     const cached = this.cache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -197,7 +207,7 @@ export class IndianMarketConnector {
     }
 
     const { candles: rawCandles, meta } = await this.fetchYahooChart(yahooTicker, interval, range);
-    const aggregated = aggregateCandles(rawCandles, aggregateFactor);
+    const aggregated = aggregateCandlesByBucket(rawCandles, bucketMinutes);
 
     this.cache.set(cacheKey, {
       expiresAt: Date.now() + 4000,

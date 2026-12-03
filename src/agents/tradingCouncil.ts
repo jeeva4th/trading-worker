@@ -8,6 +8,7 @@ import { LearningCenterPayload } from '../learning/learningCoordinator';
 import { globalPerfMonitor } from '../monitoring/perfMonitor';
 import { MacroNewsSnapshot } from '../news';
 import { NewsIntelligenceReport } from '../news/newsIntelligence';
+import { OrderFlowSnapshot } from '../connectors/orderFlowConnector';
 import { evaluateSpecializedAgents7To15 } from './specializedAgents';
 import {
   Candle,
@@ -27,6 +28,7 @@ export interface CouncilRiskContext {
   openPositions: Position[];
   riskManager?: RiskManager;
   learningState?: LearningCenterPayload | null;
+  orderFlow?: OrderFlowSnapshot | null;
 }
 
 export interface CouncilDecision {
@@ -399,7 +401,8 @@ export class MultiAgentTradingCouncil {
       mtf,
       newsSnapshot,
       openPositions: riskContext?.openPositions || [],
-      learningState: riskContext?.learningState
+      learningState: riskContext?.learningState,
+      orderFlow: riskContext?.orderFlow
     });
 
     const rankedOpportunities = OpportunityRankingEngine.evaluateAllFamilies({
@@ -427,6 +430,12 @@ export class MultiAgentTradingCouncil {
     // PRELIMINARY DIRECTIONAL SYNTHESIS (Agents 1-4 + Agent 9/10 + Ranker)
     // =========================================================================
     const specialistAgents = [agent1, agent2, agent3, agent4];
+    for (const a of specialistAgents) {
+      const mult = ext.adaptiveAdjustments.agentWeightMultipliers[a.agent];
+      if (mult && mult > 0) {
+        a.weight = Number((a.weight * mult).toFixed(4));
+      }
+    }
     let buyScore = 0;
     let sellScore = 0;
     let buyWeightSum = 0;
@@ -464,7 +473,7 @@ export class MultiAgentTradingCouncil {
     // Optimal Structural Stop-Loss & Take-Profit (prefer topOpp if aligned, else structural)
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
     const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.30);
-    const minStopDist = Math.max(atr * 1.6, Math.min(atr * 4.5, minCostSafeStopDist));
+    const minStopDist = Math.max(atr * 1.6 * ext.adaptiveAdjustments.slAtrBoost, Math.min(atr * 4.5, minCostSafeStopDist));
     const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2);
 
     const nearestSupport = sr.supportLevels[0] ?? sweeps.sellSideLiquidity;
@@ -607,29 +616,47 @@ export class MultiAgentTradingCouncil {
     const votes = [agent1, agent2, agent3, agent4, agent5, agent6, ...ext.votes];
     const supportingAgents = votes.filter(v => finalAction !== 'HOLD' && v.vote === finalAction).map(v => v.agent);
     const opposingAgents = votes.filter(v => (finalAction !== 'HOLD' && v.vote !== 'HOLD' && v.vote !== finalAction) || v.veto).map(v => v.agent);
+    const mtfAlignedOrNeutral =
+      candidateSide === 'BUY'
+        ? mtf?.bias !== 'BEARISH'
+        : candidateSide === 'SELL'
+          ? mtf?.bias !== 'BULLISH'
+          : true;
+    const volumeConfirmed = regime.rvol >= 1.05 || regime.rvol === 1;
+    const isAPlus =
+      directorApproved &&
+      consensusScore >= 80 &&
+      alignedCount >= 3 &&
+      mtfAlignedOrNeutral &&
+      volumeConfirmed &&
+      rrActual >= 2.2 &&
+      opposingAgents.length === 0;
+
     const verdict: CouncilDecision['verdict'] =
       riskVeto || consensusScore < 40
         ? 'DANGER'
         : consensusScore < minConf
           ? 'RISKY'
-          : consensusScore >= 80
+          : isAPlus || (directorApproved && consensusScore >= 84 && alignedCount >= 3)
             ? 'CLEAN'
             : 'OK';
 
     const riskMultiplier = !directorApproved
       ? 0
-      : verdict === 'CLEAN' && alignedCount >= 3
-        ? 1.25
-        : consensusScore >= 75
-          ? 1.0
-          : 0.8;
+      : isAPlus
+        ? 1.35
+        : verdict === 'CLEAN' && alignedCount >= 3
+          ? 1.25
+          : consensusScore >= 75
+            ? 1.0
+            : 0.8;
 
     const diagnostics: SetupDiagnostics = {
       setupName: `6-Agent Intelligence (${strategyProfile})`,
       score: consensusScore,
       confidenceCalibrated: false,
-      entryQuality: verdict === 'CLEAN' ? 'A+ ENTRY' : verdict === 'OK' ? 'HIGH' : verdict === 'RISKY' ? 'WATCH' : 'WAIT',
-      isGreatEntry: directorApproved && consensusScore >= 78,
+      entryQuality: isAPlus || verdict === 'CLEAN' ? 'A+ ENTRY' : verdict === 'OK' ? 'HIGH' : verdict === 'RISKY' ? 'WATCH' : 'WAIT',
+      isGreatEntry: isAPlus,
       structureState: sweeps.bullishReactionConfirmed
         ? 'SWEEP_RECLAIM'
         : structure.bias === 'BULLISH'

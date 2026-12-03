@@ -14,7 +14,11 @@
     "backtest": "ts-node src/cli.ts backtest",
     "paper": "ts-node src/cli.ts paper",
     "market": "ts-node src/cli.ts market",
-    "test": "node --test test/quantAndDex.test.js test/platformUpgrade.test.js"
+    "orderflow:install": "npm --prefix order-flow-screener install",
+    "orderflow:build": "npm --prefix order-flow-screener run build -- --webpack",
+    "orderflow:dev": "npm --prefix order-flow-screener run dev -- -p 4568",
+    "orderflow:start": "npm --prefix order-flow-screener run start -- -p 4568",
+    "test": "node --test test/quantAndDex.test.js test/platformUpgrade.test.js test/circuitBreakerRollover.test.js"
   },
   "keywords": ["algorithmic-trading", "tradingview", "ccxt", "trading-bot", "backtesting", "quant"],
   "author": "jeevaV4",

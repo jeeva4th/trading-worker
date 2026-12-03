@@ -1,4 +1,5 @@
 import { MtfContext } from '../engine/confluenceEngine';
+import { OrderFlowSnapshot } from '../connectors/orderFlowConnector';
 import { SharedMarketContext } from '../intelligence/marketContext';
 import { LearningCenterPayload } from '../learning/learningCoordinator';
 import { MacroNewsSnapshot } from '../news/economicNewsEngine';
@@ -12,6 +13,7 @@ export interface ExtendedAgentsInput {
   newsSnapshot?: MacroNewsSnapshot | null;
   openPositions?: Position[];
   learningState?: LearningCenterPayload | null;
+  orderFlow?: OrderFlowSnapshot | null;
 }
 
 export function getAssetCorrelationBucket(symbol: string): string {
@@ -21,6 +23,12 @@ export function getAssetCorrelationBucket(symbol: string): string {
   if (/^(BTC|ETH|SOL|BNB|XRP|DOGE)/.test(upper)) return 'CRYPTO_RISK';
   if (/^(EUR|GBP|USD|JPY)/.test(upper)) return 'FOREX_G10';
   return 'GLOBAL_OTHER';
+}
+
+export interface AdaptiveLearningAdjustments {
+  slAtrBoost: number; // 1.0 baseline, up to 1.25 when SL stop-hunt mistakes detected
+  agentWeightMultipliers: Record<string, number>; // 0.65 to 1.35 per agent name
+  activeSolutions: string[];
 }
 
 export interface ExtendedAgentsResult {
@@ -33,7 +41,8 @@ export interface ExtendedAgentsResult {
     recommendedBreakEvenR: number;
     reason: string;
   };
-  learningAdjustment: number; // -10 to +8 advisory confidence adjustment
+  learningAdjustment: number; // -4 to +8 advisory confidence adjustment (never starves entries)
+  adaptiveAdjustments: AdaptiveLearningAdjustments;
 }
 
 /**
@@ -41,7 +50,7 @@ export interface ExtendedAgentsResult {
  * Macro/News snapshots, Portfolio correlation, and Continuous Learning memory.
  */
 export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): ExtendedAgentsResult {
-  const { symbol, ctx, mtf, newsSnapshot, openPositions = [], learningState } = input;
+  const { symbol, ctx, mtf, newsSnapshot, openPositions = [], learningState, orderFlow } = input;
   const { current, prev, regime, rvol, hasVolFeed } = ctx;
 
   // Recent 5-bar return for priced-in news check
@@ -93,7 +102,7 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
   };
 
   // ===========================================================================
-  // AGENT 9 — VOLUME & ORDER FLOW INTELLIGENCE
+  // AGENT 9 — VOLUME & ORDER FLOW INTELLIGENCE (Live L2 + Tape CVD + RVOL)
   // ===========================================================================
   const barRange = Math.max(1e-8, current.high - current.low);
   const closePos = (current.close - current.low) / barRange; // 0 = closed at low, 1 = closed at high
@@ -105,10 +114,23 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
   let flowVote: SignalType = 'HOLD';
   let flowConf = 48;
   let flowReason = hasVolFeed
-    ? `RVOL ${rvol.toFixed(2)}x (balanced OHLCV flow; L2/OI proxy only)`
+    ? `RVOL ${rvol.toFixed(2)}x (balanced OHLCV flow)`
     : 'No volume feed — order flow neutral';
 
-  if (buyingPressure || absorptionBull) {
+  if (orderFlow) {
+    if (orderFlow.flowBias === 'BULLISH' || ((buyingPressure || absorptionBull) && orderFlow.bookImbalance >= -0.05)) {
+      flowVote = 'BUY';
+      flowConf = Math.max(orderFlow.flowConfidence, buyingPressure || absorptionBull ? 74 : 64);
+      flowReason = `${orderFlow.summary} | RVOL ${rvol.toFixed(2)}x`;
+    } else if (orderFlow.flowBias === 'BEARISH' || ((sellingPressure || absorptionBear) && orderFlow.bookImbalance <= 0.05)) {
+      flowVote = 'SELL';
+      flowConf = Math.max(orderFlow.flowConfidence, sellingPressure || absorptionBear ? 74 : 64);
+      flowReason = `${orderFlow.summary} | RVOL ${rvol.toFixed(2)}x`;
+    } else {
+      flowConf = orderFlow.flowConfidence;
+      flowReason = `${orderFlow.summary} (balanced)`;
+    }
+  } else if (buyingPressure || absorptionBull) {
     flowVote = 'BUY';
     flowConf = Math.min(88, Math.round(62 + rvol * 10));
     flowReason = absorptionBull
@@ -123,10 +145,10 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
   }
   const agent9: CouncilAgentVote = {
     agent: 'Volume & Order Flow',
-    role: 'RVOL · Absorption · Imbalance Proxy',
+    role: orderFlow ? 'Live L2 Book · Tape CVD · Whales · RVOL' : 'RVOL · Absorption · Imbalance Proxy',
     vote: flowVote,
     confidence: flowConf,
-    weight: 0.10,
+    weight: orderFlow ? 0.13 : 0.10,
     reason: flowReason
   };
 
@@ -217,19 +239,77 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
   };
 
   // ===========================================================================
-  // AGENT 15 — SELF-IMPROVEMENT INTELLIGENCE
+  // AGENT 15 — SELF-IMPROVEMENT INTELLIGENCE & ADAPTIVE MISTAKE SOLUTIONS
   // ===========================================================================
   let learningAdjustment = 0;
   let learnReason = 'Observing trades (baseline calibration)';
-  if (learningState && learningState.totalTradesObserved >= 5) {
-    const worstRegimeMistake = learningState.recentMistakes.filter(m => m.regime === regime.detailedRegime).length;
-    const bestPattern = learningState.discoveredPatterns.find(p => p.regime === regime.detailedRegime && p.wins >= 2);
-    if (worstRegimeMistake >= 3) {
-      learningAdjustment = -6;
-      learnReason = `Caution: ${worstRegimeMistake} recent mistakes logged in ${regime.detailedRegime}`;
-    } else if (bestPattern) {
-      learningAdjustment = 5;
-      learnReason = `Validated edge in ${regime.detailedRegime} (${bestPattern.wins}/${bestPattern.occurrences} wins, ${bestPattern.avgR}R)`;
+  let slAtrBoost = 1.0;
+  const agentWeightMultipliers: Record<string, number> = {};
+  const activeSolutions: string[] = [];
+
+  if (learningState && learningState.totalTradesObserved >= 3) {
+    const detailedRegime = regime.detailedRegime;
+    const macroRegime = regime.regime;
+
+    // 1. Dynamic specialist weight calibration from historical + regime accuracy (0.65x .. 1.35x)
+    for (const profile of learningState.agentProfiles || []) {
+      if (profile.alignedDecisions < 3) continue;
+      const regRow = profile.byRegime?.find(r => r.regime === detailedRegime || r.regime === macroRegime);
+      const acc = regRow && regRow.decisions >= 3 ? regRow.accuracy : profile.directionalAccuracy;
+      // Map accuracy (30%..80%) -> multiplier (0.65..1.35)
+      const mult = Math.max(0.65, Math.min(1.35, 1.0 + ((acc - 52) / 50) * 0.55));
+      agentWeightMultipliers[profile.agent] = Number(mult.toFixed(2));
+    }
+
+    // 2. Mistake-to-Solution auto-adaptation (fix mistakes instead of blocking entries)
+    const relevantMistakes = (learningState.recentMistakes || []).filter(
+      m => m.symbol === symbol || m.regime === detailedRegime || m.regime === macroRegime
+    );
+    const countMistake = (cls: string) => relevantMistakes.filter(m => m.mistakeClass === cls).length;
+
+    const stopHunts = countMistake('SL_TOO_TIGHT_STOP_HUNT');
+    if (stopHunts >= 1) {
+      slAtrBoost = stopHunts >= 2 ? 1.25 : 1.15;
+      activeSolutions.push(`SL buffer +${Math.round((slAtrBoost - 1) * 100)}% ATR (${stopHunts}x stop-hunt fix)`);
+    }
+
+    const prematureExits = countMistake('PREMATURE_EXIT');
+    if (prematureExits >= 1) {
+      exitDirective.recommendedBreakEvenR = Number((exitDirective.recommendedBreakEvenR + 0.2).toFixed(2));
+      exitDirective.recommendedTrailingMult = Number((exitDirective.recommendedTrailingMult + 0.25).toFixed(2));
+      exitDirective.reason += ` · +0.2R BE & +0.25x trail (${prematureExits}x premature-exit fix)`;
+      activeSolutions.push(`Widened BE/Trail (+0.2R / +0.25x ATR)`);
+    }
+
+    const whipsaws = countMistake('SIDEWAYS_TECHNICAL_WHIPSAW');
+    if (whipsaws >= 1 && (detailedRegime.includes('SIDEWAYS') || macroRegime === 'RANGING')) {
+      agentWeightMultipliers['Technical Analyst'] = Math.min(agentWeightMultipliers['Technical Analyst'] ?? 1.0, 0.7);
+      agentWeightMultipliers['Liquidity Intelligence'] = Math.max(agentWeightMultipliers['Liquidity Intelligence'] ?? 1.0, 1.25);
+      activeSolutions.push(`SIDEWAYS shift: Liquidity 1.25x, Technical 0.70x`);
+    }
+
+    const earlySweep = countMistake('EARLY_ENTRY_AFTER_SWEEP');
+    if (earlySweep >= 1) {
+      agentWeightMultipliers['Price Action Specialist'] = Math.max(agentWeightMultipliers['Price Action Specialist'] ?? 1.0, 1.25);
+      activeSolutions.push(`Sweep confirmation: Price Action 1.25x`);
+    }
+
+    const counterTrend = countMistake('COUNTER_TREND_CONFLICT');
+    if (counterTrend >= 1) {
+      agentWeightMultipliers['Market Structure Analyst'] = Math.max(agentWeightMultipliers['Market Structure Analyst'] ?? 1.0, 1.25);
+      activeSolutions.push(`Structure alignment: Structure Analyst 1.25x`);
+    }
+
+    // 3. Confidence boost for validated symbol/regime winning patterns (keeps entry frequency strong)
+    const symbolPattern = (learningState.discoveredPatterns || []).find(
+      p => (p.regime === detailedRegime || p.regime === macroRegime) && p.wins >= 2 && p.occurrences > 0 && (p.wins / p.occurrences) >= 0.55
+    );
+    if (symbolPattern) {
+      learningAdjustment = symbolPattern.avgR >= 1.2 ? 6 : 4;
+      learnReason = `Validated edge in ${detailedRegime} (${symbolPattern.wins}/${symbolPattern.occurrences} wins, ${symbolPattern.avgR}R)`;
+    } else if (activeSolutions.length > 0) {
+      learningAdjustment = 1; // Adapted & ready — do not starve entry frequency
+      learnReason = `Active AI Solutions (${activeSolutions.length}): ${activeSolutions.slice(0, 2).join(' | ')}`;
     } else {
       learnReason = `${learningState.totalTradesObserved} learned trades · Champion ${learningState.champion.versionId}`;
     }
@@ -238,7 +318,7 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
     agent: 'Self-Improvement Intel',
     role: 'Post-Trade Memory & Calibration',
     vote: 'HOLD',
-    confidence: Math.max(40, Math.min(90, 65 + learningAdjustment * 2)),
+    confidence: Math.max(45, Math.min(92, 68 + learningAdjustment * 2)),
     weight: 0.06,
     reason: learnReason
   };
@@ -248,6 +328,11 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
     newsReport,
     correlationPenalty,
     exitDirective,
-    learningAdjustment
+    learningAdjustment,
+    adaptiveAdjustments: {
+      slAtrBoost,
+      agentWeightMultipliers,
+      activeSolutions
+    }
   };
 }

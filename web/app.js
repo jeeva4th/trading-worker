@@ -313,9 +313,9 @@ function initCharts() {
       borderColor: 'rgba(255,255,255,0.08)',
       timeVisible: true,
       secondsVisible: false,
-      barSpacing: 10,
-      minBarSpacing: 3,
-      rightOffset: 6,
+      barSpacing: 16,
+      minBarSpacing: 6,
+      rightOffset: 4,
       tickMarkFormatter: (time, tickMarkType) => {
         const sec = typeof time === 'number'
           ? time
@@ -353,16 +353,17 @@ function initCharts() {
     scaleMargins: { top: 0.85, bottom: 0 }
   });
 
-  emaFastSeries = mainChart.addLineSeries({ color: '#38bdf8', lineWidth: 1.5, priceLineVisible: false });
-  emaSlowSeries = mainChart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false });
-  emaMacroSeries = mainChart.addLineSeries({ color: '#a855f7', lineWidth: 2, priceLineVisible: false });
-  vwapSeries = mainChart.addLineSeries({ color: '#fbbf24', lineWidth: 2, priceLineVisible: false });
-  vwapUpperSeries = mainChart.addLineSeries({ color: 'rgba(251,191,36,0.38)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, priceLineVisible: false });
-  vwapLowerSeries = mainChart.addLineSeries({ color: 'rgba(251,191,36,0.38)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, priceLineVisible: false });
-  bbUpperSeries = mainChart.addLineSeries({ color: 'rgba(99,102,241,0.75)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false });
-  bbMiddleSeries = mainChart.addLineSeries({ color: 'rgba(99,102,241,0.45)', lineWidth: 1, priceLineVisible: false });
-  bbLowerSeries = mainChart.addLineSeries({ color: 'rgba(99,102,241,0.75)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false });
-  supertrendSeries = mainChart.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false });
+  const noAutoscale = () => null;
+  emaFastSeries = mainChart.addLineSeries({ color: '#38bdf8', lineWidth: 1.5, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  emaSlowSeries = mainChart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  emaMacroSeries = mainChart.addLineSeries({ color: '#a855f7', lineWidth: 2, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  vwapSeries = mainChart.addLineSeries({ color: '#fbbf24', lineWidth: 2, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  vwapUpperSeries = mainChart.addLineSeries({ color: 'rgba(251,191,36,0.38)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  vwapLowerSeries = mainChart.addLineSeries({ color: 'rgba(251,191,36,0.38)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  bbUpperSeries = mainChart.addLineSeries({ color: 'rgba(99,102,241,0.75)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  bbMiddleSeries = mainChart.addLineSeries({ color: 'rgba(99,102,241,0.45)', lineWidth: 1, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  bbLowerSeries = mainChart.addLineSeries({ color: 'rgba(99,102,241,0.75)', lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
+  supertrendSeries = mainChart.addLineSeries({ color: '#10b981', lineWidth: 2, priceLineVisible: false, autoscaleInfoProvider: noAutoscale });
 
   const oscEl = document.getElementById('oscillator-chart');
   oscillatorChart = LightweightCharts.createChart(oscEl, chartOpts);
@@ -411,7 +412,7 @@ function resizeCharts() {
   if (mainChart && chartEl.clientWidth > 0) {
     mainChart.applyOptions({
       width: chartEl.clientWidth,
-      height: chartEl.clientHeight || 430
+      height: chartEl.clientHeight || 520
     });
   }
   if (oscillatorChart && oscEl.clientWidth > 0) {
@@ -739,15 +740,15 @@ async function loadMarket() {
     state.lastSignal = data.signal || null;
     updateDynamicChartLines(data.diagnostics, data.signal, state.activePosition);
 
-    if (data.candles.length > 85) {
-      const visRange = { from: data.candles.length - 85, to: data.candles.length + 5 };
+    if (data.candles.length > 45) {
+      const visRange = { from: data.candles.length - 45, to: data.candles.length + 4 };
       mainChart.timeScale().setVisibleLogicalRange(visRange);
       oscillatorChart.timeScale().setVisibleLogicalRange(visRange);
     } else {
       mainChart.timeScale().fitContent();
       oscillatorChart.timeScale().fitContent();
     }
-    mainChart.priceScale('right').applyOptions({ scaleMargins: { top: 0.1, bottom: 0.16 } });
+    mainChart.priceScale('right').applyOptions({ scaleMargins: { top: 0.06, bottom: 0.1 } });
     if (data.candles.length > 0) {
       state.lastCandleTimeSec = data.candles[data.candles.length - 1].time;
       state.lastTickPrice = Number(data.ticker.last);
@@ -1247,10 +1248,13 @@ function renderMacroSnapshot(snap) {
           const titleHtml = h.link
             ? `<a href="${h.link}" target="_blank" rel="noopener" style="color:#e2e8f0;text-decoration:none;">${h.title}</a>`
             : h.title;
+          const scopeBadge = h.scope === 'LOCAL'
+            ? '<span class="model-chip" style="font-size:10px;margin-left:6px;color:#38bdf8;border-color:rgba(56,189,248,0.4);">LOCAL</span>'
+            : '<span class="model-chip" style="font-size:10px;margin-left:6px;color:#a78bfa;border-color:rgba(167,139,250,0.4);">INTL</span>';
           return `
             <tr style="${rowBorder}">
               <td>${impBadge} <span class="muted" style="font-size:10px;margin-left:4px;">${isGood || isBad ? h.catalyst : ''}</span></td>
-              <td>${titleHtml}</td>
+              <td>${titleHtml}${scopeBadge}</td>
               <td class="muted">${h.source}</td>
               <td>${fmtS(h.goldScore)}</td>
               <td>${fmtS(h.cryptoScore)}</td>
@@ -1265,8 +1269,63 @@ async function loadMacroNews(refresh = false) {
   try {
     const snap = await fetchJson(`/api/news/macro${refresh ? '?refresh=true' : ''}`);
     renderMacroSnapshot(snap);
+    await loadPreMarketStatus();
   } catch (err) {
     showToast(`News fetch failed: ${err.message}`);
+  }
+}
+
+async function loadPreMarketStatus() {
+  const bar = document.getElementById('premarket-sessions-bar');
+  if (!bar) return;
+  try {
+    const st = await fetchJson('/api/predictions/premarket');
+    bar.innerHTML = (st.sessions || []).map(s => {
+      const timing = !s.isTradingDay
+        ? 'Weekend'
+        : s.minutesUntilOpen > 0
+          ? `Opens in ${s.minutesUntilOpen}m`
+          : 'Session open/passed';
+      const badgeColor = s.inPreMarketWindow ? 'color:#fbbf24;border-color:rgba(251,191,36,0.5);' : '';
+      const sentIcon = s.alreadyNotifiedToday ? ' ✅' : '';
+      return `<span class="model-chip" style="${badgeColor}">${s.session.label}: <b>${timing}</b>${sentIcon}</span>`;
+    }).join('');
+  } catch (err) {
+    console.warn('Pre-market status failed:', err.message);
+  }
+}
+
+async function loadAgentPredictions(refresh = true) {
+  const tbody = document.getElementById('predictions-tbody');
+  const summaryEl = document.getElementById('pred-scope-summary');
+  if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty-msg">Running 15-Agent Council + International & Local News predictions...</td></tr>';
+  try {
+    const report = await fetchJson(`/api/predictions?refresh=${refresh ? 'true' : 'false'}`);
+    if (summaryEl) {
+      summaryEl.textContent = `Regime: ${report.macroRegime} · Intl: ${report.internationalSummary.bias} (${report.internationalSummary.score}) · Local: ${report.localSummary.bias} (${report.localSummary.score})`;
+    }
+    if (tbody) {
+      const rows = report.predictions || [];
+      tbody.innerHTML = rows.length === 0
+        ? '<tr><td colspan="8" class="empty-msg">No predictions generated.</td></tr>'
+        : rows.map(p => {
+            const dirCls = p.direction === 'BULLISH' ? 'green' : p.direction === 'BEARISH' ? 'red' : 'muted';
+            const fmtNews = n => `<span class="mono ${n.score > 0 ? 'green' : n.score < 0 ? 'red' : 'muted'}">${n.bias} (${n.score > 0 ? '+' : ''}${n.score})</span>`;
+            const priceTarget = `${p.currentPrice != null ? p.currentPrice : 'N/A'}${p.targetPrice != null ? ' → ' + p.targetPrice : ''}`;
+            return `<tr>
+              <td><strong>${p.symbol}</strong><br><span class="muted" style="font-size:10px;">${p.market}</span></td>
+              <td class="${dirCls}"><strong>${p.direction}</strong></td>
+              <td><span class="model-chip">${p.action}</span></td>
+              <td class="mono">${p.confidence}%</td>
+              <td class="mono">${priceTarget}</td>
+              <td>${fmtNews(p.internationalNews)}</td>
+              <td>${fmtNews(p.localNews)}</td>
+              <td class="muted" style="font-size:11px;max-width:320px;">${p.agentConsensus?.topReasons?.[0] || p.summary}</td>
+            </tr>`;
+          }).join('');
+    }
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="empty-msg">Prediction failed: ${err.message}</td></tr>`;
   }
 }
 
@@ -1285,6 +1344,7 @@ function switchView(viewId) {
   }
   if (viewId === 'history') void loadTradeHistory();
   if (viewId === 'tvpro') renderTradingViewProWidget();
+  if (viewId === 'orderflow') void ensureOrderflowScreenerLoaded();
   if (viewId === 'dexshield' && !state.dexRadarLoaded) {
     state.dexRadarLoaded = true;
     void loadDexRadar();
@@ -2052,6 +2112,20 @@ function bindEvents() {
     void toggleCardFullscreen('tvpro-card', 'btn-fullscreen-tvpro');
   });
 
+  document.getElementById('btn-fullscreen-orderflow')?.addEventListener('click', () => {
+    void toggleCardFullscreen('orderflow-card', 'btn-fullscreen-orderflow');
+  });
+
+  document.getElementById('btn-orderflow-start')?.addEventListener('click', () => {
+    void startAndLoadOrderflowScreener();
+  });
+
+  document.getElementById('btn-orderflow-reload')?.addEventListener('click', () => {
+    const frame = document.getElementById('orderflow-frame');
+    if (frame && frame.dataset.url) frame.src = frame.dataset.url;
+    else void ensureOrderflowScreenerLoaded();
+  });
+
   document.addEventListener('fullscreenchange', () => {
     const mainCard = document.getElementById('main-chart-card');
     const mainBtn = document.getElementById('btn-fullscreen-chart');
@@ -2382,6 +2456,20 @@ function bindEvents() {
     showToast(e.target.checked ? 'Arena Auto-Selector ON' : 'Manual Strategy Mode');
   });
   document.getElementById('btn-refresh-news')?.addEventListener('click', () => loadMacroNews(true));
+  document.getElementById('btn-run-predictions')?.addEventListener('click', () => loadAgentPredictions(true));
+  document.getElementById('btn-notify-premarket')?.addEventListener('click', async () => {
+    try {
+      const rec = await fetchJson('/api/predictions/premarket/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: true })
+      });
+      await loadPreMarketStatus();
+      showToast(rec.telegramSent ? `Pre-market alert sent (${rec.predictionCount} assets)` : `Prediction ready (${rec.telegramReason})`);
+    } catch (err) {
+      showToast(`Pre-market notify failed: ${err.message}`);
+    }
+  });
   document.getElementById('btn-news-analyze')?.addEventListener('click', async () => {
     const headline = document.getElementById('news-custom-headline')?.value.trim();
     const res = await fetchJson('/api/news/analyze', {
@@ -2616,3 +2704,74 @@ window.addEventListener('DOMContentLoaded', async () => {
   setTimeout(() => void scanSetups(), 1200);
   setInterval(() => { if (!document.hidden) void refreshWorkerStatus(); }, 5000);
 });
+
+async function ensureOrderflowScreenerLoaded() {
+  const badge = document.getElementById('orderflow-status-badge');
+  const frame = document.getElementById('orderflow-frame');
+  const ext = document.getElementById('btn-orderflow-external');
+  if (badge) badge.textContent = 'CHECKING...';
+  try {
+    const res = await fetch('/api/orderflow/status');
+    const data = await res.json();
+    const url = data.url || 'http://localhost:4568';
+    if (ext) ext.href = url;
+    if (frame) frame.dataset.url = url;
+    if (data.running) {
+      if (badge) {
+        badge.textContent = '● LIVE';
+        badge.style.color = '#22c55e';
+      }
+      if (frame && frame.src !== url && frame.src !== `${url}/`) {
+        frame.src = url;
+      }
+    } else if (data.installed) {
+      await startAndLoadOrderflowScreener();
+    } else {
+      if (badge) {
+        badge.textContent = 'NOT INSTALLED';
+        badge.style.color = '#f59e0b';
+      }
+    }
+  } catch {
+    if (badge) {
+      badge.textContent = 'OFFLINE';
+      badge.style.color = '#ef4444';
+    }
+  }
+}
+
+async function startAndLoadOrderflowScreener() {
+  const badge = document.getElementById('orderflow-status-badge');
+  const frame = document.getElementById('orderflow-frame');
+  const ext = document.getElementById('btn-orderflow-external');
+  if (badge) {
+    badge.textContent = 'STARTING...';
+    badge.style.color = '#38bdf8';
+  }
+  try {
+    const res = await fetch('/api/orderflow/start', { method: 'POST' });
+    const data = await res.json();
+    const url = data.url || 'http://localhost:4568';
+    if (ext) ext.href = url;
+    if (frame) frame.dataset.url = url;
+    if (data.running) {
+      if (badge) {
+        badge.textContent = '● LIVE';
+        badge.style.color = '#22c55e';
+      }
+      if (frame) frame.src = url;
+    } else {
+      if (badge) {
+        badge.textContent = data.lastError ? 'ERROR' : 'STARTING...';
+        badge.style.color = '#f59e0b';
+      }
+      showToast(data.lastError || 'Order Flow Screener is starting, click Reload in a few seconds');
+    }
+  } catch (err) {
+    if (badge) {
+      badge.textContent = 'OFFLINE';
+      badge.style.color = '#ef4444';
+    }
+    showToast(`Order Flow Screener start failed: ${err.message}`);
+  }
+}

@@ -69,9 +69,14 @@ export class PostTradeAnalyzer {
       } else if (structVote && structVote.vote !== expectedVote && structVote.vote !== 'HOLD') {
         mistakeClass = 'COUNTER_TREND_CONFLICT';
         diagnosis = `Entered ${trade.type} against Market Structure Analyst (${structVote.vote}).`;
-        hypothesis = 'Block entries when Market Structure Analyst actively opposes direction.';
+        hypothesis = 'Boost Market Structure Analyst weight so counter-structure setups require stronger consensus.';
         collaborativeFindings.push('Structure vs Entry conflict detected on losing trade.');
         memory.addAgentImprovementNote('Market Structure Analyst', 'Enforce stricter alignment when structure opposes trade direction.');
+      } else if (volatilityState === 'LOW_VOL' || (reason.includes('Stop Loss') && mfe < 0.15 && r <= -0.9)) {
+        mistakeClass = 'LOW_VOLUME_FAKEOUT';
+        diagnosis = `Immediate stop-out (${r.toFixed(2)}R, MFE +${mfe.toFixed(2)}%) — low-momentum fakeout.`;
+        hypothesis = 'Shift weight toward Liquidity & Price Action confirmation on low-momentum breakouts.';
+        memory.addAgentImprovementNote('Liquidity Intelligence', 'Filter weak-momentum fakeouts with wick/sweep confirmation.');
       } else {
         mistakeClass = 'NORMAL_STATISTICAL_VARIANCE';
         diagnosis = `Valid setup in ${regime} (${r.toFixed(2)}R) — classified as normal statistical variance within 0.5% risk budget.`;
