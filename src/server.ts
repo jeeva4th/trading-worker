@@ -32,6 +32,13 @@ import { registerPersistMirror } from './utils/logger';
 import { exportDataDirBundle, importDataDirBundle, RemoteDbClient } from './db/deviceDb';
 import { DexPoolAggregator, DexRiskScorer } from './dex';
 import { EconomicNewsEngine } from './news';
+import {
+  hydrateInstrumentsFromCcxt,
+  instrumentsPublicJson,
+  isSessionOpen,
+  resolveInstrument
+} from './config/instruments';
+import { buildParityReport, CandleSync } from './connectors/candleSync';
 
 const numParam = (v: unknown, fallback: number) => {
   const n = Number(v);
@@ -101,6 +108,12 @@ const economicNewsEngine = new EconomicNewsEngine();
 const paperTrader = new PaperTrader('binance', DATA_DIR, telegramNotifier, economicNewsEngine);
 const assetPredictor = new AssetPredictor(exchange, economicNewsEngine, paperTrader.getState().settings);
 const marketOpenNotifier = new MarketOpenNotifier(assetPredictor, telegramNotifier, DATA_DIR);
+// Official kline WS sync (monotonic/dedup/gap-backfill) alongside wsStream.
+const candleSync = new CandleSync((symbol, timeframe, limit) =>
+  exchange.fetchFastKlines(symbol, timeframe, limit)
+);
+// Non-blocking registry precision hydration; offline boot keeps fallbacks.
+void hydrateInstrumentsFromCcxt(() => exchange.loadMarketsForHydration());
 
 const telegramChatHistories = new Map<string, ChatTurn[]>();
 
@@ -554,6 +567,55 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+
+    if (url.pathname === '/api/instruments' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, ...instrumentsPublicJson() });
+      return true;
+    }
+
+    if (url.pathname === '/api/data/parity-check' && req.method === 'GET') {
+      const symbol = url.searchParams.get('symbol') || paperTrader.getState().symbol || 'XAU/USD';
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const inst = resolveInstrument(symbol);
+      if (!inst) {
+        sendJson(res, 400, { ok: false, error: `Unknown instrument: ${symbol}` });
+        return true;
+      }
+      const startedAt = Date.now();
+      let source = 'candleSync-ws';
+      if (inst.marketType === 'binance_spot' || inst.marketType === 'binance_futures') {
+        candleSync.ensureStream(symbol, timeframe);
+      }
+      let candle = candleSync.getLatest(symbol, timeframe);
+      let lastPrice: number | null = null;
+      try {
+        lastPrice = await exchange.fetchFastPrice(symbol);
+      } catch { lastPrice = null; }
+      if (!candle) {
+        try {
+          const klines = await exchange.fetchFastKlines(symbol, timeframe, 2);
+          if (klines && klines.length) {
+            candleSync.seed(symbol, timeframe, klines);
+            candle = candleSync.getLatest(symbol, timeframe);
+            source = 'rest-klines';
+          }
+        } catch { /* explicit unavailable below */ }
+      }
+      if (!candle && lastPrice === null) source = 'unavailable';
+      const snap = orderFlowConnector.getCachedOrRefresh(symbol);
+      const report = buildParityReport(inst, symbol, timeframe, {
+        candle,
+        lastPrice,
+        spreadBps: snap ? snap.spreadBps : null,
+        latencyMs: Date.now() - startedAt,
+        health: candleSync.health(inst, symbol, timeframe),
+        sessionOpen: isSessionOpen(inst),
+        source
+      });
+      sendJson(res, 200, { ...report, sync: candleSync.stats(symbol, timeframe) });
+      return true;
+    }
+
     if (url.pathname === '/api/system/performance' && req.method === 'GET') {
       sendJson(res, 200, globalPerfMonitor.getReport());
       return true;
@@ -686,7 +748,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = url.searchParams.get('timeframe') || '1h';
       const strategyId = (url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(numParam(url.searchParams.get('limit'), 350), 1000);
+      const limit = Math.min(numParam(url.searchParams.get('limit'), 350), 1500);
       const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
 
       const [candles, ticker] = await Promise.all([

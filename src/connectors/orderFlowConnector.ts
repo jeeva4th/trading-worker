@@ -1,4 +1,5 @@
 import { isIndianMarketSymbol } from './indianMarket';
+import { resolveBinanceTarget } from '../config/instruments';
 
 export interface DomLevel {
   price: number;
@@ -64,14 +65,9 @@ export class OrderFlowConnector {
   private resolveRestTarget(symbol: string): { restSymbol: string; isFuture: boolean } | null {
     if (isIndianMarketSymbol(symbol)) return null;
     const upper = symbol.trim().toUpperCase();
-    if (upper === 'XAU/USD' || upper === 'XAUUSD' || upper === 'XAU/USDT' || upper === 'GOLD') {
-      return { restSymbol: 'XAUUSDT', isFuture: true };
-    }
-    if (upper.includes(':')) {
-      return { restSymbol: upper.split(':')[0].replace('/', ''), isFuture: true };
-    }
-    if (!upper.includes('/') && !upper.endsWith('USDT')) return null;
-    return { restSymbol: upper.replace('/', ''), isFuture: false };
+    const t = resolveBinanceTarget(symbol);
+    if (!t.isFuture && !upper.includes('/') && !upper.endsWith('USDT')) return null;
+    return { restSymbol: t.restSymbol, isFuture: t.isFuture };
   }
 
   private async fetchJson(url: string, timeoutMs = 2500): Promise<any | null> {

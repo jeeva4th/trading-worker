@@ -2,6 +2,7 @@ import ccxt, { Exchange } from 'ccxt';
 import { Candle } from '../types';
 import { IndianMarketConnector, isIndianMarketSymbol } from './indianMarket';
 import { BinanceWsStreamManager } from './wsStream';
+import { resolveBinanceTarget } from '../config/instruments';
 
 interface CachedCandles {
   expiresAt: number;
@@ -40,15 +41,13 @@ export class ExchangeConnector {
   }
 
   private resolveTarget(symbol: string): { client: Exchange; marketSymbol: string; isFuture: boolean; restSymbol: string } {
-    const upper = symbol.trim().toUpperCase();
-    if (upper === 'XAU/USD' || upper === 'XAUUSD' || upper === 'XAU/USDT') {
-      return { client: this.futureExchange, marketSymbol: 'XAU/USDT:USDT', isFuture: true, restSymbol: 'XAUUSDT' };
-    }
-    if (upper.includes(':')) {
-      const clean = upper.split(':')[0].replace('/', '');
-      return { client: this.futureExchange, marketSymbol: upper, isFuture: true, restSymbol: clean };
-    }
-    return { client: this.spotExchange, marketSymbol: upper, isFuture: false, restSymbol: upper.replace('/', '') };
+    const t = resolveBinanceTarget(symbol);
+    return {
+      client: t.isFuture ? this.futureExchange : this.spotExchange,
+      marketSymbol: t.ccxtSymbol,
+      isFuture: t.isFuture,
+      restSymbol: t.restSymbol
+    };
   }
 
   private async fetchWithRetry(url: string, retries = 2, timeoutMs = 7000): Promise<Response | null> {
@@ -205,6 +204,18 @@ export class ExchangeConnector {
       }
     }
     return await client.fetchTicker(marketSymbol);
+  }
+
+  /** CCXT markets for registry precision hydration (spot + futures merged). */
+  async loadMarketsForHydration(): Promise<Record<string, any>> {
+    const [spot, futures] = await Promise.allSettled([
+      this.spotExchange.loadMarkets(),
+      this.futureExchange.loadMarkets()
+    ]);
+    return {
+      ...(spot.status === 'fulfilled' ? spot.value : {}),
+      ...(futures.status === 'fulfilled' ? futures.value : {})
+    };
   }
 
   getStreamStats() {

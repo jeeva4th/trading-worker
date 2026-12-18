@@ -3,12 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AetherQuant — EMA VWAP Liquidity Trading Bot</title>
+  <title>AetherQuant Terminal</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=19" />
-  <script src="https://unpkg.com/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=20" />
+  <link rel="stylesheet" href="/css/terminal.css?v=1" />
+  <script src="https://unpkg.com/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.js"></script>
   <script type="text/javascript" src="https://s3.tradingview.com/tv.js" async defer></script>
 </head>
 <body>
@@ -29,53 +30,25 @@
       </div>
 
       <div class="rail-items">
-        <button class="rail-btn active" data-view="terminal" title="Charts & Execution Terminal">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7 14l3-3 3 3 4-5"/></svg>
-          <span>Terminal</span>
+        <button class="rail-btn active" data-workspace="trade" title="Trade — Terminal, TradingView Pro, History">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l6-6 4 4 8-8"/><path d="M15 7h6v6"/></svg>
+          <span>Trade</span>
         </button>
-        <button class="rail-btn" data-view="brain" title="AetherQuant Neural Brain Cockpit">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9.5 3a3.5 3.5 0 0 0-3.4 4.3A3.5 3.5 0 0 0 4 10.5a3.5 3.5 0 0 0 1.4 2.8A3.5 3.5 0 0 0 8.5 19H11V3H9.5z"/><path d="M14.5 3a3.5 3.5 0 0 1 3.4 4.3A3.5 3.5 0 0 1 20 10.5a3.5 3.5 0 0 1-1.4 2.8A3.5 3.5 0 0 1 15.5 19H13V3h1.5z"/><path d="M11 8h2M11 13h2"/></svg>
-          <span>Brain</span>
-        </button>
-        <button class="rail-btn" data-view="scanner" title="Multi-Asset Setups Scanner">
+        <button class="rail-btn" data-workspace="markets" title="Markets &amp; Scan — Scanner, Order Flow, DEX Shield">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-4"/><circle cx="12" cy="12" r="2"/></svg>
-          <span>Scanner</span>
+          <span>Scan</span>
         </button>
-        <button class="rail-btn" data-view="analytics" title="Backtest & Trade Ledger">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>
-          <span>Analytics</span>
-        </button>
-        <button class="rail-btn" data-view="history" title="Live Trade History, Asset PnL & Timestamps">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
-          <span>History</span>
-        </button>
-        <button class="rail-btn" data-view="studio" title="Strategy Studio & Webhooks">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
-          <span>Studio</span>
-        </button>
-        <button class="rail-btn" data-view="dexshield" title="Solana DEX Shield & Risk Radar">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>DEX Shield</span>
-        </button>
-        <button class="rail-btn" data-view="news" title="World Economic News AI & Macro Sentiment">
+        <button class="rail-btn" data-workspace="intelligence" title="Intelligence — AI Council, Macro News, Research Chat">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          <span>Macro News</span>
+          <span>Intel</span>
         </button>
-        <button class="rail-btn" data-view="tvpro" title="TradingView Pro Superchart">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>
-          <span>TV Pro</span>
+        <button class="rail-btn" data-workspace="quant" title="Quant &amp; Backtest — Analytics, Strategy Studio">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><rect x="7" y="10" width="3" height="7"/><rect x="12" y="6" width="3" height="11"/><rect x="17" y="13" width="3" height="4"/></svg>
+          <span>Quant</span>
         </button>
-        <button class="rail-btn" data-view="orderflow" title="Order Flow Screener (Footprint, CVD, Liquidations)">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h7v4H4zM13 4h7v4h-7zM4 14h10v4H4zM16 14h4v4h-4z"/></svg>
-          <span>Order Flow</span>
-        </button>
-        <button class="rail-btn" data-view="shell" title="Next-Gen AI Command Shell">
+        <button class="rail-btn" data-workspace="system" title="System — Feed Health, Parity, Shell, Logs">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-          <span>AI Shell</span>
-        </button>
-        <button class="rail-btn" data-view="chat" title="AI Market & Pattern Research Agent Chat">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg>
-          <span>AI Chat</span>
+          <span>System</span>
         </button>
       </div>
 
@@ -108,7 +81,7 @@
             <button class="asset-pill" data-sym="ETH/USDT">ETH</button>
             <button class="asset-pill" data-sym="SOL/USDT">SOL</button>
             <button class="asset-pill" data-sym="BNB/USDT">BNB</button>
-            <button class="asset-pill" data-sym="NIFTY50" title="NIFTY 50 (NSE)">🇮🇳 NIFTY50</button>
+            <button class="asset-pill" data-sym="NIFTY50" title="NIFTY 50 (NSE)">NIFTY50</button>
             <button class="asset-pill" data-sym="BANKNIFTY" title="BANK NIFTY (NSE)">BANKNIFTY</button>
             <button class="asset-pill" data-sym="SENSEX" title="BSE SENSEX">SENSEX</button>
             <button class="asset-pill" data-sym="FINNIFTY" title="FINNIFTY (NSE)">FINNIFTY</button>
@@ -144,6 +117,19 @@
           <button id="btn-refresh" class="icon-btn" title="Refresh All Data">↻</button>
         </div>
       </header>
+
+      <!-- Permanent status strip: symbol/venue, price, feed latency, PnL, risk, worker -->
+      <div id="status-strip" aria-label="Terminal status">
+        <span class="strip-item"><span class="strip-label">Symbol</span><span class="strip-value mono" id="strip-symbol">—</span></span>
+        <span class="strip-item"><span class="strip-label">Venue</span><span class="strip-value mono" id="strip-venue">—</span></span>
+        <span class="strip-item"><span class="strip-label">Price</span><span class="strip-value mono" id="strip-price">—</span></span>
+        <span class="strip-item"><span class="feed-dot" id="strip-feed-dot"></span><span class="strip-label">Feed</span><span class="strip-value mono" id="strip-latency">— ms</span></span>
+        <span class="strip-item"><span class="strip-label">Unreal PnL</span><span class="strip-value mono" id="strip-pnl">—</span></span>
+        <span class="strip-item"><span class="strip-label">Risk</span><span class="strip-value mono" id="strip-risk">—</span></span>
+        <span class="strip-item"><span class="strip-label">Worker</span><span class="strip-value mono" id="strip-worker">—</span></span>
+        <button type="button" id="btn-cmdk" title="Command palette">Ctrl+K</button>
+      </div>
+      <div id="workspace-subtabs" aria-label="Workspace views"></div>
 
       <!-- Hero KPI Ribbon -->
       <section class="kpi-ribbon" id="kpi-ribbon">
@@ -186,8 +172,8 @@
           </div>
           <div class="kpi-val mono" id="metric-equity">$10,000.00</div>
           <div class="kpi-sub mono" id="metric-unrealized">Unrealized: $0.00</div>
-          <div style="margin-top:6px;background:rgba(255,255,255,0.08);border-radius:99px;height:5px;overflow:hidden;">
-            <div id="goal-progress-bar" style="height:100%;width:10%;background:linear-gradient(90deg,#ef4444,#10b981);"></div>
+          <div style="margin-top:6px;background:rgba(255,255,255,0.08);border-radius:4px;height:5px;overflow:hidden;">
+            <div id="goal-progress-bar" style="height:100%;width:10%;background:#2962FF;"></div>
           </div>
           <div class="kpi-sub mono" id="goal-progress-text" style="margin-top:3px;">10.0% of $100,000</div>
         </div>
@@ -212,7 +198,7 @@
                   <span class="stream-pill active" id="stream-status-pill"><span class="pulse-dot"></span> LIVE · 650ms</span>
                   <span class="countdown-chip mono" id="candle-countdown">--:--</span>
                   <button class="chip-btn" id="btn-toggle-stream">Pause</button>
-                  <button class="chip-btn" id="btn-fullscreen-chart" title="Toggle Chart Fullscreen (F)">⛶ Fullscreen</button>
+                  <button class="chip-btn" id="btn-fullscreen-chart" title="Toggle Chart Fullscreen (F)">Fullscreen</button>
                   <span class="toolbar-meta" id="chart-status">Syncing...</span>
                 </div>
               </div>
@@ -257,7 +243,7 @@
             <!-- Native Order Flow Intelligence (DOM · CVD · Footprint · Big Trades · Screener) -->
             <div class="glass-card" id="terminal-orderflow-card" data-collapse-id="terminal-orderflow">
               <div class="card-toolbar">
-                <span>⚡ Order Flow Intelligence (<span id="of-symbol-label">BTC/USDT</span> · L2 DOM · CVD · Footprint · Whales)</span>
+                <span>Order Flow Intelligence (<span id="of-symbol-label">BTC/USDT</span> · L2 DOM · CVD · Footprint · Whales)</span>
                 <div style="display:flex;align-items:center;gap:8px;">
                   <span class="regime-tag" id="of-bias-pill">SCANNING</span>
                   <span class="toolbar-meta mono" id="of-summary-meta">—</span>
@@ -294,13 +280,7 @@
                   <span class="muted">EMA · VWAP · Liquidity Sweep</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;">
-                  <div class="gauge-wrap">
-                    <svg class="gauge" viewBox="0 0 44 44">
-                      <circle class="gauge-bg" cx="22" cy="22" r="18"/>
-                      <circle class="gauge-fill" id="setup-gauge-ring" cx="22" cy="22" r="18" stroke-dasharray="113.1" stroke-dashoffset="113.1"/>
-                    </svg>
-                    <span class="gauge-text mono" id="setup-score-badge">0%</span>
-                  </div>
+                  <div class="setup-score"><span class="strip-label">Setup score</span> <span class="mono" id="setup-score-badge">0%</span></div>
                   <button type="button" class="collapse-btn" data-collapse-target="setup-card" title="Collapse/Expand Setup Confluence">▾</button>
                 </div>
               </div>
@@ -330,7 +310,7 @@
                   <div class="lvl-box"><span>Take Profit</span><strong class="green" id="setup-tp">—</strong></div>
                 </div>
 
-                <button id="btn-send-telegram-setup" class="btn btn-ghost full-width">📲 Send Entry / SL / TP to Telegram</button>
+                <button id="btn-send-telegram-setup" class="btn btn-ghost full-width">Send Entry / SL / TP to Telegram</button>
               </div>
             </div>
 
@@ -386,16 +366,16 @@
                     <button id="btn-worker-tick" class="btn btn-ghost">Tick</button>
                     <button id="btn-worker-reset" class="btn btn-ghost">Reset</button>
                   </div>
-                  <button id="btn-active-intraday" class="btn btn-buy full-width" style="padding:7px 10px;font-size:11px;">⚡ Activate High-Cadence 5m Intraday Mode (Up to 50 Trades/Day)</button>
+                  <button id="btn-active-intraday" class="btn btn-buy full-width" style="padding:7px 10px;font-size:11px;">Activate High-Cadence 5m Intraday Mode (Up to 50 Trades/Day)</button>
                   <label class="switch-row" style="margin:2px 0;">
                     <input type="checkbox" id="worker-auto-rotate" checked />
                     <span>Auto-Scan All 10 Markets (Gold, Crypto &amp; India Indices)</span>
                   </label>
                   <label class="switch-row" style="margin:2px 0;">
                     <input type="checkbox" id="worker-news-enabled" checked />
-                    <span>🧠 World Economic News AI (Filter &amp; Trade Macro Catalysts)</span>
+                    <span>World Economic News AI (Filter &amp; Trade Macro Catalysts)</span>
                   </label>
-                  <button id="btn-worker-reset-breaker" class="btn btn-ghost full-width" style="display:none;border-color:#f59e0b;color:#fbbf24;">⚠ Circuit Breaker Active — Click to Unlock</button>
+                  <button id="btn-worker-reset-breaker" class="btn btn-ghost full-width" style="display:none;border-color:#f59e0b;color:#fbbf24;">Circuit Breaker Active — Click to Unlock</button>
                 </div>
               </div>
 
@@ -418,7 +398,7 @@
                   </div>
                   <div style="display:flex;gap:6px;margin-top:6px;">
                     <button type="button" id="btn-worker-pause" class="chip-btn" style="flex:1;">⏸ Pause</button>
-                    <button type="button" id="btn-worker-emergency" class="chip-btn" style="flex:1;border-color:#ef4444;color:#ef4444;">🛑 Kill Switch</button>
+                    <button type="button" id="btn-worker-emergency" class="chip-btn" style="flex:1;border-color:#ef4444;color:#ef4444;">Kill Switch</button>
                   </div>
                 </div>
               </div>
@@ -558,7 +538,7 @@
                 <input type="checkbox" id="arena-auto-select" />
                 <span>Auto-Select Best</span>
               </label>
-              <button id="btn-run-arena" class="btn btn-ghost">🏆 Run Arena</button>
+              <button id="btn-run-arena" class="btn btn-ghost">Run Arena</button>
               <button id="btn-apply-arena-winner" class="btn btn-primary">✓ Activate Winner</button>
               <button type="button" class="collapse-btn" data-collapse-target="arena-card">▾</button>
             </div>
@@ -597,7 +577,7 @@
             <div style="display:flex;gap:8px;align-items:center;">
               <span class="status-badge" id="wf-hurdle-badge">NOT RUN</span>
               <button id="btn-run-walkforward" class="btn btn-ghost">▶ Run Walk-Forward CV</button>
-              <button id="btn-run-optimize" class="btn btn-primary">⚡ Run IS/OOS Optimize + Arena</button>
+              <button id="btn-run-optimize" class="btn btn-primary">Run IS/OOS Optimize + Arena</button>
             </div>
           </div>
           <div class="table-wrap">
@@ -760,7 +740,7 @@
             <div class="preset-row">
               <button class="preset-btn" data-preset="conservative">Conservative Institutional</button>
               <button class="preset-btn active" data-preset="balanced">Balanced Intraday</button>
-              <button class="preset-btn" data-preset="intraday">⚡ High-Cadence 5m</button>
+              <button class="preset-btn" data-preset="intraday">High-Cadence 5m</button>
               <button class="preset-btn" data-preset="aggressive">Aggressive Scalp</button>
             </div>
 
@@ -875,7 +855,7 @@
 
             <div class="order-buttons">
               <button id="btn-save-telegram" class="btn btn-primary">Save Telegram Config</button>
-              <button id="btn-detect-telegram" class="btn btn-ghost">🔍 Auto-Detect Chat ID</button>
+              <button id="btn-detect-telegram" class="btn btn-ghost">Auto-Detect Chat ID</button>
               <button id="btn-test-telegram" class="btn btn-ghost">Send Test Message</button>
             </div>
           </div>
@@ -887,13 +867,13 @@
         <div class="qo-panel" style="margin-bottom: 12px;">
           <div class="qo-panel-head">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <span class="qo-title">♦ DEX SHIELD · ON-CHAIN GUARD</span>
+              <span class="qo-title">DEX SHIELD · ON-CHAIN GUARD</span>
               <span class="qo-meta" id="dex-token-title">READY TO SCAN</span>
             </div>
             <div class="dex-search-bar">
               <input id="dex-mint-input" type="text" placeholder="Paste Solana Token Mint (e.g. JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN)..." />
-              <button id="btn-dex-scan" class="btn btn-primary">🛡️ Scan Token</button>
-              <button id="btn-dex-telegram" class="btn btn-ghost">📲 Send Report</button>
+              <button id="btn-dex-scan" class="btn btn-primary">Scan Token</button>
+              <button id="btn-dex-telegram" class="btn btn-ghost">Send Report</button>
             </div>
           </div>
 
@@ -909,7 +889,7 @@
           <div class="qo-verdict-grid" id="dex-report-box">
             <div class="qo-subpanel">
               <div class="qo-subhead">
-                <span>♦ VERDICT</span>
+                <span>VERDICT</span>
                 <span class="qo-meta" id="dex-safety-score">— / 100</span>
               </div>
               <div class="qo-verdict-body">
@@ -929,7 +909,7 @@
 
             <div class="qo-subpanel">
               <div class="qo-subhead">
-                <span>♦ CONTRACT &amp; GUARD CHECKS</span>
+                <span>CONTRACT &amp; GUARD CHECKS</span>
                 <span class="qo-meta">ON-CHAIN + POOLS</span>
               </div>
               <div id="dex-checks-list" class="dex-checks-list">
@@ -943,7 +923,7 @@
           <div class="qo-panel">
             <div class="qo-panel-head">
               <div>
-                <span class="qo-title">♦ LIVE SOLANA RADAR</span>
+                <span class="qo-title">LIVE SOLANA RADAR</span>
                 <span class="qo-meta" style="margin-left:8px;">DexScreener Boosted Pools</span>
               </div>
               <button id="btn-dex-radar" class="chip-btn">↻ Refresh Radar</button>
@@ -971,7 +951,7 @@
           <div class="qo-panel">
             <div class="qo-panel-head">
               <div>
-                <span class="qo-title">♦ POOLS &amp; TOP NON-POOL HOLDERS</span>
+                <span class="qo-title">POOLS &amp; TOP NON-POOL HOLDERS</span>
                 <span class="qo-meta" style="margin-left:8px;">DexScreener + GeckoTerminal + RPC</span>
               </div>
             </div>
@@ -1053,12 +1033,12 @@
         <div class="glass-card pad" style="margin-bottom: 12px;">
           <div class="card-head">
             <div>
-              <h3>🤖 Multi-Agent Asset Predictions &amp; Pre-Market Notifier</h3>
+              <h3>Multi-Agent Asset Predictions &amp; Pre-Market Notifier</h3>
               <span class="muted" id="pred-scope-summary">Combining 15-Agent Council + International &amp; Local News · Auto-notifies before market open</span>
             </div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <button id="btn-run-predictions" class="btn btn-primary">🔮 Predict All Assets</button>
-              <button id="btn-notify-premarket" class="btn btn-ghost">🔔 Send Pre-Market Telegram Alert</button>
+              <button id="btn-run-predictions" class="btn btn-primary">Predict All Assets</button>
+              <button id="btn-notify-premarket" class="btn btn-ghost">Send Pre-Market Telegram Alert</button>
             </div>
           </div>
 
@@ -1137,8 +1117,8 @@
             </div>
           </div>
           <div class="brain-hud-right">
-            <button type="button" class="chip-btn" id="btn-brain-goto-dex">🛡️ Open DEX Shield</button>
-            <button type="button" class="chip-btn" id="btn-brain-goto-terminal">📈 Terminal</button>
+            <button type="button" class="chip-btn" id="btn-brain-goto-dex">Open DEX Shield</button>
+            <button type="button" class="chip-btn" id="btn-brain-goto-terminal">Terminal</button>
             <button type="button" class="chip-btn" id="btn-brain-axis-lock">◎ Axis Lock: OFF</button>
             <button type="button" class="btn btn-primary" id="btn-brain-refresh">↻ Rescan Brain</button>
           </div>
@@ -1154,11 +1134,11 @@
           <div class="qo-tile"><span>WIN RATE · PF</span><strong id="brain-winrate">0.0%</strong><small id="brain-pf-sub">PF 0.00 · 0 trades</small></div>
         </div>
 
-        <!-- ROW 1: ♦ VERDICT (Dial + 5-Pillar Bars + Red Flags + Caps + Scenario) + ♦ SCAN LOG -->
+        <!-- ROW 1: VERDICT (Dial + 5-Pillar Bars + Red Flags + Caps + Scenario) + SCAN LOG -->
         <div class="qo-verdict-grid" style="margin-bottom: 12px;">
           <div class="qo-panel" data-collapse-id="brain-verdict-card">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ VERDICT</span>
+              <span class="qo-title">VERDICT</span>
               <div style="display:flex;align-items:center;gap:8px;">
                 <span class="qo-meta mono" id="brain-verdict-meta">5-PILLAR SCORE · LIVE</span>
                 <button type="button" class="collapse-btn" data-collapse-target="brain-verdict-card">▾</button>
@@ -1183,7 +1163,7 @@
 
           <div class="qo-panel" data-collapse-id="brain-trace">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ COUNCIL &amp; SCAN LOG</span>
+              <span class="qo-title">COUNCIL &amp; SCAN LOG</span>
               <div style="display:flex;align-items:center;gap:8px;">
                 <span class="qo-meta mono" id="brain-scan-latency">0 ms</span>
                 <button type="button" class="collapse-btn" data-collapse-target="brain-trace">▾</button>
@@ -1198,10 +1178,10 @@
           </div>
         </div>
 
-        <!-- ROW 2: ♦ OPERATOR & AGENT CORRELATION MAP (QuantOrb operator-map.png) -->
+        <!-- ROW 2: OPERATOR & AGENT CORRELATION MAP (QuantOrb operator-map.png) -->
         <div class="qo-panel" style="margin-bottom: 12px;" data-collapse-id="brain-opmap">
           <div class="qo-panel-head">
-            <span class="qo-title">♦ OPERATOR &amp; AGENT MAP · <span id="brain-opmap-sub">5 AGENTS · 6 MODELS · 3 CORRELATION CLUSTERS</span></span>
+            <span class="qo-title">OPERATOR &amp; AGENT MAP · <span id="brain-opmap-sub">5 AGENTS · 6 MODELS · 3 CORRELATION CLUSTERS</span></span>
             <div style="display:flex;align-items:center;gap:10px;">
               <span class="qo-meta mono">HOVER NODES TO INSPECT</span>
               <button type="button" class="collapse-btn" data-collapse-target="brain-opmap">▾</button>
@@ -1233,11 +1213,11 @@
           </div>
         </div>
 
-        <!-- ROW 3: ♦ GUARD CHECKS + ♦ CONNECTED DEX SHIELD & LIVE TRADES -->
+        <!-- ROW 3: GUARD CHECKS + CONNECTED DEX SHIELD & LIVE TRADES -->
         <div class="qo-guard-row" style="margin-bottom: 12px;">
           <div class="qo-panel" data-collapse-id="brain-guard">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ WHAT CAN HURT THIS TRADE · GUARD</span>
+              <span class="qo-title">WHAT CAN HURT THIS TRADE · GUARD</span>
               <span class="qo-meta mono" id="brain-guard-badge">CHECKING</span>
             </div>
             <div class="collapsible-body">
@@ -1253,7 +1233,7 @@
 
           <div class="qo-panel" data-collapse-id="brain-dex-bridge">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ CONNECTED DEX SHIELD · SOLANA RADAR</span>
+              <span class="qo-title">CONNECTED DEX SHIELD · SOLANA RADAR</span>
               <div style="display:flex;gap:6px;align-items:center;">
                 <button type="button" class="chip-btn" id="btn-brain-refresh-radar">↻ Radar</button>
                 <button type="button" class="collapse-btn" data-collapse-target="brain-dex-bridge">▾</button>
@@ -1268,7 +1248,7 @@
 
           <div class="qo-panel" data-collapse-id="brain-live-stream">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ LIVE EXECUTIONS &amp; EXPOSURE</span>
+              <span class="qo-title">LIVE EXECUTIONS &amp; EXPOSURE</span>
               <button type="button" class="collapse-btn" data-collapse-target="brain-live-stream">▾</button>
             </div>
             <div class="collapsible-body">
@@ -1284,7 +1264,7 @@
         <div class="brain-grid-bot">
           <div class="qo-panel" data-collapse-id="brain-kalman">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ KALMAN STATE-SPACE ESTIMATOR</span>
+              <span class="qo-title">KALMAN STATE-SPACE ESTIMATOR</span>
               <span class="qo-meta mono" id="brain-kalman-k">NIS 1.00 · K 0.350</span>
             </div>
             <div class="collapsible-body">
@@ -1298,7 +1278,7 @@
 
           <div class="qo-panel" data-collapse-id="brain-edge">
             <div class="qo-panel-head">
-              <span class="qo-title">♦ EDGE OSCILLATOR &amp; PAYOFF BOWTIE</span>
+              <span class="qo-title">EDGE OSCILLATOR &amp; PAYOFF BOWTIE</span>
               <span class="qo-meta mono" id="brain-bowtie-avg">AVG $0.00</span>
             </div>
             <div class="collapsible-body">
@@ -1316,7 +1296,7 @@
           <div class="qo-panel brain-torus-card" data-collapse-id="brain-torus" id="brain-torus-card">
             <div class="qo-panel-head" style="flex-wrap:wrap;">
               <div style="display:flex;align-items:center;gap:8px;">
-                <span class="qo-title">♦ NEURAL SHELL · AI MARKET INTELLIGENCE ENGINE</span>
+                <span class="qo-title">NEURAL SHELL · AI MARKET INTELLIGENCE ENGINE</span>
                 <span class="qo-tag" id="brain-data-integrity-pill">LIVE DATA</span>
               </div>
               <div class="brain-torus-controls mono" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1333,7 +1313,7 @@
                 <button type="button" class="chip-btn active" data-layer="electrons" title="Toggle Electrons">Electrons</button>
                 <button type="button" class="chip-btn active" data-layer="tethers" title="Toggle Signal Tethers">Tethers</button>
                 <button type="button" class="chip-btn active" data-layer="zones" title="Toggle Liquidity/FVG Zones">Zones</button>
-                <button type="button" class="chip-btn" id="btn-brain-torus-fullscreen" title="Toggle Neural Shell Fullscreen">⛶ Fullscreen</button>
+                <button type="button" class="chip-btn" id="btn-brain-torus-fullscreen" title="Toggle Neural Shell Fullscreen">Fullscreen</button>
               </div>
             </div>
             <div class="collapsible-body">
@@ -1354,7 +1334,7 @@
               <div class="brain-intel-grid mono">
                 <div class="brain-intel-box">
                   <div class="brain-intel-head">
-                    <span>♦ AI MARKET INTELLIGENCE FEED</span>
+                    <span>AI MARKET INTELLIGENCE FEED</span>
                     <div class="brain-exp-tabs" id="brain-narrative-tabs">
                       <button type="button" class="chip-btn active" data-level="quick">QUICK</button>
                       <button type="button" class="chip-btn" data-level="detailed">DETAILED</button>
@@ -1367,7 +1347,7 @@
                 </div>
                 <div class="brain-intel-box">
                   <div class="brain-intel-head">
-                    <span>♦ LIVE MARKET EVENT TIMELINE</span>
+                    <span>LIVE MARKET EVENT TIMELINE</span>
                     <span class="muted" id="brain-event-count">0 EVENTS</span>
                   </div>
                   <div id="brain-event-timeline" class="brain-event-timeline">
@@ -1382,12 +1362,12 @@
         <div class="qo-panel" style="margin-top:12px;" data-collapse-id="brain-learning-center">
           <div class="qo-panel-head" style="flex-wrap:wrap;gap:8px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="qo-title">♦ AI LEARNING CENTER · CONTINUOUS SELF-IMPROVEMENT</span>
+              <span class="qo-title">AI LEARNING CENTER · CONTINUOUS SELF-IMPROVEMENT</span>
               <span class="qo-tag mono" id="lc-loop-stage">OBSERVING · 0 Trades</span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="qo-meta mono" id="lc-schedule-line">Next: 20-Review · 50-Deep · 100-Opt · 200-WF</span>
-              <button type="button" class="chip-btn" id="btn-lc-run-experiment">⚡ Run Walk-Forward Experiment</button>
+              <button type="button" class="chip-btn" id="btn-lc-run-experiment">Run Walk-Forward Experiment</button>
             </div>
           </div>
           <div class="collapsible-body">
@@ -1415,7 +1395,7 @@
         <div class="glass-card tvpro-card" id="tvpro-card">
           <div class="card-toolbar">
             <span>TradingView Pro Interactive Chart</span>
-            <button class="chip-btn" id="btn-fullscreen-tvpro" title="Toggle TV Pro Fullscreen">⛶ Fullscreen</button>
+            <button class="chip-btn" id="btn-fullscreen-tvpro" title="Toggle TV Pro Fullscreen">Fullscreen</button>
           </div>
           <div id="tradingview_pro_widget" class="tv-pro-container"></div>
         </div>
@@ -1431,7 +1411,7 @@
               <button class="chip-btn" id="btn-orderflow-start">Start</button>
               <button class="chip-btn" id="btn-orderflow-reload">Reload</button>
               <a class="chip-btn" id="btn-orderflow-external" href="http://localhost:4568" target="_blank" rel="noopener noreferrer">Open Tab ↗</a>
-              <button class="chip-btn" id="btn-fullscreen-orderflow" title="Toggle Order Flow Fullscreen">⛶ Fullscreen</button>
+              <button class="chip-btn" id="btn-fullscreen-orderflow" title="Toggle Order Flow Fullscreen">Fullscreen</button>
             </div>
           </div>
           <div class="tv-pro-container" style="position:relative;">
@@ -1442,6 +1422,10 @@
 
       <!-- VIEW 8: NEXT-GEN AI COMMAND ENVIRONMENT -->
       <section class="view-pane" id="view-shell">
+        <div class="glass-card" id="parity-panel" style="margin-bottom:8px;">
+          <div class="card-toolbar"><span>Feed Parity — chart venue vs execution venue</span><span class="toolbar-meta mono">GET /api/data/parity-check</span></div>
+          <div id="parity-panel-body" style="padding:8px 12px;"><div class="muted">Loading parity…</div></div>
+        </div>
         <div class="shell-workspace" id="shell-workspace">
           <canvas id="shell-bg-canvas"></canvas>
 
@@ -1459,7 +1443,7 @@
               <button type="button" class="chip-btn" id="btn-shell-split" title="Toggle Split Terminal">◫ Split</button>
               <button type="button" class="chip-btn active" id="btn-shell-intel-toggle" title="Toggle Intelligence Sidebar">◈ Intel</button>
               <button type="button" class="chip-btn" id="btn-shell-export" title="Export Session Log">⇩ Export</button>
-              <button type="button" class="chip-btn" id="btn-shell-fullscreen" title="Fullscreen AI Shell">⛶ Fullscreen</button>
+              <button type="button" class="chip-btn" id="btn-shell-fullscreen" title="Fullscreen AI Shell">Fullscreen</button>
             </div>
           </div>
 
@@ -1551,7 +1535,7 @@
               <div class="chat-header-actions">
                 <span class="badge-pill mono" id="chat-brain-badge">Local Quant Brain</span>
                 <span class="badge-pill mono" id="chat-context-pill">XAU/USD · 15m</span>
-                <button type="button" class="chip-btn" id="btn-chat-brain-toggle" title="Connect Gemini, OpenAI, Groq, or Local Ollama LLM">⚙ AI Brain</button>
+                <button type="button" class="chip-btn" id="btn-chat-brain-toggle" title="Connect Gemini, OpenAI, Groq, or Local Ollama LLM">AI Brain</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="btn-chat-clear">Clear Chat</button>
               </div>
             </div>
@@ -1588,12 +1572,12 @@
             </div>
 
             <div class="chat-quick-prompts">
-              <button type="button" class="chip-btn" data-chat-prompt="Analyze the active chart right now: what chart &amp; candlestick patterns, FVGs, and liquidity sweeps do you see?">🔍 Patterns &amp; Setup</button>
-              <button type="button" class="chip-btn" data-chat-prompt="Scan all markets for the best trade setup right now and rank top opportunities">📡 Scan All Markets</button>
-              <button type="button" class="chip-btn" data-chat-prompt="Check MTF 15m/1h/4h/1d alignment and give exact entry, SL, TP, and R:R plan">🎯 MTF &amp; Trade Plan</button>
-              <button type="button" class="chip-btn" data-chat-prompt="Check global macro news impact on Gold, Crypto, and Indian markets">🌐 Macro News Impact</button>
-              <button type="button" class="chip-btn" data-chat-prompt="Audit my open positions, PnL, win rate, and recent rejected setups">💼 Audit Portfolio</button>
-              <button type="button" class="chip-btn" data-chat-prompt="Compare all 6 strategies in backtest on this chart and recommend the best one">🏆 Strategy Backtest</button>
+              <button type="button" class="chip-btn" data-chat-prompt="Analyze the active chart right now: what chart &amp; candlestick patterns, FVGs, and liquidity sweeps do you see?">Patterns &amp; Setup</button>
+              <button type="button" class="chip-btn" data-chat-prompt="Scan all markets for the best trade setup right now and rank top opportunities">Scan All Markets</button>
+              <button type="button" class="chip-btn" data-chat-prompt="Check MTF 15m/1h/4h/1d alignment and give exact entry, SL, TP, and R:R plan">MTF &amp; Trade Plan</button>
+              <button type="button" class="chip-btn" data-chat-prompt="Check global macro news impact on Gold, Crypto, and Indian markets">Macro News Impact</button>
+              <button type="button" class="chip-btn" data-chat-prompt="Audit my open positions, PnL, win rate, and recent rejected setups">Audit Portfolio</button>
+              <button type="button" class="chip-btn" data-chat-prompt="Compare all 6 strategies in backtest on this chart and recommend the best one">Strategy Backtest</button>
             </div>
 
             <div class="chat-thread" id="chat-thread-main"></div>
@@ -1630,7 +1614,7 @@
 
   <!-- Floating Quick-Ask Agent Button & Slide-Over Drawer -->
   <button type="button" id="btn-chat-fab" class="chat-fab" title="Ask AetherQuant AI Agent">
-    <span>💬 Ask AI Agent</span>
+    <span>Ask AI Agent</span>
   </button>
   <div id="chat-floating-drawer" class="chat-floating-drawer glass-card" aria-label="Quick AI Agent Chat">
     <div class="chat-drawer-head">
@@ -1650,10 +1634,19 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container"></div>
 
+  <div id="cmd-palette" role="dialog" aria-label="Command palette">
+    <div class="palette-box">
+      <input id="palette-input" type="text" placeholder="Symbol, timeframe, workspace, or Emergency Stop…" autocomplete="off" />
+      <div id="palette-list"></div>
+    </div>
+  </div>
+
+  <script src="/js/chartEngine.js?v=1"></script>
+  <script src="/js/terminal.js?v=1"></script>
   <script src="/brain.js?v=14"></script>
   <script src="/learning.js?v=2"></script>
   <script src="/shell.js?v=1"></script>
   <script src="/chat.js?v=4"></script>
-  <script src="/app.js?v=28"></script>
+  <script src="/app.js?v=29"></script>
 </body>
 </html>

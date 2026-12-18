@@ -1,4 +1,5 @@
 import { Candle } from '../types';
+import { resolveBinanceTarget } from '../config/instruments';
 
 interface WsPriceEntry {
   price: number;
@@ -37,14 +38,8 @@ export class BinanceWsStreamManager {
   }
 
   private toRestKey(symbol: string): { restSymbol: string; isFuture: boolean } {
-    const upper = symbol.trim().toUpperCase();
-    if (upper === 'XAU/USD' || upper === 'XAUUSD' || upper === 'XAU/USDT') {
-      return { restSymbol: 'XAUUSDT', isFuture: true };
-    }
-    if (upper.includes(':')) {
-      return { restSymbol: upper.split(':')[0].replace('/', ''), isFuture: true };
-    }
-    return { restSymbol: upper.replace('/', ''), isFuture: false };
+    const t = resolveBinanceTarget(symbol);
+    return { restSymbol: t.restSymbol, isFuture: t.isFuture };
   }
 
   ensureTickerStream(symbol: string): void {

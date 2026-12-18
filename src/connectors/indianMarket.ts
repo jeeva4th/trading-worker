@@ -1,4 +1,5 @@
 import { Candle } from '../types';
+import { INSTRUMENTS } from '../config/instruments';
 
 export interface IndianIndexMeta {
   symbol: string;
@@ -8,14 +9,17 @@ export interface IndianIndexMeta {
   exchange: 'NSE' | 'BSE';
 }
 
-export const INDIAN_INDEX_CATALOG: IndianIndexMeta[] = [
-  { symbol: 'NIFTY50', displayName: 'NIFTY 50', yahooTicker: '^NSEI', tvSymbol: 'NSE:NIFTY', exchange: 'NSE' },
-  { symbol: 'BANKNIFTY', displayName: 'BANK NIFTY', yahooTicker: '^NSEBANK', tvSymbol: 'NSE:BANKNIFTY', exchange: 'NSE' },
-  { symbol: 'SENSEX', displayName: 'BSE SENSEX', yahooTicker: '^BSESN', tvSymbol: 'BSE:SENSEX', exchange: 'BSE' },
-  { symbol: 'FINNIFTY', displayName: 'FIN NIFTY', yahooTicker: 'NIFTY_FIN_SERVICE.NS', tvSymbol: 'NSE:CNXFINANCE', exchange: 'NSE' },
-  { symbol: 'MIDCPNIFTY', displayName: 'MIDCAP NIFTY', yahooTicker: '^NSEMDCP50', tvSymbol: 'NSE:MIDCPNIFTY', exchange: 'NSE' },
-  { symbol: 'INDIAVIX', displayName: 'INDIA VIX', yahooTicker: '^INDIAVIX', tvSymbol: 'NSE:INDIAVIX', exchange: 'NSE' }
-];
+// Derived from the canonical registry (src/config/instruments.ts) — do not
+// add symbols here; add them to the registry.
+export const INDIAN_INDEX_CATALOG: IndianIndexMeta[] = INSTRUMENTS
+  .filter(i => i.marketType === 'nse_index' || i.marketType === 'bse_index')
+  .map(i => ({
+    symbol: i.aliases[0],
+    displayName: i.displayName,
+    yahooTicker: i.dataTicker || i.aliases[0],
+    tvSymbol: i.tvSymbol,
+    exchange: (i.exchange === 'bse' ? 'BSE' : 'NSE') as 'NSE' | 'BSE'
+  }));
 
 const INDEX_BY_SYMBOL = new Map<string, IndianIndexMeta>(
   INDIAN_INDEX_CATALOG.map(item => [item.symbol, item])
