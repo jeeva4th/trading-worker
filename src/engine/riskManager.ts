@@ -361,6 +361,8 @@ export class RiskManager {
     feeBps?: number;
     slippageBps?: number;
     convictionMultiplier?: number;
+    /** Grade/vol/drawdown scaling, clamped 0..1 — can only reduce risk. */
+    sizeMultiplier?: number;
     correlationPenalty?: number; // 0 to 0.5
     atrPercentile?: number;      // 0 to 100
   }): PositionSizeResult {
@@ -377,9 +379,12 @@ export class RiskManager {
     // Anti-martingale: never increase size after consecutive losses
     const lossScale = this.state.consecutiveLosses >= 2 ? 0.75 : 1.0;
 
+    const gradeScale = params.sizeMultiplier === undefined
+      ? 1
+      : Math.min(1, Math.max(0, Number.isFinite(params.sizeMultiplier) ? params.sizeMultiplier : 0));
     const scaledRiskPct = Math.min(
       this.config.riskPerTradePercent,
-      this.config.riskPerTradePercent * convMult * corrScale * volScale * lossScale
+      this.config.riskPerTradePercent * convMult * corrScale * volScale * lossScale * gradeScale
     );
     const effectiveRiskPct = Math.min(scaledRiskPct, remainingHeatPct);
     const cappedByHeat = effectiveRiskPct < this.config.riskPerTradePercent;

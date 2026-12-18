@@ -38,6 +38,30 @@ import { TradeIntelligenceEngine } from '../analytics/tradeIntelligence';
 import { ContinuousLearningCoordinator } from '../learning/learningCoordinator';
 import { getMarketSessionStatus, MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
 import { ConfluenceEntryEngine, MtfContext } from './confluenceEngine';
+import { gradeCandidate, retestZoneFromDiagnostics, sessionLabelFor } from './gradeGate';
+import { correlatedConflict, evaluateRelativeStrength, GradeResult } from './setupGrading';
+import { createPendingLimitOrder, entryModeForGrade, evaluatePendingOrder, PendingLimitOrder, planRetestEntry, RetestPlan } from './retestEntry';
+import { timeStopDecision, validateNoAverageLoser, validateStopChange } from './exitAutopsy';
+import { dailyTradeCapCheck, drawdownSizeMultiplier, ExpectancyTracker } from './expectancyTracker';
+import { computeRoundTripCostFrac } from './costModel';
+
+export interface PendingEntry {
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  plan: RetestPlan;
+  order: PendingLimitOrder;
+  barCounter: number;
+  lastBarTimestamp: number;
+  grade: 'A+' | 'A' | 'B' | 'C';
+  sizeMultiplier: number;
+  setupFamily: string;
+  sessionLabel: string;
+  pillarsPassed: string[];
+  atr: number;
+  reason: string;
+  setupScore: number;
+  regime: string;
+}
 
 export interface WorkerLog {
   timestamp: number;
@@ -99,6 +123,7 @@ export interface PaperWorkerState {
   trades: TradeRecord[];
   orders?: OrderRecord[];
   rejectedSetups?: RejectedSetupRecord[];
+  pendingLimitOrders?: PendingEntry[];
   lastSignal: TradeSignal | null;
   lastTickAt: number | null;
   pollIntervalMs: number;
@@ -148,6 +173,7 @@ export class PaperTrader {
   private readonly bootedAt = Date.now();
   private lastHeartbeatAt = 0;
   private lastHourlyExperimentAt = 0;
+  private expectancy: ExpectancyTracker;
 
   constructor(
     exchangeId = 'binance',
@@ -162,6 +188,7 @@ export class PaperTrader {
     this.logger = new StructuredLogger('PaperTrader', stateDir);
     this.executionEngine = new ExecutionEngine(900_000);
     this.tradeIntelligence = new TradeIntelligenceEngine(stateDir);
+    this.expectancy = new ExpectancyTracker(path.join(stateDir, 'expectancy.json'));
 
     const defaultState = this.createDefaultState('XAU/USD', '5m', 'multi_agent_council', 10000, 8000);
     const loaded = this.loadState();
@@ -208,6 +235,7 @@ export class PaperTrader {
     if (!Array.isArray(this.state.orders)) {
       this.state.orders = [];
     }
+    if (!Array.isArray(this.state.pendingLimitOrders)) this.state.pendingLimitOrders = [];
     if (!Array.isArray(this.state.rejectedSetups)) {
       this.state.rejectedSetups = [];
     }
@@ -543,6 +571,119 @@ export class PaperTrader {
     return (this.state.rejectedSetups || []).slice(0, limit);
   }
 
+  getExpectancyStats() {
+    return {
+      generatedAt: new Date().toISOString(),
+      gradeMode: this.state.settings.gradeMode ?? 'a-and-aplus',
+      pendingLimitOrders: (this.state.pendingLimitOrders || []).map(o => ({
+        symbol: o.symbol, side: o.side, grade: o.grade,
+        limitPrice: o.plan.limitPrice, stopLoss: o.plan.stopLoss,
+        takeProfit: o.plan.takeProfit, expiryBars: o.plan.expiryBars,
+        barsWaited: o.barCounter
+      })),
+      ...this.expectancy.stats(),
+      shadows: this.expectancy.shadowStats(),
+      loadWarning: this.expectancy.loadWarning
+    };
+  }
+
+  private recordShadowSetup(args: {
+    symbol: string; side: 'LONG' | 'SHORT'; entry: number;
+    stopLoss?: number; takeProfit?: number; grade: 'A+' | 'A' | 'B' | 'C';
+    setupFamily: string; sessionLabel: string; regime: string;
+    pillarsPassed: string[]; reason: string;
+  }): void {
+    if (!args.stopLoss || !args.takeProfit) return;
+    try {
+      this.expectancy.recordShadow({
+        id: `shadow:${args.symbol}:${args.side}:${Date.now()}`,
+        recordedAt: Date.now(),
+        direction: args.side,
+        entry: args.entry,
+        stopLoss: args.stopLoss,
+        takeProfit: args.takeProfit,
+        reason: args.reason,
+        setupFamily: args.setupFamily,
+        grade: args.grade,
+        session: args.sessionLabel,
+        regime: args.regime,
+        symbol: args.symbol,
+        pillarsPassed: args.pillarsPassed
+      });
+    } catch { /* shadow journal must never break trading */ }
+  }
+
+  /** Score open shadows for a symbol against bars after they were recorded. */
+  private resolveShadowsForSymbol(symbol: string, candles: Candle[]): void {
+    try {
+      for (const shadow of this.expectancy.getShadows()) {
+        if (shadow.symbol !== symbol || (shadow.outcome && shadow.outcome.status !== 'OPEN')) continue;
+        const recordedAt = typeof shadow.recordedAt === 'number' ? shadow.recordedAt : Date.parse(String(shadow.recordedAt));
+        const bars = candles.filter(c => c.timestamp > recordedAt);
+        if (bars.length === 0) continue;
+        const score = this.expectancy.scoreShadow(shadow, bars, { maxBars: 48 });
+        if (score.status !== 'OPEN') {
+          this.expectancy.resolveShadow(shadow.id, {
+            status: score.status,
+            realizedR: score.realizedR,
+            resolvedAt: score.resolvedAt ?? Date.now()
+          });
+        }
+      }
+    } catch { /* non-fatal */ }
+  }
+
+  /** Advance pending retest limit orders by one new closed bar each. */
+  private async processPendingLimitOrders(): Promise<void> {
+    const pending = this.state.pendingLimitOrders || [];
+    if (pending.length === 0 || this.state.paused || this.state.circuitBreakerTriggered) return;
+    const remaining: PendingEntry[] = [];
+    for (const entry of pending) {
+      try {
+        const candles = await this.exchange.fetchCandles(entry.symbol, this.state.timeframe, 60);
+        const closed = candles.length > 1 ? candles.slice(0, -1) : candles;
+        const bar = closed[closed.length - 1];
+        if (!bar || bar.timestamp <= entry.lastBarTimestamp) { remaining.push(entry); continue; }
+        entry.lastBarTimestamp = bar.timestamp;
+        entry.barCounter += 1;
+        const costRate = computeRoundTripCostFrac(resolveSymbolCostRates(entry.symbol, this.state.settings));
+        const result = evaluatePendingOrder(entry.order, {
+          index: entry.barCounter, open: bar.open, high: bar.high, low: bar.low, close: bar.close
+        }, { costRate });
+        entry.order = result.order;
+        if (result.status === 'PENDING') { remaining.push(entry); continue; }
+        if (result.status === 'FILLED' && result.fillPrice !== undefined) {
+          const opened = this.openPosition(
+            entry.symbol, entry.side, result.fillPrice, entry.atr,
+            entry.plan.stopLoss, entry.plan.takeProfit,
+            `[Grade ${entry.grade} retest fill] ${entry.reason}`,
+            {
+              setupScore: entry.setupScore, regime: entry.regime,
+              grade: entry.grade, sizeMultiplier: entry.sizeMultiplier,
+              setupFamily: entry.setupFamily, sessionLabel: entry.sessionLabel,
+              pillarsPassed: entry.pillarsPassed,
+              idempotencyKey: `${entry.symbol}:${entry.side}:retest:${bar.timestamp}`
+            }
+          );
+          this.appendLog('TRADE', `Retest limit ${entry.side} ${entry.symbol} filled @ ${result.fillPrice} — ${opened ? 'opened' : 'blocked by risk/guards'}.`);
+        } else {
+          this.appendLog('SIGNAL', `Retest limit ${entry.side} ${entry.symbol} ${result.status}: ${result.reason}`);
+          this.recordShadowSetup({
+            symbol: entry.symbol, side: entry.side, entry: entry.plan.limitPrice,
+            stopLoss: entry.plan.stopLoss, takeProfit: entry.plan.takeProfit,
+            grade: entry.grade, setupFamily: entry.setupFamily,
+            sessionLabel: entry.sessionLabel, regime: entry.regime,
+            pillarsPassed: entry.pillarsPassed,
+            reason: `retest ${result.status}: ${result.reason}`
+          });
+        }
+      } catch {
+        remaining.push(entry);
+      }
+    }
+    this.state.pendingLimitOrders = remaining;
+  }
+
   getAuditLogs(limit = 100) {
     return this.logger.getRecent(limit);
   }
@@ -717,6 +858,12 @@ export class PaperTrader {
         : pos.entryPrice - risk * Number(opts.riskRewardRatio);
       targetsChanged = true;
     }
+    if (targetsChanged && pos.stopLoss !== undefined && nextSl !== undefined && nextSl !== pos.stopLoss) {
+      const stopCheck = validateStopChange(pos.stopLoss, nextSl, side);
+      if (!stopCheck.allowed) {
+        throw new Error(`Target update rejected: ${stopCheck.reason} (never widen a stop)`);
+      }
+    }
     if (targetsChanged) {
       const directionOk = nextSl !== undefined && nextTp !== undefined &&
         (side === 'LONG'
@@ -825,7 +972,11 @@ export class PaperTrader {
     stopLoss?: number,
     takeProfit?: number,
     reason?: string,
-    meta?: { setupScore?: number; regime?: string; idempotencyKey?: string; convictionMultiplier?: number }
+    meta?: {
+      setupScore?: number; regime?: string; idempotencyKey?: string; convictionMultiplier?: number;
+      grade?: 'A+' | 'A' | 'B' | 'C'; sizeMultiplier?: number;
+      setupFamily?: string; sessionLabel?: string; pillarsPassed?: string[];
+    }
   ): boolean {
     if (this.state.paused) {
       this.appendLog('WARN', `Trading paused: blocked ${side} ${symbol}.`);
@@ -843,6 +994,51 @@ export class PaperTrader {
     }
     const sl = stopLoss;
     const tp = takeProfit;
+
+    // Top-tier guards (strengthen only; manual/webhook entries without a
+    // grade still pass through RiskManager below).
+    let gradeSizeScale = meta?.sizeMultiplier ?? 1;
+    if (meta?.grade === 'B' || meta?.grade === 'C') {
+      this.appendLog('RISK', `Blocked ${side} ${symbol}: grade ${meta.grade} is shadow-only.`);
+      return false;
+    }
+    const avgCheck = validateNoAverageLoser(this.state.positions, { symbol, direction: side }, { strict: false });
+    if (!avgCheck.allowed) {
+      this.appendLog('RISK', `Blocked ${side} ${symbol}: ${avgCheck.reason}`);
+      return false;
+    }
+    const corr = correlatedConflict(this.state.positions, { symbol, direction: side });
+    if (corr.conflict) {
+      if (meta?.grade !== 'A+') {
+        this.appendLog('RISK', `Blocked ${side} ${symbol}: correlation cap — ${corr.reason}`);
+        return false;
+      }
+      gradeSizeScale *= 0.5;
+      this.appendLog('RISK', `Correlation cap: A+ ${side} ${symbol} sized at half (${corr.reason}).`);
+    }
+    if (meta?.grade) {
+      const nowMs = Date.now();
+      const dayStart = new Date(nowMs); dayStart.setUTCHours(0, 0, 0, 0);
+      const tradesToday = this.state.trades.filter(t => t.exitTime >= dayStart.getTime()).length +
+        this.state.positions.filter(pos => pos.entryTime >= dayStart.getTime()).length;
+      let consecutiveLosses = 0;
+      for (const t of this.state.trades) { if (t.pnl < 0) consecutiveLosses++; else break; }
+      const lastLoss = this.state.trades.find(t => t.pnl < 0);
+      const cap = dailyTradeCapCheck({
+        tradesToday,
+        maxPerDay: this.state.settings.maxGradeTradesPerDay ?? 3,
+        consecutiveLosses,
+        minutesSinceLastLoss: lastLoss ? (nowMs - lastLoss.exitTime) / 60000 : undefined
+      });
+      if (!cap.allowed) {
+        this.appendLog('RISK', `Blocked ${side} ${symbol}: ${cap.reason}`);
+        return false;
+      }
+      const weekAgo = nowMs - 7 * 24 * 3600_000;
+      const weeklyPnl = this.state.trades.filter(t => t.exitTime >= weekAgo).reduce((a, t) => a + t.pnl, 0);
+      const weeklyPct = this.state.initialBalance > 0 ? (weeklyPnl / this.state.initialBalance) * 100 : 0;
+      gradeSizeScale *= drawdownSizeMultiplier(weeklyPct);
+    }
 
     const costRates = resolveSymbolCostRates(symbol, this.state.settings);
     const riskCheck = this.riskManager.evaluateEntry({
@@ -888,7 +1084,8 @@ export class PaperTrader {
       openPositions: this.state.positions,
       feeBps: costRates.feeBps,
       slippageBps: costRates.slippageBps + (costRates.spreadBps / 2),
-      convictionMultiplier: meta?.convictionMultiplier
+      convictionMultiplier: meta?.convictionMultiplier,
+      sizeMultiplier: gradeSizeScale
     });
 
     if (sizing.quantity <= 0 || sizing.notionalUsd < 20) {
@@ -932,6 +1129,15 @@ export class PaperTrader {
     }
     this.state.cashBalance += execResult.cashDelta;
     this.state.priceBySymbol[symbol] = execResult.position.entryPrice;
+    if (meta?.grade) {
+      execResult.position.grade = meta.grade;
+      execResult.position.setupFamily = meta.setupFamily;
+      execResult.position.sessionLabel = meta.sessionLabel;
+      execResult.position.pillarsPassed = meta.pillarsPassed;
+      execResult.position.mfeR = 0;
+      execResult.position.maeR = 0;
+      execResult.position.barsHeld = 0;
+    }
     this.state.positions.push(execResult.position);
     this.riskManager.recordTradeOpened(this.state.equity);
     this.syncPrimaryPosition();
@@ -999,6 +1205,16 @@ export class PaperTrader {
     }
 
     this.state.cashBalance += closeRes.cashDelta;
+    if (pos.grade) {
+      closeRes.trade.grade = pos.grade;
+      closeRes.trade.setupFamily = pos.setupFamily;
+      closeRes.trade.sessionLabel = pos.sessionLabel;
+      closeRes.trade.pillarsPassed = pos.pillarsPassed;
+      closeRes.trade.mfeR = pos.mfeR;
+      closeRes.trade.maeR = pos.maeR;
+      const realizedR = closeRes.trade.rMultiple ?? 0;
+      closeRes.trade.captureRatio = pos.mfeR && pos.mfeR > 0 ? realizedR / pos.mfeR : null;
+    }
     this.state.trades.unshift(closeRes.trade);
     appendJsonl(this.journalPath, { kind: 'TRADE', ...closeRes.trade });
     const councilVotes = this.state.lastCouncilDecision?.symbol === pos.symbol ? this.state.lastCouncilDecision.votes : [];
@@ -1021,6 +1237,25 @@ export class PaperTrader {
       this.state.positions.splice(idx, 1);
       this.recomputeEquity(exitPrice);
       this.riskManager.recordTradeClosed(closeRes.trade.pnl, this.state.equity);
+      if (pos.grade && pos.setupFamily && pos.sessionLabel) {
+        try {
+          this.expectancy.recordClosed({
+            id: closeRes.trade.id || `${pos.symbol}:${closeRes.trade.exitTime}`,
+            closedAt: closeRes.trade.exitTime,
+            setupFamily: pos.setupFamily,
+            grade: pos.grade,
+            session: pos.sessionLabel,
+            regime: pos.regime || 'UNKNOWN',
+            symbol: pos.symbol,
+            pillarsPassed: pos.pillarsPassed,
+            realizedR: closeRes.trade.rMultiple ?? 0,
+            pnl: closeRes.trade.pnl + (pos.partialRealizedPnl || 0),
+            won: closeRes.trade.pnl + (pos.partialRealizedPnl || 0) > 0,
+            mfeR: pos.mfeR,
+            maeR: pos.maeR
+          });
+        } catch { /* expectancy journal must never break trading */ }
+      }
     }
 
     this.syncPrimaryPosition();
@@ -1308,10 +1543,33 @@ export class PaperTrader {
 
   private evaluateOpenPositionBar(
     pos: Position,
-    latestBar: Pick<Candle, 'open' | 'high' | 'low' | 'close'>,
+    latestBar: Pick<Candle, 'open' | 'high' | 'low' | 'close'> & { timestamp?: number },
     currentAtr: number,
     signal: TradeSignal
   ): void {
+    // Exit autopsy tracking (MFE/MAE in R) + bars held, once per new bar.
+    const riskDist = pos.stopLoss !== undefined ? Math.abs(pos.entryPrice - pos.stopLoss) : 0;
+    if (riskDist > 0) {
+      const longPos = (pos.side || 'LONG') === 'LONG';
+      const favR = (longPos ? latestBar.high - pos.entryPrice : pos.entryPrice - latestBar.low) / riskDist;
+      const advR = (longPos ? pos.entryPrice - latestBar.low : latestBar.high - pos.entryPrice) / riskDist;
+      pos.mfeR = Math.max(pos.mfeR ?? 0, favR, 0);
+      pos.maeR = Math.max(pos.maeR ?? 0, advR, 0);
+    }
+    if (latestBar.timestamp !== undefined && latestBar.timestamp !== pos.lastBarTimestamp) {
+      pos.lastBarTimestamp = latestBar.timestamp;
+      pos.barsHeld = (pos.barsHeld ?? 0) + 1;
+      const ts = timeStopDecision({
+        barsHeld: pos.barsHeld,
+        maxBars: this.state.settings.timeStopBars ?? 16,
+        bestR: pos.mfeR
+      });
+      if (ts.exit) {
+        this.appendLog('TRADE', `Time stop ${pos.symbol}: ${ts.reason}`);
+        this.closePositionBySymbol(pos.symbol, latestBar.close, `TIME_STOP ${ts.reason}`, 1.0, currentAtr);
+        return;
+      }
+    }
     const decision = this.executionEngine.evaluatePositionBar(
       pos,
       latestBar,
@@ -1320,6 +1578,15 @@ export class PaperTrader {
       this.state.settings
     );
 
+    if (decision.updatedStopLoss !== undefined && decision.updatedStopLoss !== pos.stopLoss) {
+      if (pos.stopLoss !== undefined) {
+        const stopCheck = validateStopChange(pos.stopLoss, decision.updatedStopLoss, pos.side || 'LONG');
+        if (!stopCheck.allowed) {
+          this.appendLog('RISK', `Ignored stop widening on ${pos.symbol}: ${stopCheck.reason}`);
+          decision.updatedStopLoss = undefined;
+        }
+      }
+    }
     if (decision.updatedStopLoss !== undefined && decision.updatedStopLoss !== pos.stopLoss) {
       pos.stopLoss = decision.updatedStopLoss;
       if (decision.stopMovedToBreakEven) {
@@ -1653,7 +1920,80 @@ export class PaperTrader {
       };
     }
 
-    const fused = await this.evaluateNewsFusion(sym, combinedSignal, closedCandles, currentAtr, regime);
+    let fused = await this.evaluateNewsFusion(sym, combinedSignal, closedCandles, currentAtr, regime);
+    let gradeResult: GradeResult | null = null;
+    let pendingEntry: PendingEntry | null = null;
+    const return20 = closedCandles.length > 21 && closedCandles[closedCandles.length - 21].close > 0
+      ? ((closedBar.close / closedCandles[closedCandles.length - 21].close) - 1) * 100
+      : 0;
+    this.resolveShadowsForSymbol(sym, closedCandles);
+    if (fused.action === 'BUY' || fused.action === 'SELL') {
+      const side: 'LONG' | 'SHORT' = fused.action === 'BUY' ? 'LONG' : 'SHORT';
+      const diagnostics = combinedSignal.diagnostics || confluence.signal.diagnostics;
+      gradeResult = gradeCandidate({
+        symbol: sym, side, price: latest.close, atr: currentAtr,
+        stopLoss: fused.stopLoss, takeProfit: fused.takeProfit,
+        diagnostics, regime, mtf, orderFlow: orderFlowSnap,
+        settings: this.state.settings
+      });
+      const setupFamily = diagnostics?.setupName || this.state.strategyId;
+      const sessionLabel = sessionLabelFor(sym, Date.now());
+      const pillarsPassed = gradeResult.pillars.filter(p => p.pass).map(p => p.name);
+      if (combinedSignal.diagnostics) {
+        combinedSignal.diagnostics.grade = gradeResult.grade;
+        combinedSignal.diagnostics.gradePillars = gradeResult.pillars.map(p => ({ name: p.name, pass: p.pass, reasons: p.reasons }));
+        combinedSignal.diagnostics.gradeSizeMultiplier = gradeResult.sizeMultiplier;
+        combinedSignal.diagnostics.setupFamily = setupFamily;
+        combinedSignal.diagnostics.sessionLabel = sessionLabel;
+      }
+      const tag = { setupFamily, grade: gradeResult.grade, session: sessionLabel };
+      const gradeMode = this.state.settings.gradeMode ?? 'a-and-aplus';
+      if (gradeMode !== 'off' && !gradeResult.canOpen) {
+        const reason = `Grade ${gradeResult.grade} (${gradeResult.passed}/6) shadow-only: ${gradeResult.reasons.join('; ')}`;
+        this.recordShadowSetup({ symbol: sym, side, entry: latest.close, stopLoss: fused.stopLoss, takeProfit: fused.takeProfit, grade: gradeResult.grade, setupFamily, sessionLabel, regime: regime.regime, pillarsPassed, reason });
+        this.recordRejection({ timestamp: Date.now(), symbol: sym, timeframe: this.state.timeframe, strategyId: this.state.strategyId, side: fused.action, price: latest.close, score: fused.score, reasons: [reason], regime: regime.regime, riskCheckPassed: true });
+        fused = { action: 'HOLD', score: fused.score, reason, blocked: true };
+      } else if (gradeMode !== 'off' && this.expectancy.isDisabled(tag)) {
+        const reason = `Expectancy auto-disable: bucket ${setupFamily}|${gradeResult.grade}|${sessionLabel} negative over >=30 trades — shadow only`;
+        this.recordShadowSetup({ symbol: sym, side, entry: latest.close, stopLoss: fused.stopLoss, takeProfit: fused.takeProfit, grade: gradeResult.grade, setupFamily, sessionLabel, regime: regime.regime, pillarsPassed, reason });
+        fused = { action: 'HOLD', score: fused.score, reason, blocked: true };
+      } else if (gradeMode !== 'off' && this.state.settings.useRetestEntries !== false) {
+        const zone = retestZoneFromDiagnostics(diagnostics, currentAtr);
+        const mode = entryModeForGrade(gradeResult.grade, Boolean(zone));
+        if (mode.mode === 'RETEST_LIMIT' && zone) {
+          const planned = planRetestEntry({
+            direction: side, currentPrice: latest.close, zone, atr: currentAtr,
+            stopLoss: fused.stopLoss, takeProfit: fused.takeProfit,
+            placedBarIndex: 0, expiryBars: this.state.settings.retestExpiryBars ?? 6,
+            grade: gradeResult.grade,
+            costRate: computeRoundTripCostFrac(resolveSymbolCostRates(sym, this.state.settings))
+          });
+          if (planned.plan) {
+            pendingEntry = {
+              symbol: sym, side, plan: planned.plan,
+              order: createPendingLimitOrder(planned.plan),
+              barCounter: 0, lastBarTimestamp: closedBar.timestamp,
+              grade: gradeResult.grade, sizeMultiplier: gradeResult.sizeMultiplier,
+              setupFamily, sessionLabel, pillarsPassed,
+              atr: currentAtr, reason: fused.reason, setupScore: fused.score,
+              regime: regime.regime
+            };
+          } else if (gradeResult.grade === 'A') {
+            const reason = `Grade A retest plan rejected: ${planned.reason}`;
+            this.recordShadowSetup({ symbol: sym, side, entry: latest.close, stopLoss: fused.stopLoss, takeProfit: fused.takeProfit, grade: gradeResult.grade, setupFamily, sessionLabel, regime: regime.regime, pillarsPassed, reason });
+            fused = { action: 'HOLD', score: fused.score, reason, blocked: true };
+          }
+          // A+ with no valid retest plan may still market-enter (documented).
+        } else if (mode.mode === 'RETEST_REQUIRED' || mode.mode === 'SHADOW_ONLY' || mode.mode === 'NO_TRADE') {
+          const reason = `Grade ${gradeResult.grade}: ${mode.reason}`;
+          this.recordShadowSetup({ symbol: sym, side, entry: latest.close, stopLoss: fused.stopLoss, takeProfit: fused.takeProfit, grade: gradeResult.grade, setupFamily, sessionLabel, regime: regime.regime, pillarsPassed, reason });
+          fused = { action: 'HOLD', score: fused.score, reason, blocked: true };
+        }
+      }
+      if (fused.action === 'BUY' || fused.action === 'SELL') {
+        fused = { ...fused, reason: `[Grade ${gradeResult.grade} ${gradeResult.passed}/6] ${fused.reason}` };
+      }
+    }
     if (fused.blocked) {
       this.recordRejection({
         timestamp: Date.now(),
@@ -1678,8 +2018,22 @@ export class PaperTrader {
       regime,
       signal: combinedSignal,
       fused,
-      score: fused.score
+      score: fused.score,
+      grade: gradeResult,
+      pendingEntry,
+      return20
     };
+  }
+
+  private registerPendingEntry(entry: PendingEntry): boolean {
+    const pending = this.state.pendingLimitOrders || (this.state.pendingLimitOrders = []);
+    if (pending.some(o => o.symbol === entry.symbol)) return false;
+    if (this.state.positions.some(pos => pos.symbol === entry.symbol)) return false;
+    pending.push(entry);
+    this.appendLog('SIGNAL',
+      `Retest limit pending: ${entry.side} ${entry.symbol} grade ${entry.grade} limit ${entry.plan.limitPrice.toFixed(4)} ` +
+      `SL ${entry.plan.stopLoss.toFixed(4)} TP ${entry.plan.takeProfit.toFixed(4)} expiry ${entry.plan.expiryBars} bars.`);
+    return true;
   }
 
   async tick(): Promise<PaperWorkerState> {
@@ -1689,6 +2043,7 @@ export class PaperTrader {
       this.isTicking = true;
 
       try {
+        await this.processPendingLimitOrders();
         // Optional Strategy Arena Auto-Selector (throttled to at most once every 5 minutes per symbol:tf)
         if (this.state.autoSelectStrategy) {
           const arenaKey = `${this.state.symbol}:${this.state.timeframe}`;
@@ -1774,7 +2129,9 @@ export class PaperTrader {
               this.state.lastMarketRegime = evalRes.regime;
 
               if (!this.state.circuitBreakerTriggered) {
-                if (evalRes.fused.action === 'BUY') {
+                if (evalRes.pendingEntry && (evalRes.fused.action === 'BUY' || evalRes.fused.action === 'SELL')) {
+                  this.registerPendingEntry(evalRes.pendingEntry);
+                } else if (evalRes.fused.action === 'BUY') {
                   const opened = this.openPosition(
                     this.state.symbol,
                     'LONG',
@@ -1787,6 +2144,11 @@ export class PaperTrader {
                       setupScore: evalRes.score,
                       regime: evalRes.regime.regime,
                       convictionMultiplier: evalRes.signal.diagnostics?.suggestedRiskMultiplier,
+                      grade: evalRes.grade?.grade,
+                      sizeMultiplier: evalRes.grade?.sizeMultiplier,
+                      setupFamily: evalRes.signal.diagnostics?.setupFamily,
+                      sessionLabel: evalRes.signal.diagnostics?.sessionLabel,
+                      pillarsPassed: evalRes.grade?.pillars.filter(p => p.pass).map(p => p.name),
                       idempotencyKey: `${this.state.symbol}:LONG:${evalRes.closedBar.timestamp}`
                     }
                   );
@@ -1804,6 +2166,11 @@ export class PaperTrader {
                       setupScore: evalRes.score,
                       regime: evalRes.regime.regime,
                       convictionMultiplier: evalRes.signal.diagnostics?.suggestedRiskMultiplier,
+                      grade: evalRes.grade?.grade,
+                      sizeMultiplier: evalRes.grade?.sizeMultiplier,
+                      setupFamily: evalRes.signal.diagnostics?.setupFamily,
+                      sessionLabel: evalRes.signal.diagnostics?.sessionLabel,
+                      pillarsPassed: evalRes.grade?.pillars.filter(p => p.pass).map(p => p.name),
                       idempotencyKey: `${this.state.symbol}:SHORT:${evalRes.closedBar.timestamp}`
                     }
                   );
@@ -1836,13 +2203,31 @@ export class PaperTrader {
               candidates.map(sym => this.evaluateCandidateEntry(sym, strategy, macroSnap).catch(() => null))
             );
 
-            const actionable = scanned
-              .filter((r): r is NonNullable<typeof r> => Boolean(r && (r.fused.action === 'BUY' || r.fused.action === 'SELL')))
+            const scannedOk = scanned.filter((r): r is NonNullable<typeof r> => Boolean(r));
+            const sortedReturns = scannedOk.map(r => r.return20).sort((a, b) => a - b);
+            const medianReturn = sortedReturns.length
+              ? sortedReturns[Math.floor(sortedReturns.length / 2)]
+              : 0;
+            const actionable = scannedOk
+              .filter(r => r.fused.action === 'BUY' || r.fused.action === 'SELL')
+              .filter(r => {
+                // Relative strength: weakest longs / strongest shorts vs the
+                // scanned universe median are downgraded to shadow (A+ exempt).
+                if (!r.grade || r.grade.grade === 'A+' || scannedOk.length < 4) return true;
+                const rs = evaluateRelativeStrength(r.fused.action === 'BUY' ? 'LONG' : 'SHORT', r.return20, medianReturn);
+                if (rs.pass) return true;
+                this.appendLog('SIGNAL', `RS filter shadowed ${r.sym}: ${rs.reasons.join('; ')}`);
+                return false;
+              })
               .sort((a, b) => b.score - a.score)
               .slice(0, openSlots);
 
             for (const opp of actionable) {
               const side: 'LONG' | 'SHORT' = opp.fused.action === 'BUY' ? 'LONG' : 'SHORT';
+              if (opp.pendingEntry) {
+                this.registerPendingEntry(opp.pendingEntry);
+                continue;
+              }
               const opened = this.openPosition(
                 opp.sym,
                 side,
@@ -1855,6 +2240,11 @@ export class PaperTrader {
                   setupScore: opp.score,
                   regime: opp.regime.regime,
                   convictionMultiplier: opp.signal.diagnostics?.suggestedRiskMultiplier,
+                  grade: opp.grade?.grade,
+                  sizeMultiplier: opp.grade?.sizeMultiplier,
+                  setupFamily: opp.signal.diagnostics?.setupFamily,
+                  sessionLabel: opp.signal.diagnostics?.sessionLabel,
+                  pillarsPassed: opp.grade?.pillars.filter(p => p.pass).map(p => p.name),
                   idempotencyKey: `${opp.sym}:${side}:${opp.closedBar.timestamp}`
                 }
               );

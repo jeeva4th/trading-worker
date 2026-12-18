@@ -420,7 +420,12 @@ function parseSettings(source: Record<string, any>): StrategySettings {
     partialTpRatio: Math.min(0.5, Math.max(0.2, num(source.partialTpRatio ?? DEFAULT_STRATEGY_SETTINGS.partialTpRatio, 0.4))),
     partialTpR: Math.min(5, Math.max(1.4, num(source.partialTpR ?? DEFAULT_STRATEGY_SETTINGS.partialTpR, 1.6))),
     breakEvenR: Math.min(5, Math.max(1.0, num(source.breakEvenR ?? DEFAULT_STRATEGY_SETTINGS.breakEvenR, 1.2))),
-    requireClosedCandle: source.requireClosedCandle !== undefined ? String(source.requireClosedCandle) !== 'false' && source.requireClosedCandle !== false : DEFAULT_STRATEGY_SETTINGS.requireClosedCandle
+    requireClosedCandle: source.requireClosedCandle !== undefined ? String(source.requireClosedCandle) !== 'false' && source.requireClosedCandle !== false : DEFAULT_STRATEGY_SETTINGS.requireClosedCandle,
+    gradeMode: ['a-and-aplus', 'aplus-only', 'off'].includes(String(source.gradeMode)) ? String(source.gradeMode) as StrategySettings['gradeMode'] : DEFAULT_STRATEGY_SETTINGS.gradeMode,
+    maxGradeTradesPerDay: Math.min(12, Math.max(1, num(source.maxGradeTradesPerDay ?? DEFAULT_STRATEGY_SETTINGS.maxGradeTradesPerDay, 3))),
+    useRetestEntries: source.useRetestEntries !== undefined ? String(source.useRetestEntries) !== 'false' && source.useRetestEntries !== false : DEFAULT_STRATEGY_SETTINGS.useRetestEntries,
+    retestExpiryBars: Math.min(48, Math.max(1, num(source.retestExpiryBars ?? DEFAULT_STRATEGY_SETTINGS.retestExpiryBars, 6))),
+    timeStopBars: Math.min(200, Math.max(2, num(source.timeStopBars ?? DEFAULT_STRATEGY_SETTINGS.timeStopBars, 16)))
   };
   // Any non-numeric input fell back to 0 above; restore safe defaults for
   // fields where 0 would disable a protection.
@@ -567,6 +572,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+
+    if (url.pathname === '/api/quant/expectancy' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, ...paperTrader.getExpectancyStats() });
+      return true;
+    }
 
     if (url.pathname === '/api/instruments' && req.method === 'GET') {
       sendJson(res, 200, { ok: true, ...instrumentsPublicJson() });

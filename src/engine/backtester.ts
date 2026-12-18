@@ -12,7 +12,10 @@ import {
 import { TechnicalIndicators } from '../indicators';
 import { detectMarketSession } from '../intelligence/marketRegime';
 import { createStrategy } from '../strategies';
-import { CostModelConfig, resolveSymbolCostRates } from './costModel';
+import { computeRoundTripCostFrac, CostModelConfig, resolveSymbolCostRates } from './costModel';
+import { createPendingLimitOrder, entryModeForGrade, evaluatePendingOrder, PendingLimitOrder, planRetestEntry } from './retestEntry';
+import { retestZoneFromDiagnostics } from './gradeGate';
+import { aggregateAutopsy, timeStopDecision } from './exitAutopsy';
 import { ExecutionEngine } from './executionEngine';
 import { RiskManager } from './riskManager';
 
@@ -86,6 +89,8 @@ export class BacktestEngine {
     let totalFeesPaid = 0;
     let totalSlippageCost = 0;
     const trades: TradeRecord[] = [];
+    let shadowSetups = 0;
+    let pending: { order: PendingLimitOrder; side: 'LONG' | 'SHORT'; grade?: 'A+' | 'A' | 'B' | 'C'; sizeMultiplier?: number } | null = null;
     const equityCurve: EquityPoint[] = [];
 
     const riskManager = new RiskManager(
@@ -126,6 +131,38 @@ export class BacktestEngine {
 
       // 1. Manage Active Position using unified ExecutionEngine (intrabar SL/TP, partial TP, BE, Chandelier trail)
       if (position) {
+        const riskDist = position.stopLoss !== undefined ? Math.abs(position.entryPrice - position.stopLoss) : 0;
+        if (riskDist > 0) {
+          const longPos = (position.side || 'LONG') === 'LONG';
+          position.mfeR = Math.max(position.mfeR ?? 0, (longPos ? currentCandle.high - position.entryPrice : position.entryPrice - currentCandle.low) / riskDist, 0);
+          position.maeR = Math.max(position.maeR ?? 0, (longPos ? position.entryPrice - currentCandle.low : currentCandle.high - position.entryPrice) / riskDist, 0);
+        }
+        position.barsHeld = (position.barsHeld ?? 0) + 1;
+        const tsDecision = timeStopDecision({
+          barsHeld: position.barsHeld,
+          maxBars: this.settings.timeStopBars ?? 16,
+          bestR: position.mfeR
+        });
+        if (tsDecision.exit) {
+          const tsClose = executionEngine.executeClose({
+            position, rawExitPrice: currentCandle.close, closeRatio: 1.0,
+            atr: currentAtr, exitReason: `TIME_STOP ${tsDecision.reason}`,
+            idempotencyKey: `bt:${symbol}:timestop:${i}`, now: currentCandle.timestamp
+          }, this.settings);
+          if (tsClose.executed && tsClose.trade) {
+            cashBalance += tsClose.cashDelta;
+            totalFeesPaid += tsClose.order.feePaid;
+            totalSlippageCost += tsClose.order.slippageCost;
+            tsClose.trade.mfeR = position.mfeR;
+            tsClose.trade.maeR = position.maeR;
+            tsClose.trade.grade = position.grade;
+            trades.push(tsClose.trade);
+            riskManager.recordTradeClosed((position.partialRealizedPnl || 0) + tsClose.trade.pnl, cashBalance, currentCandle.timestamp);
+            position = null;
+          }
+        }
+      }
+      if (position) {
         const decision = executionEngine.evaluatePositionBar(
           position,
           currentCandle,
@@ -158,6 +195,11 @@ export class BacktestEngine {
             cashBalance += closeRes.cashDelta;
             totalFeesPaid += closeRes.order.feePaid;
             totalSlippageCost += closeRes.order.slippageCost;
+            closeRes.trade.mfeR = position.mfeR;
+            closeRes.trade.maeR = position.maeR;
+            closeRes.trade.grade = position.grade;
+            closeRes.trade.captureRatio = position.mfeR && position.mfeR > 0
+              ? (closeRes.trade.rMultiple ?? 0) / position.mfeR : null;
             trades.push(closeRes.trade);
             const priorPartialPnl = position.partialRealizedPnl || 0;
             position = closeRes.remainingPosition;
@@ -170,15 +212,102 @@ export class BacktestEngine {
         }
       }
 
-      // 2. Evaluate New Entry on next-bar/current-bar close without look-ahead
+      // 2. Pending retest limit: fills only on bars AFTER placement (no lookahead)
+      if (!position && pending) {
+        const costRate = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
+        const res = evaluatePendingOrder(pending.order, {
+          index: i, open: currentCandle.open, high: currentCandle.high,
+          low: currentCandle.low, close: currentCandle.close
+        }, { costRate });
+        pending.order = res.order;
+        if (res.status === 'FILLED' && res.fillPrice !== undefined) {
+          const plan = pending.order.plan;
+          const equityNow = this.computeEquity(cashBalance, null, currentCandle.close);
+          const riskCheck = riskManager.evaluateEntry({
+            symbol, side: pending.side, entryPrice: res.fillPrice,
+            stopLoss: plan.stopLoss, takeProfit: plan.takeProfit,
+            currentEquity: equityNow, openPositions: [],
+            ...resolveSymbolCostRates(symbol, this.settings),
+            now: currentCandle.timestamp
+          });
+          if (riskCheck.allowed) {
+            const sizing = riskManager.calculatePositionSize({
+              equity: equityNow, availableCash: cashBalance, entryPrice: res.fillPrice,
+              stopLoss: plan.stopLoss, openPositions: [],
+              feeBps: this.settings.feeBps,
+              slippageBps: (this.settings.slippageBps ?? 5) + ((this.settings.spreadBps ?? 2) / 2),
+              sizeMultiplier: pending.sizeMultiplier
+            });
+            if (sizing.quantity > 0 && sizing.notionalUsd >= 10) {
+              const openRes = executionEngine.executeOpen({
+                symbol, side: pending.side, rawPrice: res.fillPrice,
+                quantity: sizing.quantity, availableCash: cashBalance, atr: currentAtr,
+                stopLoss: plan.stopLoss, takeProfit: plan.takeProfit,
+                reason: `Retest limit fill grade ${pending.grade || 'n/a'}`,
+                idempotencyKey: `bt:${symbol}:retest:${i}`, now: currentCandle.timestamp
+              }, this.settings);
+              if (openRes.executed && openRes.position) {
+                cashBalance += openRes.cashDelta;
+                totalFeesPaid += openRes.order.feePaid;
+                totalSlippageCost += openRes.order.slippageCost;
+                position = openRes.position;
+                position.grade = pending.grade;
+                position.mfeR = 0; position.maeR = 0; position.barsHeld = 0;
+                riskManager.recordTradeOpened(equityNow, currentCandle.timestamp);
+              }
+            }
+          }
+          pending = null;
+        } else if (res.status !== 'PENDING') {
+          shadowSetups++;
+          pending = null;
+        }
+      }
+
+      // 3. Evaluate New Entry on next-bar/current-bar close without look-ahead
       const openPositions = position ? [position] : [];
       const currentEquityBeforeEntry = this.computeEquity(cashBalance, position, currentCandle.close);
       // Symmetric entry rule: ENTRY intent + explicit SL/TP on both sides.
       // EXIT signals and level-less signals never open a backtest position,
       // and no SL/TP is invented for either side.
-      if (!position && signal.intent !== 'EXIT' &&
+      const diagGrade = signal.diagnostics?.grade;
+      if (!position && !pending && diagGrade && (diagGrade === 'B' || diagGrade === 'C') &&
+          signal.intent !== 'EXIT' && (signal.type === 'BUY' || signal.type === 'SELL')) {
+        shadowSetups++; // B/C shadow-only in backtest too
+      } else if (!position && !pending && diagGrade && this.settings.useRetestEntries !== false &&
+          signal.intent !== 'EXIT' && (signal.type === 'BUY' || signal.type === 'SELL') &&
+          signal.stopLoss !== undefined && signal.takeProfit !== undefined &&
+          entryModeForGrade(diagGrade, Boolean(retestZoneFromDiagnostics(signal.diagnostics, currentAtr))).mode === 'RETEST_LIMIT') {
+        const zone = retestZoneFromDiagnostics(signal.diagnostics, currentAtr)!;
+        const planned = planRetestEntry({
+          direction: signal.type === 'BUY' ? 'LONG' : 'SHORT',
+          currentPrice: currentCandle.close, zone, atr: currentAtr,
+          stopLoss: signal.stopLoss, takeProfit: signal.takeProfit,
+          placedBarIndex: i, expiryBars: this.settings.retestExpiryBars ?? 6,
+          grade: diagGrade,
+          costRate: computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings))
+        });
+        if (planned.plan) {
+          pending = {
+            order: createPendingLimitOrder(planned.plan),
+            side: signal.type === 'BUY' ? 'LONG' : 'SHORT',
+            grade: diagGrade,
+            sizeMultiplier: signal.diagnostics?.gradeSizeMultiplier
+          };
+        } else if (diagGrade === 'A') {
+          shadowSetups++;
+        }
+        // A+ with invalid retest plan falls through to market entry below only
+        // when no pending was placed and grade is A+.
+        if (!pending && diagGrade === 'A+') {
+          // handled by market branch via fallthrough flag
+          (signal as any).__aplusMarketFallback = true;
+        }
+      }
+      if (!position && !pending && signal.intent !== 'EXIT' &&
           (signal.type === 'BUY' || signal.type === 'SELL') &&
-          signal.stopLoss !== undefined && signal.takeProfit !== undefined) {
+          signal.stopLoss !== undefined && signal.takeProfit !== undefined &&
+          (!diagGrade || diagGrade === 'A+' && (this.settings.useRetestEntries === false || (signal as any).__aplusMarketFallback || !retestZoneFromDiagnostics(signal.diagnostics, currentAtr)))) {
         const entrySide: 'LONG' | 'SHORT' = signal.type === 'BUY' ? 'LONG' : 'SHORT';
         const sl = signal.stopLoss;
         const tp = signal.takeProfit;
@@ -208,7 +337,8 @@ export class BacktestEngine {
             openPositions,
             feeBps: this.settings.feeBps,
             slippageBps: (this.settings.slippageBps ?? 5) + ((this.settings.spreadBps ?? 2) / 2),
-            convictionMultiplier: signal.diagnostics?.suggestedRiskMultiplier
+            convictionMultiplier: signal.diagnostics?.suggestedRiskMultiplier,
+            sizeMultiplier: signal.diagnostics?.gradeSizeMultiplier
           });
 
           if (sizing.quantity > 0 && sizing.notionalUsd >= 10) {
@@ -235,6 +365,8 @@ export class BacktestEngine {
               totalFeesPaid += openRes.order.feePaid;
               totalSlippageCost += openRes.order.slippageCost;
               position = openRes.position;
+              position.grade = diagGrade;
+              position.mfeR = 0; position.maeR = 0; position.barsHeld = 0;
               riskManager.recordTradeOpened(currentEquityBeforeEntry, currentCandle.timestamp);
             }
           }
@@ -347,6 +479,8 @@ export class BacktestEngine {
       maxConsecutiveLosses,
       byRegime,
       bySession,
+      shadowSetups,
+      autopsy: (() => { const a = aggregateAutopsy(trades.map(t => ({ realizedR: t.rMultiple ?? 0, mfeR: t.mfeR, maeR: t.maeR }))); return { avgMfeRWinners: a.avgMfeRWinners, avgMfeRLosers: a.avgMfeRLosers, avgMaeR: a.avgMaeR, avgCaptureRatioWinners: a.avgCaptureRatioWinners }; })(),
       totalFeesPaid: Number(totalFeesPaid.toFixed(2)),
       totalSlippageCost: Number(totalSlippageCost.toFixed(2)),
       trades,

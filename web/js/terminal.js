@@ -351,8 +351,37 @@
     if (btn) btn.addEventListener('click', openPalette);
   }
 
+  function refreshExpectancy() {
+    var summary = document.getElementById('expectancy-summary');
+    var bucketsEl = document.getElementById('expectancy-buckets');
+    if (!summary || !bucketsEl) return;
+    fetch('/api/quant/expectancy').then(function (r) { return r.json(); }).then(function (d) {
+      if (!d || !d.ok) { summary.textContent = 'Expectancy unavailable'; return; }
+      var sh = d.shadows || {};
+      summary.textContent = 'Grade mode ' + d.gradeMode +
+        ' | closed ' + ((d.totals && d.totals.trades) || 0) +
+        ' | shadow open ' + (sh.open || 0) + ' resolved ' + (sh.resolved || 0) +
+        ' | pending retest limits ' + ((d.pendingLimitOrders || []).length) +
+        (d.loadWarning ? ' | journal: ' + d.loadWarning : '');
+      var rows = (d.buckets || []).map(function (b) {
+        return '<tr><td>' + b.key + '</td><td style="text-align:right">' + b.trades +
+          '</td><td style="text-align:right">' + (b.winRate * 100).toFixed(1) + '%</td>' +
+          '<td style="text-align:right">' + b.expectancyR.toFixed(2) + 'R</td>' +
+          '<td style="text-align:right">' + (b.profitFactor === null ? 'n/a' : b.profitFactor.toFixed(2)) + '</td>' +
+          '<td>' + (b.disabled ? 'DISABLED' : 'active') + '</td></tr>';
+      }).join('');
+      bucketsEl.innerHTML = rows
+        ? '<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr><th style="text-align:left">Bucket</th><th style="text-align:right">Trades</th><th style="text-align:right">Win</th><th style="text-align:right">Exp</th><th style="text-align:right">PF</th><th style="text-align:left">State</th></tr></thead><tbody>' + rows + '</tbody></table>'
+        : '<div class="muted">No graded closed trades yet — buckets appear after paper trades close.</div>';
+    }).catch(function () { summary.textContent = 'Expectancy unavailable'; });
+  }
+
   function init() {
     initNav();
+    refreshExpectancy();
+    var expBtn = document.getElementById('btn-refresh-expectancy');
+    if (expBtn) expBtn.addEventListener('click', refreshExpectancy);
+    setInterval(refreshExpectancy, 30000);
     initPalette();
     loadRegistry().then(refreshStatusStrip);
     if (parityTimer) clearInterval(parityTimer);

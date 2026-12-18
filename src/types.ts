@@ -46,6 +46,12 @@ export interface StrategySettings {
   partialTpR?: number;
   breakEvenR?: number;
   requireClosedCandle?: boolean;
+  // A+ setup grading (2026-12-19): only A+/A open, B/C shadow-only.
+  gradeMode?: 'a-and-aplus' | 'aplus-only' | 'off';
+  maxGradeTradesPerDay?: number; // top-tier daily cap for graded entries
+  useRetestEntries?: boolean;    // limit-at-retest instead of market chase
+  retestExpiryBars?: number;
+  timeStopBars?: number;         // exit if < +0.5R after this many bars
 }
 
 export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
@@ -83,7 +89,12 @@ export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   partialTpRatio: 0.4,
   partialTpR: 1.6,
   breakEvenR: 1.2,
-  requireClosedCandle: true
+  requireClosedCandle: true,
+  gradeMode: 'a-and-aplus',
+  maxGradeTradesPerDay: 3,
+  useRetestEntries: true,
+  retestExpiryBars: 6,
+  timeStopBars: 16
 };
 
 export interface TelegramConfig {
@@ -161,6 +172,11 @@ export interface SetupDiagnostics {
   };
   councilVotes?: CouncilAgentVote[];
   suggestedRiskMultiplier?: number;
+  grade?: 'A+' | 'A' | 'B' | 'C';
+  gradePillars?: Array<{ name: string; pass: boolean; reasons: string[] }>;
+  gradeSizeMultiplier?: number;
+  setupFamily?: string;
+  sessionLabel?: string;
   suggestedEntry: number;
   suggestedStopLoss: number;
   suggestedTakeProfit: number;
@@ -209,6 +225,14 @@ export interface Position {
   orderId?: string;
   maePrice?: number;
   mfePrice?: number;
+  grade?: 'A+' | 'A' | 'B' | 'C';
+  setupFamily?: string;
+  sessionLabel?: string;
+  pillarsPassed?: string[];
+  mfeR?: number;
+  maeR?: number;
+  barsHeld?: number;
+  lastBarTimestamp?: number;
 }
 
 export interface TradeRecord {
@@ -239,6 +263,13 @@ export interface TradeRecord {
   positionId?: string;
   maePercent?: number;
   mfePercent?: number;
+  grade?: 'A+' | 'A' | 'B' | 'C';
+  setupFamily?: string;
+  sessionLabel?: string;
+  pillarsPassed?: string[];
+  mfeR?: number;
+  maeR?: number;
+  captureRatio?: number | null;
 }
 
 export type OrderStatus = 'CREATED' | 'PENDING' | 'PARTIAL' | 'FILLED' | 'REJECTED' | 'CANCELLED';
@@ -325,6 +356,13 @@ export interface BacktestResult {
   bySession?: Record<string, { trades: number; wins: number; winRate: number; netPnl: number }>;
   totalFeesPaid: number;
   totalSlippageCost: number;
+  shadowSetups?: number;
+  autopsy?: {
+    avgMfeRWinners: number | null;
+    avgMfeRLosers: number | null;
+    avgMaeR: number | null;
+    avgCaptureRatioWinners: number | null;
+  };
   trades: TradeRecord[];
   equityCurve: EquityPoint[];
 }
