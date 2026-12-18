@@ -137,6 +137,7 @@ export class PaperTrader {
   private shouldResumeOnBoot = true;
   private lastPortfolioScanAt = 0;
   private lastArenaSelectAt = new Map<string, number>();
+  private enteredBarKeys = new Set<string>();
   private riskManager: RiskManager;
   private executionEngine: ExecutionEngine;
   private logger: StructuredLogger;
@@ -159,7 +160,7 @@ export class PaperTrader {
     this.stateFilePath = path.join(stateDir, 'paper_state.json');
     this.journalPath = path.join(stateDir, 'trade_journal.jsonl');
     this.logger = new StructuredLogger('PaperTrader', stateDir);
-    this.executionEngine = new ExecutionEngine(60_000);
+    this.executionEngine = new ExecutionEngine(900_000);
     this.tradeIntelligence = new TradeIntelligenceEngine(stateDir);
 
     const defaultState = this.createDefaultState('XAU/USD', '5m', 'multi_agent_council', 10000, 8000);
@@ -189,7 +190,7 @@ export class PaperTrader {
     if (this.state.autoRotateMarkets === undefined) this.state.autoRotateMarkets = true;
     if (this.state.newsTradingEnabled === undefined) this.state.newsTradingEnabled = true;
     if (!this.state.maxConcurrentPositions || this.state.maxConcurrentPositions < 1) {
-      this.state.maxConcurrentPositions = this.state.settings.maxOpenPositions || 5;
+      this.state.maxConcurrentPositions = this.state.settings.maxOpenPositions || DEFAULT_STRATEGY_SETTINGS.maxOpenPositions || 1;
     }
     if (!this.state.targetEquity || this.state.targetEquity < 1000) {
       this.state.targetEquity = 100000;
@@ -233,7 +234,7 @@ export class PaperTrader {
     const riskCfg: Partial<RiskConfig> = {
       riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
       maxDailyLossPercent: this.state.maxDailyLossPercent ?? this.state.settings.maxDailyLossPercent ?? 2.0,
-      maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+      maxDailyTrades: this.state.settings.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades,
       maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
       dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
       maxOpenPositions: this.state.maxConcurrentPositions,
@@ -266,7 +267,7 @@ export class PaperTrader {
       paused: false,
       autoRotateMarkets: true,
       newsTradingEnabled: true,
-      maxConcurrentPositions: 5,
+      maxConcurrentPositions: DEFAULT_STRATEGY_SETTINGS.maxOpenPositions ?? 1,
       targetEquity: 100000,
       watchlist: [...DEFAULT_WATCHLIST],
       symbol,
@@ -349,7 +350,7 @@ export class PaperTrader {
       {
         riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
         maxDailyLossPercent: this.state.maxDailyLossPercent ?? this.state.settings.maxDailyLossPercent ?? 2.0,
-        maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+        maxDailyTrades: this.state.settings.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades,
         maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
         dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
         maxOpenPositions: this.state.maxConcurrentPositions,
@@ -570,7 +571,7 @@ export class PaperTrader {
       this.state.autoSelectStrategy = options.autoSelectStrategy;
     }
     if (options.maxConcurrentPositions && options.maxConcurrentPositions >= 1) {
-      this.state.maxConcurrentPositions = Math.min(15, Math.max(1, Number(options.maxConcurrentPositions)));
+      this.state.maxConcurrentPositions = Math.min(5, Math.max(1, Number(options.maxConcurrentPositions)));
       this.riskManager.updateConfig({
         maxOpenPositions: this.state.maxConcurrentPositions,
         ...(this.state.maxConcurrentPositions >= 8 ? { maxPositionAllocationPercent: 10.0 } : {})
@@ -622,7 +623,7 @@ export class PaperTrader {
       {
         riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
         maxDailyLossPercent: this.state.settings.maxDailyLossPercent ?? 2.0,
-        maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+        maxDailyTrades: this.state.settings.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades,
         maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
         dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
         maxOpenPositions: this.state.maxConcurrentPositions,
@@ -683,37 +684,55 @@ export class PaperTrader {
       this.state.settings.useTrailingStop = opts.useTrailingStop;
     }
     const targetSym = opts.symbol ? normalizeSymbolPair(opts.symbol) : this.state.symbol;
-    const pos = this.state.positions.find(p => p.symbol === targetSym) || this.state.positions[0];
+    const pos = this.state.positions.find(p => p.symbol === targetSym);
     if (!pos) {
-      throw new Error('No open position to update TP/SL targets.');
+      throw new Error(`No open position for ${targetSym} to update TP/SL targets.`);
     }
 
     const side = pos.side || 'LONG';
     const refPrice = this.state.priceBySymbol[pos.symbol] || this.state.lastPrice || pos.entryPrice;
+    let nextSl = pos.stopLoss;
+    let nextTp = pos.takeProfit;
+    let targetsChanged = false;
 
     if (opts.stopLoss !== undefined && Number(opts.stopLoss) > 0) {
-      pos.stopLoss = Number(opts.stopLoss);
-      pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
+      nextSl = Number(opts.stopLoss); targetsChanged = true;
     } else if (opts.slPercent !== undefined && Number(opts.slPercent) > 0) {
-      pos.stopLoss = side === 'LONG'
+      nextSl = side === 'LONG'
         ? refPrice * (1 - Number(opts.slPercent) / 100)
         : refPrice * (1 + Number(opts.slPercent) / 100);
-      pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
+      targetsChanged = true;
     }
-
     if (opts.takeProfit !== undefined && Number(opts.takeProfit) > 0) {
-      pos.takeProfit = Number(opts.takeProfit);
-      pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
+      nextTp = Number(opts.takeProfit); targetsChanged = true;
     } else if (opts.tpPercent !== undefined && Number(opts.tpPercent) > 0) {
-      pos.takeProfit = side === 'LONG'
+      nextTp = side === 'LONG'
         ? refPrice * (1 + Number(opts.tpPercent) / 100)
         : refPrice * (1 - Number(opts.tpPercent) / 100);
-      pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
-    } else if (opts.riskRewardRatio !== undefined && Number(opts.riskRewardRatio) >= 1 && pos.stopLoss) {
-      const risk = Math.max(1e-8, Math.abs(pos.entryPrice - pos.stopLoss));
-      pos.takeProfit = side === 'LONG'
+      targetsChanged = true;
+    } else if (opts.riskRewardRatio !== undefined && Number(opts.riskRewardRatio) >= 1 && nextSl) {
+      const risk = Math.max(1e-8, Math.abs(pos.entryPrice - nextSl));
+      nextTp = side === 'LONG'
         ? pos.entryPrice + risk * Number(opts.riskRewardRatio)
         : pos.entryPrice - risk * Number(opts.riskRewardRatio);
+      targetsChanged = true;
+    }
+    if (targetsChanged) {
+      const directionOk = nextSl !== undefined && nextTp !== undefined &&
+        (side === 'LONG'
+          ? nextTp > pos.entryPrice && nextSl < nextTp
+          : nextTp < pos.entryPrice && nextSl > nextTp);
+      const riskDist = nextSl !== undefined ? Math.abs(pos.entryPrice - nextSl) : 0;
+      const rewardDist = nextTp !== undefined ? Math.abs(nextTp - pos.entryPrice) : 0;
+      const minRr = this.state.settings.minRiskRewardRatio ?? 2.0;
+      // A stop already locked at/above entry (LONG) has no residual risk;
+      // otherwise the updated targets must still pay the minimum R:R.
+      const riskLocked = side === 'LONG' ? (nextSl ?? 0) >= pos.entryPrice : (nextSl ?? Infinity) <= pos.entryPrice;
+      if (!directionOk || (!riskLocked && (riskDist <= 0 || rewardDist / riskDist < minRr))) {
+        throw new Error(`Target update rejected: SL/TP must keep >= 1:${minRr} R:R vs entry ${pos.entryPrice}`);
+      }
+      pos.stopLoss = nextSl;
+      pos.takeProfit = nextTp;
       pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
     }
 
@@ -812,11 +831,18 @@ export class PaperTrader {
       this.appendLog('WARN', `Trading paused: blocked ${side} ${symbol}.`);
       return false;
     }
+    if (meta?.idempotencyKey && this.enteredBarKeys.has(meta.idempotencyKey)) {
+      this.appendLog('WARN', `Blocked ${side} ${symbol}: already entered on this signal bar (${meta.idempotencyKey}).`);
+      return false;
+    }
 
-    const rr = Math.max(this.riskManager.getConfig().minRiskRewardRatio, this.state.settings?.riskRewardRatio || 2.5);
-    const sl = stopLoss ?? (side === 'LONG' ? price - 2.0 * atr : price + 2.0 * atr);
-    const stopDistance = Math.max(price * 0.002, Math.abs(price - sl));
-    const tp = takeProfit ?? (side === 'LONG' ? price + stopDistance * rr : price - stopDistance * rr);
+    if (stopLoss === undefined || takeProfit === undefined ||
+        !Number.isFinite(stopLoss) || !Number.isFinite(takeProfit)) {
+      this.appendLog('RISK', `Blocked ${side} ${symbol}: entry signal has no explicit SL/TP (exit signals never open positions).`);
+      return false;
+    }
+    const sl = stopLoss;
+    const tp = takeProfit;
 
     const costRates = resolveSymbolCostRates(symbol, this.state.settings);
     const riskCheck = this.riskManager.evaluateEntry({
@@ -897,6 +923,13 @@ export class PaperTrader {
       return false;
     }
 
+    if (meta?.idempotencyKey) {
+      this.enteredBarKeys.add(meta.idempotencyKey);
+      if (this.enteredBarKeys.size > 500) {
+        const oldest = this.enteredBarKeys.values().next().value;
+        if (oldest) this.enteredBarKeys.delete(oldest);
+      }
+    }
     this.state.cashBalance += execResult.cashDelta;
     this.state.priceBySymbol[symbol] = execResult.position.entryPrice;
     this.state.positions.push(execResult.position);
@@ -1197,15 +1230,15 @@ export class PaperTrader {
             ? Number(payload.stopLoss)
             : (payload.slPercent && Number(payload.slPercent) > 0)
               ? livePrice * (1 - Number(payload.slPercent) / 100)
-              : quantSignal.stopLoss;
-          const slRef = customSl ?? (livePrice - 2 * currentAtr);
+              : (quantSignal.stopLoss ?? (livePrice - 2 * currentAtr));
+          const slRef = customSl;
           const customTp = (payload.takeProfit && Number(payload.takeProfit) > 0)
             ? Number(payload.takeProfit)
             : (payload.tpPercent && Number(payload.tpPercent) > 0)
               ? livePrice * (1 + Number(payload.tpPercent) / 100)
               : (payload.riskRewardRatio && Number(payload.riskRewardRatio) >= 1)
                 ? livePrice + Math.abs(livePrice - slRef) * Number(payload.riskRewardRatio)
-                : quantSignal.takeProfit;
+                : (quantSignal.takeProfit ?? (livePrice + Math.abs(livePrice - slRef) * Math.max(this.state.settings.minRiskRewardRatio ?? 2.0, this.state.settings.riskRewardRatio || 2.2)));
 
           this.openPosition(
             normalizedSymbol,
@@ -1251,12 +1284,12 @@ export class PaperTrader {
         }
       } else {
         this.appendLog('SIGNAL', `${source} Analysis on ${normalizedSymbol} @ ${livePrice.toFixed(2)}: ${quantSignal.type} — ${quantSignal.reason}`);
-        if (!existingPos && quantSignal.type === 'BUY') {
+        if (!existingPos && quantSignal.type === 'BUY' && quantSignal.intent !== 'EXIT' && quantSignal.stopLoss && quantSignal.takeProfit) {
           this.openPosition(normalizedSymbol, 'LONG', livePrice, currentAtr, quantSignal.stopLoss, quantSignal.takeProfit, quantSignal.reason, {
             setupScore: quantSignal.diagnostics?.score,
             regime: quantSignal.diagnostics?.regime
           });
-        } else if (!existingPos && quantSignal.type === 'SELL' && quantSignal.stopLoss) {
+        } else if (!existingPos && quantSignal.type === 'SELL' && quantSignal.intent !== 'EXIT' && quantSignal.stopLoss && quantSignal.takeProfit) {
           this.openPosition(normalizedSymbol, 'SHORT', livePrice, currentAtr, quantSignal.stopLoss, quantSignal.takeProfit, quantSignal.reason, {
             setupScore: quantSignal.diagnostics?.score,
             regime: quantSignal.diagnostics?.regime
@@ -1511,7 +1544,7 @@ export class PaperTrader {
     const latest = candles[candles.length - 1];
     this.state.priceBySymbol[sym] = latest.close;
 
-    const closedCandles = this.state.settings.requireClosedCandle !== false && candles.length > 45
+    const closedCandles = this.state.settings.requireClosedCandle !== false && candles.length > 1
       ? candles.slice(0, -1)
       : candles;
     const closedBar = closedCandles[closedCandles.length - 1];
@@ -1572,10 +1605,21 @@ export class PaperTrader {
       }
     } else if (stratSig.type === 'HOLD' && allowConfluenceAssist && confluence.passed && (confluence.verdict === 'CLEAN' || confluence.confidenceScore >= minScore + 5)) {
       combinedSignal = confluence.signal;
-    } else if (stratSig.type !== 'HOLD' && !confluence.passed) {
-      const reasons = confluence.rejectionReasons.length > 0
-        ? confluence.rejectionReasons
-        : [`[${confluence.verdict} ${confluence.confidenceScore}/100] Below threshold ${minScore}`];
+    } else if (stratSig.type !== 'HOLD' && stratSig.intent === 'EXIT') {
+      combinedSignal = {
+        type: 'HOLD',
+        intent: 'ENTRY',
+        price: latest.close,
+        timestamp: closedBar.timestamp,
+        reason: `Exit-only ${stratSig.type} signal cannot open a position`,
+        diagnostics: stratSig.diagnostics
+      };
+    } else if (stratSig.type !== 'HOLD' && (!confluence.passed || confluence.dominantSide !== stratSig.type)) {
+      const reasons = confluence.passed && confluence.dominantSide !== stratSig.type
+        ? [`Confluence direction ${confluence.dominantSide} conflicts with strategy ${stratSig.type}`]
+        : confluence.rejectionReasons.length > 0
+          ? confluence.rejectionReasons
+          : [`[${confluence.verdict} ${confluence.confidenceScore}/100] Below threshold ${minScore}`];
       this.recordRejection({
         timestamp: Date.now(),
         symbol: sym,

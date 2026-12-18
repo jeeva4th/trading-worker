@@ -6,6 +6,8 @@ import {
   detectFairValueGaps,
   detectSupportResistance
 } from '../intelligence/marketStructure';
+import { validateEntryLevels } from '../engine/entryValidation';
+import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
 
 export class EmaVwapLiquidityStrategy implements Strategy {
   name = 'EMA VWAP Liquidity Reaction Model';
@@ -16,10 +18,11 @@ export class EmaVwapLiquidityStrategy implements Strategy {
   }
 
   analyze(candles: Candle[]): TradeSignal {
-    const evalCandles = this.settings.requireClosedCandle && candles.length > 30
+    const evalCandles = this.settings.requireClosedCandle && candles.length > 1
       ? candles.slice(0, -1)
       : candles;
     const current = evalCandles[evalCandles.length - 1];
+    if (!current) return { type: 'HOLD', intent: 'ENTRY', price: 0, timestamp: 0, reason: 'No candles' };
     const lookback = Math.max(5, this.settings.liquidityLookback);
 
     if (evalCandles.length < lookback + 5) {
@@ -37,7 +40,6 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const atrList = TechnicalIndicators.getATR(evalCandles, 14);
     const rsiList = TechnicalIndicators.getRSI(evalCandles, this.settings.rsiPeriod || 14);
     const vwapList = TechnicalIndicators.getSessionVWAP(evalCandles);
-    const volSma = TechnicalIndicators.getVolumeSMA(evalCandles, 20);
 
     if (fastEma.length < 2 || slowEma.length < 2 || vwapList.length < 2) {
       return {
@@ -50,7 +52,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
 
     const currentFast = fastEma[fastEma.length - 1];
     const currentSlow = slowEma[slowEma.length - 1];
-    const currentMacro = macroEma.length > 0 ? macroEma[macroEma.length - 1] : currentSlow;
+    const currentMacro = macroEma.length > 0 ? macroEma[macroEma.length - 1] : null;
     const currentVwap = vwapList[vwapList.length - 1];
     const currentAtr = atrList.length > 0 ? atrList[atrList.length - 1] : current.close * 0.01;
     const currentRsi = rsiList.length > 0 ? rsiList[rsiList.length - 1] : 50;
@@ -66,7 +68,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const fvgs = detectFairValueGaps(evalCandles, 35);
     const vp = computeVolumeProfile(evalCandles.slice(-60));
     const activeBullFvg = fvgs.find(z => z.type === 'BULLISH' && !z.mitigated && current.low <= z.high * 1.003 && current.close >= z.low * 0.997) || null;
-    const avgVol = volSma.length > 0 ? volSma[volSma.length - 1] : current.volume;
+    const avgVol = TechnicalIndicators.getPriorVolumeAverage(evalCandles, 20);
     const rvol = avgVol > 0 ? current.volume / avgVol : 1;
 
     // 2. Candle anatomy & rejection wick
@@ -103,7 +105,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const vwapBearishBreak = current.close < currentVwap.vwap && prev.close >= vwapList[vwapList.length - 2].vwap;
 
     // 5. EMA Alignment
-    const emaBullishAligned = currentFast >= currentSlow || (current.close > currentFast && current.close >= currentMacro * 0.995);
+    const emaBullishAligned = currentFast > currentSlow && currentMacro !== null && current.close > currentMacro;
 
     // 6. Rejection Wick Confirmation
     const bullishWickConfirmed = lowerWickRatio >= this.settings.minWickRatio || (current.close > current.open && current.close > prev.high);
@@ -119,7 +121,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
       currentRsi <= 68;
 
     // Compute Setup Confluence Score (0-100, uncalibrated heuristic)
-    const notChasing = Math.abs(current.close - currentSlow) <= currentAtr * 2.4;
+    const notChasing = Math.abs(current.close - currentSlow) <= currentAtr * 1.8;
     const minScore = this.settings.minSetupConfidence ?? 65;
     let score = 0;
     if (emaBullishAligned) score += 20;
@@ -133,7 +135,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
 
     // Anchor structural SL/TP to closed-bar structure (SSL/BSL & closed candle ATR) so levels stay static within the bar
     const closedAtr = atrList.length > 1 ? atrList[atrList.length - 2] : currentAtr;
-    const anchorPrice = prev.close;
+    const anchorPrice = current.close;
     const defaultSl = sellSideLiquidity - 0.5 * closedAtr;
     const suggestedStopLoss = (this.settings.slPercent && this.settings.slPercent > 0)
       ? anchorPrice * (1 - this.settings.slPercent / 100)
@@ -142,9 +144,9 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const rr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.5);
     const suggestedTakeProfit = (this.settings.tpPercent && this.settings.tpPercent > 0)
       ? anchorPrice * (1 + this.settings.tpPercent / 100)
-      : Math.max(
+      : Math.min(
           anchorPrice + riskDistance * rr,
-          buySideLiquidity
+          buySideLiquidity > anchorPrice ? buySideLiquidity - 0.1 * closedAtr : anchorPrice + riskDistance * rr
         );
 
     const factorCount = [emaBullishAligned, vwapBullishReaction, bullishLiquiditySweep, bullishWickConfirmed, Boolean(activeBullFvg), structure.bias === 'BULLISH'].filter(Boolean).length;
@@ -156,7 +158,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
        (score >= 75 && currentRsi < 68));
 
     // Symmetrical Bearish / SELL scoring
-    const emaBearishAligned = currentFast <= currentSlow || (current.close < currentFast && current.close <= currentMacro * 1.005);
+    const emaBearishAligned = currentFast < currentSlow && currentMacro !== null && current.close < currentMacro;
     const vwapBearishReaction =
       (current.high >= currentVwap.vwap && current.close <= currentVwap.vwap) ||
       (current.high >= currentVwap.upper && current.close < currentVwap.upper) ||
@@ -186,11 +188,22 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     const shortRiskDist = Math.max(closedAtr * 0.5, Math.abs(shortSl - anchorPrice));
     const shortTp = (this.settings.tpPercent && this.settings.tpPercent > 0)
       ? anchorPrice * (1 - this.settings.tpPercent / 100)
-      : Math.min(anchorPrice - shortRiskDist * rr, sellSideLiquidity);
+      : Math.max(anchorPrice - shortRiskDist * rr, sellSideLiquidity < anchorPrice ? sellSideLiquidity + 0.1 * closedAtr : anchorPrice - shortRiskDist * rr);
 
-    const dominantScore = isSellTrigger ? bearScore : Math.max(score, bearScore);
-    const isGreatEntry = isBuyTrigger || isSellTrigger || dominantScore >= 75;
-    const entryQuality: SetupDiagnostics['entryQuality'] = dominantScore >= 80 || isBuyTrigger || isSellTrigger
+    const costFrac = computeRoundTripCostFrac(resolveSymbolCostRates('BTC/USDT', this.settings));
+    const buyLevelsOk = validateEntryLevels({
+      side: 'BUY', entryPrice: current.close, stopLoss: suggestedStopLoss, takeProfit: suggestedTakeProfit,
+      minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0, roundTripCostFrac: costFrac
+    }).valid;
+    const sellLevelsOk = validateEntryLevels({
+      side: 'SELL', entryPrice: current.close, stopLoss: shortSl, takeProfit: shortTp,
+      minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0, roundTripCostFrac: costFrac
+    }).valid;
+    const finalBuyTrigger = isBuyTrigger && score - bearScore >= 10 && buyLevelsOk;
+    const finalSellTrigger = isSellTrigger && bearScore - score >= 10 && sellLevelsOk;
+    const dominantScore = finalSellTrigger ? bearScore : Math.max(score, bearScore);
+    const isGreatEntry = finalBuyTrigger || finalSellTrigger;
+    const entryQuality: SetupDiagnostics['entryQuality'] = dominantScore >= 80 || finalBuyTrigger || finalSellTrigger
       ? 'A+ ENTRY'
       : dominantScore >= 65
         ? 'HIGH'
@@ -226,22 +239,23 @@ export class EmaVwapLiquidityStrategy implements Strategy {
       vwapReaction: vwapBullishReaction,
       liquiditySwept: bullishLiquiditySweep,
       wickConfirmed: bullishWickConfirmed,
-      rvolConfirmed: avgVol <= 0 || rvol >= 1.15,
+      rvolConfirmed: avgVol > 0 && rvol >= 1.15,
       rvolRatio: Number(rvol.toFixed(2)),
       fvgDetected: Boolean(activeBullFvg),
       fvgZone: activeBullFvg,
       volumeProfile: vp,
       supportLevels: sr.supportLevels,
       resistanceLevels: sr.resistanceLevels,
-      suggestedEntry: Number((isBuyTrigger ? current.close : anchorPrice).toFixed(4)),
+      suggestedEntry: Number(current.close.toFixed(4)),
       suggestedStopLoss: Number(suggestedStopLoss.toFixed(4)),
       suggestedTakeProfit: Number(suggestedTakeProfit.toFixed(4))
     };
 
     // ENTRY TRIGGER: Liquidity Sweep + VWAP Reaction (or high confluence >= 75%) & RSI not exhausted
-    if (isBuyTrigger) {
+    if (finalBuyTrigger) {
       return {
         type: 'BUY',
+        intent: 'ENTRY',
         price: current.close,
         timestamp: current.timestamp,
         reason: `SSL Sweep @ $${sellSideLiquidity.toFixed(2)} + VWAP Reaction ($${currentVwap.vwap.toFixed(2)}) | Confluence ${score}%`,
@@ -252,9 +266,10 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     }
 
     // ENTRY TRIGGER (SHORT): Bearish BSL Sweep + VWAP Rejection or high bearish confluence
-    if (isSellTrigger) {
+    if (finalSellTrigger) {
       return {
         type: 'SELL',
+        intent: 'ENTRY',
         price: current.close,
         timestamp: current.timestamp,
         reason: `BSL Sweep @ $${buySideLiquidity.toFixed(2)} + VWAP Rejection ($${currentVwap.vwap.toFixed(2)}) | Confluence ${bearScore}%`,
@@ -276,6 +291,7 @@ export class EmaVwapLiquidityStrategy implements Strategy {
     ) {
       return {
         type: 'SELL',
+        intent: 'EXIT',
         price: current.close,
         timestamp: current.timestamp,
         reason: bearishLiquiditySweep

@@ -11,6 +11,7 @@ import {
 import { MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
 import { Candle, DEFAULT_STRATEGY_SETTINGS, SetupDiagnostics, StrategySettings, TradeSignal } from '../types';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from './costModel';
+import { validateEntryLevels } from './entryValidation';
 
 export interface MtfContext {
   higherTimeframe: string;
@@ -54,7 +55,7 @@ export class ConfluenceEntryEngine {
     regimeOverride?: MarketRegimeReport | null
   ): ConfluenceEvaluation {
     const cfg = { ...DEFAULT_STRATEGY_SETTINGS, ...settings };
-    const evalCandles = cfg.requireClosedCandle && candles.length > 45
+    const evalCandles = cfg.requireClosedCandle && candles.length > 1
       ? candles.slice(0, -1)
       : candles;
     const current = evalCandles[evalCandles.length - 1];
@@ -62,7 +63,11 @@ export class ConfluenceEntryEngine {
     const regime = regimeOverride || MarketIntelligenceEngine.analyze(evalCandles, symbol, {
       adxPeriod: cfg.adxPeriod,
       macroEmaPeriod: cfg.macroEmaPeriod,
-      minRvol: 0.25
+      minRvol: 0.5,
+      // Anchor session checks to the evaluated bar (historically correct);
+      // live callers may pass a regimeOverride computed against wall-clock.
+      enforceSessionHours: true,
+      sessionTimestampMs: current?.timestamp
     });
 
     const emptyPillars = {
@@ -104,7 +109,6 @@ export class ConfluenceEntryEngine {
     const atrList = TechnicalIndicators.getATR(evalCandles, 14);
     const rsiList = TechnicalIndicators.getRSI(evalCandles, cfg.rsiPeriod);
     const vwapList = TechnicalIndicators.getSessionVWAP(evalCandles);
-    const volSma = TechnicalIndicators.getVolumeSMA(evalCandles, 20);
 
     const fast = fastEma[fastEma.length - 1] ?? current.close;
     const prevFast = fastEma[fastEma.length - 2] ?? fast;
@@ -114,7 +118,7 @@ export class ConfluenceEntryEngine {
     const atr = atrList[atrList.length - 1] ?? current.close * 0.01;
     const rsi = rsiList[rsiList.length - 1] ?? 50;
     const vwap = vwapList[vwapList.length - 1] ?? { vwap: current.close, upper: current.close, lower: current.close, timestamp: current.timestamp };
-    const avgVol = volSma[volSma.length - 1] ?? current.volume;
+    const avgVol = TechnicalIndicators.getPriorVolumeAverage(evalCandles, 20);
     const hasVolFeed = avgVol > 0;
     const rvol = hasVolFeed ? current.volume / avgVol : 1;
 
@@ -143,8 +147,8 @@ export class ConfluenceEntryEngine {
     // 1. Trend & Macro Alignment (25 pts)
     const emaCrossUp = prevFast <= prevSlow && fast > slow;
     const emaCrossDown = prevFast >= prevSlow && fast < slow;
-    const aboveMacro = macro === null || current.close >= macro * 0.997;
-    const belowMacro = macro === null || current.close <= macro * 1.003;
+    const aboveMacro = macro !== null && current.close > macro;
+    const belowMacro = macro !== null && current.close < macro;
     const emaBull = fast > slow && aboveMacro;
     const emaBear = fast < slow && belowMacro;
     const structBull = structure.event === 'BOS_BULL' || structure.event === 'CHOCH_BULL' || structure.bias === 'BULLISH';
@@ -156,12 +160,13 @@ export class ConfluenceEntryEngine {
 
     // 2. Institutional Value: VWAP + Volume Profile (20 pts)
     const vwapDistAtr = Math.abs(current.close - vwap.vwap) / Math.max(1e-8, atr);
-    const vwapBull = current.close >= vwap.vwap && vwapDistAtr <= 1.6;
-    const vwapBear = current.close <= vwap.vwap && vwapDistAtr <= 1.6;
+    const vwapBuffer = atr * 0.05;
+    const vwapBull = current.close > vwap.vwap + vwapBuffer && vwapDistAtr <= 1.25;
+    const vwapBear = current.close < vwap.vwap - vwapBuffer && vwapDistAtr <= 1.25;
     if (vwapBull) bullishFactors.push('Session VWAP Value Support');
     if (vwapBear) bearishFactors.push('Session VWAP Value Resistance');
-    const vpBull = Boolean(vp && current.close >= vp.val && current.close >= vp.poc * 0.998);
-    const vpBear = Boolean(vp && current.close <= vp.vah && current.close <= vp.poc * 1.002);
+    const vpBull = Boolean(vp && vp.totalVolume > 0 && current.close >= vp.val && current.close > vp.poc + vwapBuffer);
+    const vpBear = Boolean(vp && vp.totalVolume > 0 && current.close <= vp.vah && current.close < vp.poc - vwapBuffer);
     if (vpBull) bullishFactors.push('Volume Profile Above VAL/POC');
     if (vpBear) bearishFactors.push('Volume Profile Below VAH/POC');
 
@@ -186,7 +191,7 @@ export class ConfluenceEntryEngine {
     if (candlePat.bias === 'BEARISH') bearishFactors.push(candlePat.pattern.replace('_', ' '));
 
     // 4. Volume Participation (15 pts)
-    const volumeConfirmed = !hasVolFeed || rvol >= 1.0;
+    const volumeConfirmed = hasVolFeed && rvol >= 1.0;
     const volumeAcceptable = !hasVolFeed || rvol >= 0.35;
 
     // 5. Multi-Timeframe & Momentum Confirmation (15 pts)
@@ -206,11 +211,14 @@ export class ConfluenceEntryEngine {
         ((isBuySide ? (nearBullFvg || nearBullOb) : (nearBearFvg || nearBearOb)) ? 7 : 0) +
         ((isBuySide ? nearSupport : nearResistance) ? 4 : 0) +
         ((isBuySide ? candlePat.bias === 'BULLISH' : candlePat.bias === 'BEARISH') ? 3 : 0);
-      const volumeRvol = !hasVolFeed ? 10 : rvol >= 1.15 ? 15 : rvol >= 0.75 ? 12 : rvol >= 0.45 ? 9 : rvol >= 0.35 ? 6 : 0;
-      const rsiHealthy = isBuySide ? (rsi >= 40 && rsi <= 68) : (rsi <= 60 && rsi >= 32);
+      // Volume only confirms the side the bar actually closed toward;
+      // missing volume data earns nothing (it is capped below, not rewarded).
+      const barConfirmsSide = isBuySide ? current.close > current.open : current.close < current.open;
+      const volumeRvol = !hasVolFeed || !barConfirmsSide ? 0
+        : rvol >= 1.15 ? 15 : rvol >= 0.75 ? 12 : rvol >= 0.45 ? 9 : rvol >= 0.35 ? 6 : 0;
+      const rsiHealthy = isBuySide ? (rsi > 50 && rsi <= 68) : (rsi < 50 && rsi >= 32);
       const mtfStrong = mtf ? (isBuySide ? mtf.bias === 'BULLISH' : mtf.bias === 'BEARISH') : false;
-      const mtfNeutral = !mtf || mtf.bias === 'NEUTRAL';
-      const mtfMomentum = (mtfStrong ? 10 : mtfNeutral ? 6 : 0) + (rsiHealthy ? 5 : 0);
+      const mtfMomentum = (mtfStrong ? 10 : 0) + (rsiHealthy ? 5 : 0);
 
       const total = Math.min(100, trendMacro + valueVwap + liquidityStructure + volumeRvol + mtfMomentum);
       return {
@@ -261,35 +269,55 @@ export class ConfluenceEntryEngine {
     const sl = cfg.slPercent && cfg.slPercent > 0
       ? (dominantSide === 'BUY' ? current.close * (1 - cfg.slPercent / 100) : current.close * (1 + cfg.slPercent / 100))
       : rawSl;
-    const riskDist = Math.max(atr * 0.8, Math.abs(current.close - sl));
-    const tp = cfg.tpPercent && cfg.tpPercent > 0
+    const riskDist = Math.abs(current.close - sl);
+    let tp = cfg.tpPercent && cfg.tpPercent > 0
       ? (dominantSide === 'BUY' ? current.close * (1 + cfg.tpPercent / 100) : current.close * (1 - cfg.tpPercent / 100))
       : (dominantSide === 'BUY' ? current.close + riskDist * minRr : current.close - riskDist * minRr);
-
-    const stopDistFrac = current.close > 0 ? riskDist / current.close : 0;
-    if (stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.42) {
-      redFlags.push(`Fee/slippage trap: round-trip cost (${(roundTripCostFrac * 100).toFixed(2)}%) exceeds 42% of stop distance`);
+    // Never target through the nearest opposing liquidity/S-R level: cap the
+    // target before it and let the R:R gate below reject if that is too close.
+    if (!(cfg.tpPercent && cfg.tpPercent > 0)) {
+      if (dominantSide === 'BUY' && nearestResistance > current.close) {
+        tp = Math.min(tp, nearestResistance - atr * 0.1);
+      } else if (dominantSide === 'SELL' && nearestSupport > 0 && nearestSupport < current.close) {
+        tp = Math.max(tp, nearestSupport + atr * 0.1);
+      }
     }
+    const levelCheck = validateEntryLevels({
+      side: dominantSide,
+      entryPrice: current.close,
+      stopLoss: sl,
+      takeProfit: tp,
+      minRiskRewardRatio: cfg.minRiskRewardRatio ?? 2.0,
+      roundTripCostFrac
+    });
+    redFlags.push(...levelCheck.reasons);
 
     // --- QuantOrb-Style Verdict Caps (At best RISKY = 59, prevents auto-entry) ---
     const caps: string[] = [];
     const distFromSlowAtr = Math.abs(current.close - slow) / Math.max(1e-8, atr);
-    if (distFromSlowAtr > 2.2) {
+    if (distFromSlowAtr > 1.8) {
       caps.push(`Anti-chasing cap: extended ${distFromSlowAtr.toFixed(2)}x ATR from EMA${cfg.slowEmaPeriod}`);
     }
     if (!volumeAcceptable && hasVolFeed) {
       caps.push(`Weak volume participation (RVOL ${rvol.toFixed(2)}x < 0.35x)`);
     }
-    if (dominantFactors.length < 2) {
-      caps.push(`Insufficient independent pillars (${dominantFactors.length}/2 minimum required)`);
+    const activePillars = [
+      pillarScores.trendMacro >= 12,
+      pillarScores.valueVwap >= 8,
+      pillarScores.liquidityStructure >= 7,
+      pillarScores.volumeRvol >= 9,
+      pillarScores.mtfMomentum >= 5
+    ].filter(Boolean).length;
+    if (activePillars < 3) {
+      caps.push(`Insufficient independent pillars (${activePillars}/3 minimum required)`);
     }
     if (macro === null) {
       caps.push(`Macro 200-EMA warming up (${evalCandles.length}/${cfg.macroEmaPeriod} bars)`);
     }
     const oppositeScore = dominantSide === 'BUY' ? bearEval.total : bullEval.total;
     const scoreMargin = dominantScore - oppositeScore;
-    if (scoreMargin < 8) {
-      caps.push(`Conflicting directional signals (margin ${scoreMargin} < 8 pts)`);
+    if (scoreMargin < 12) {
+      caps.push(`Conflicting directional signals (margin ${scoreMargin} < 12 pts)`);
     }
 
     if (redFlags.length > 0) {
@@ -362,6 +390,7 @@ export class ConfluenceEntryEngine {
     const signal: TradeSignal = passed
       ? {
           type: dominantSide,
+          intent: 'ENTRY',
           price: current.close,
           timestamp: current.timestamp,
           reason: `[${verdict} ${dominantScore}/100] ${dominantSide} (${dominantFactors.slice(0, 3).join(' + ')})`,
@@ -371,6 +400,7 @@ export class ConfluenceEntryEngine {
         }
       : {
           type: 'HOLD',
+          intent: 'ENTRY',
           price: current.close,
           timestamp: current.timestamp,
           reason: rejectionReasons[0] || `[${verdict} ${dominantScore}/100] HOLD`,

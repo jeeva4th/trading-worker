@@ -68,7 +68,8 @@ export function runStrategyArena(
       settings.initialBalance,
       settings.riskPerTradePercent,
       settings.useTrailingStop,
-      { feeBps: settings.feeBps, slippageBps: settings.slippageBps }
+      { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
+      settings
     );
 
     const result = engine.run(candles, symbol);

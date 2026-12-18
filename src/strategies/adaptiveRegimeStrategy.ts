@@ -13,10 +13,11 @@ export class AdaptiveRegimeStrategy implements Strategy {
   ) {}
 
   analyze(candles: Candle[]): TradeSignal {
-    const evalCandles = this.requireClosedCandle && candles.length > 48
+    const evalCandles = this.requireClosedCandle && candles.length > 1
       ? candles.slice(0, -1)
       : candles;
     const current = evalCandles[evalCandles.length - 1];
+    if (!current) return { type: 'HOLD', intent: 'ENTRY', price: 0, timestamp: 0, reason: 'No candles' };
     const prev = evalCandles[evalCandles.length - 2];
 
     const ema200 = TechnicalIndicators.getEMA(evalCandles, this.trendEmaPeriod);
@@ -58,6 +59,7 @@ export class AdaptiveRegimeStrategy implements Strategy {
       if (isCross || isPullbackBounce) {
         return {
           type: 'BUY',
+          intent: 'ENTRY',
           price: current.close,
           timestamp: current.timestamp,
           reason: `Trend Regime: ADX ${currentAdx.toFixed(1)} > 22 & Above 200 EMA (${currentEma200.toFixed(0)})`,
@@ -66,13 +68,40 @@ export class AdaptiveRegimeStrategy implements Strategy {
         };
       }
 
-      // Exit if trend breaks
+      // Exit if trend breaks (EXIT only — never a short entry)
       if (currentFast < currentSlow && currentRsi < 42) {
         return {
           type: 'SELL',
+          intent: 'EXIT',
           price: current.close,
           timestamp: current.timestamp,
           reason: 'Trend exhaustion: Fast EMA crossed below Slow EMA'
+        };
+      }
+    }
+
+    // REGIME 1B: Strong Bearish Trend (mirror of 1A — shorts get the same quality bar)
+    if (currentAdx > 22 && current.close < currentEma200) {
+      const isCrossDown = prevFast >= prevSlow && currentFast < currentSlow;
+      const isPullbackReject = current.high >= currentSlow && current.close < currentSlow && currentRsi < 55 && currentRsi > 32;
+      if (isCrossDown || isPullbackReject) {
+        return {
+          type: 'SELL',
+          intent: 'ENTRY',
+          price: current.close,
+          timestamp: current.timestamp,
+          reason: `Bear Trend Regime: ADX ${currentAdx.toFixed(1)} > 22 & Below 200 EMA (${currentEma200.toFixed(0)})`,
+          stopLoss: current.close + (2.0 * currentAtr),
+          takeProfit: current.close - (4.0 * currentAtr)
+        };
+      }
+      if (currentFast > currentSlow && currentRsi > 58) {
+        return {
+          type: 'BUY',
+          intent: 'EXIT',
+          price: current.close,
+          timestamp: current.timestamp,
+          reason: 'Bear trend exhaustion: Fast EMA crossed above Slow EMA'
         };
       }
     }
@@ -81,23 +110,36 @@ export class AdaptiveRegimeStrategy implements Strategy {
     if (currentAdx < 18) {
       // Buy deep oversold bounce inside channel
       if (current.close <= currentBand.lower && currentRsi < 32) {
-        return {
-          type: 'BUY',
-          price: current.close,
-          timestamp: current.timestamp,
-          reason: `Range Regime: ADX ${currentAdx.toFixed(1)} < 18, Lower BB bounce & RSI ${currentRsi.toFixed(1)}`,
-          stopLoss: current.close - (1.5 * currentAtr),
-          takeProfit: currentBand.middle
-        };
+        const sl = current.close - (1.5 * currentAtr);
+        // Only enter if the mean-reversion target actually pays >= 1:2.
+        if (currentBand.middle - current.close >= 2 * (current.close - sl)) {
+          return {
+            type: 'BUY',
+            intent: 'ENTRY',
+            price: current.close,
+            timestamp: current.timestamp,
+            reason: `Range Regime: ADX ${currentAdx.toFixed(1)} < 18, Lower BB bounce & RSI ${currentRsi.toFixed(1)}`,
+            stopLoss: sl,
+            takeProfit: currentBand.middle
+          };
+        }
+        return { type: 'HOLD', intent: 'ENTRY', price: current.close, timestamp: current.timestamp, reason: 'Range bounce rejected: target pays < 1:2 R:R' };
       }
 
-      if (current.close >= currentBand.upper || currentRsi > 68) {
-        return {
-          type: 'SELL',
-          price: current.close,
-          timestamp: current.timestamp,
-          reason: `Range Target Hit: Upper BB / RSI Overbought (${currentRsi.toFixed(1)})`
-        };
+      if (current.close >= currentBand.upper && currentRsi > 68) {
+        const sl = current.close + (1.5 * currentAtr);
+        if (current.close - currentBand.middle >= 2 * (sl - current.close)) {
+          return {
+            type: 'SELL',
+            intent: 'ENTRY',
+            price: current.close,
+            timestamp: current.timestamp,
+            reason: `Range Regime: Upper BB rejection & RSI ${currentRsi.toFixed(1)}`,
+            stopLoss: sl,
+            takeProfit: currentBand.middle
+          };
+        }
+        return { type: 'SELL', intent: 'EXIT', price: current.close, timestamp: current.timestamp, reason: `Range Target Hit: Upper BB / RSI Overbought (${currentRsi.toFixed(1)})` };
       }
     }
 

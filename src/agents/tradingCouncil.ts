@@ -1,5 +1,6 @@
 import { MtfContext } from '../engine/confluenceEngine';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
+import { validateEntryLevels } from '../engine/entryValidation';
 import { OpportunityRankingEngine, RankedOpportunity } from '../engine/opportunityRanker';
 import { RiskManager } from '../engine/riskManager';
 import { buildSharedMarketContext, SharedMarketContext } from '../intelligence/marketContext';
@@ -472,7 +473,7 @@ export class MultiAgentTradingCouncil {
 
     // Optimal Structural Stop-Loss & Take-Profit (prefer topOpp if aligned, else structural)
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
-    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.30);
+    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.20);
     const minStopDist = Math.max(atr * 1.6 * ext.adaptiveAdjustments.slAtrBoost, Math.min(atr * 4.5, minCostSafeStopDist));
     const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2);
 
@@ -488,7 +489,7 @@ export class MultiAgentTradingCouncil {
       ? (candidateSide === 'SELL' ? current.close * (1 + this.settings.slPercent / 100) : current.close * (1 - this.settings.slPercent / 100))
       : rawAutoSl;
 
-    const riskDist = Math.max(atr * 0.8, Math.abs(current.close - sl));
+    const riskDist = Math.abs(current.close - sl);
     const tp = (this.settings.tpPercent && this.settings.tpPercent > 0)
       ? (candidateSide === 'SELL' ? current.close * (1 - this.settings.tpPercent / 100) : current.close * (1 + this.settings.tpPercent / 100))
       : (topOpp && topOpp.side === candidateSide)
@@ -515,9 +516,16 @@ export class MultiAgentTradingCouncil {
       vetoReasons.push('Counter-macro SELL blocked above 200 EMA in strong bull trend');
     }
 
-    const stopDistFrac = current.close > 0 ? riskDist / current.close : 0;
-    if (candidateSide !== 'HOLD' && stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.38) {
-      vetoReasons.push(`Cost-to-risk guard (${(roundTripCostFrac * 100).toFixed(2)}% cost > 38% of stop)`);
+    if (candidateSide !== 'HOLD') {
+      const levelCheck = validateEntryLevels({
+        side: candidateSide,
+        entryPrice: current.close,
+        stopLoss: sl,
+        takeProfit: tp,
+        minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0,
+        roundTripCostFrac
+      });
+      vetoReasons.push(...levelCheck.reasons);
     }
 
     let suggestedPositionSize: number | undefined;
@@ -534,7 +542,7 @@ export class MultiAgentTradingCouncil {
         feeBps: this.settings.feeBps,
         slippageBps: this.settings.slippageBps,
         spreadBps: this.settings.spreadBps,
-        now: current.timestamp
+        now: Date.now()
       });
       if (!riskDecision.allowed) {
         vetoReasons.push(...riskDecision.reasons);
@@ -704,7 +712,7 @@ export class MultiAgentTradingCouncil {
       vwapReaction: finalAction === 'BUY' ? vwapBull : vwapBear,
       liquiditySwept: sweeps.bullishReactionConfirmed || sweeps.bearishReactionConfirmed,
       wickConfirmed: sweeps.lowerWickRatio >= this.settings.minWickRatio || sweeps.upperWickRatio >= this.settings.minWickRatio,
-      rvolConfirmed: !hasVolFeed || rvol >= 1.0,
+      rvolConfirmed: hasVolFeed && rvol >= 1.0,
       rvolRatio: Number(rvol.toFixed(2)),
       fvgDetected: Boolean(finalAction === 'BUY' ? activeBullFvg : activeBearFvg),
       fvgZone: finalAction === 'BUY' ? activeBullFvg : activeBearFvg,
@@ -732,6 +740,7 @@ export class MultiAgentTradingCouncil {
     const signal: TradeSignal = directorApproved
       ? {
           type: finalAction,
+          intent: 'ENTRY',
           price: current.close,
           timestamp: current.timestamp,
           reason: summary,

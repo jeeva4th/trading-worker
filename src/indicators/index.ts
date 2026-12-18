@@ -69,7 +69,26 @@ export class TechnicalIndicators {
 
   static getVolumeSMA(candles: Candle[], period: number = 20): number[] {
     const volumes = candles.map(c => c.volume);
-    return EMA.calculate({ period, values: volumes });
+    if (volumes.length < period) return [];
+    const out: number[] = [];
+    let windowSum = volumes.slice(0, period).reduce((a, b) => a + b, 0);
+    out.push(windowSum / period);
+    for (let i = period; i < volumes.length; i++) {
+      windowSum += volumes[i] - volumes[i - period];
+      out.push(windowSum / period);
+    }
+    return out;
+  }
+
+  /**
+   * Mean volume of the `period` bars BEFORE the latest candle. RVOL must
+   * compare the current bar against prior bars only; including the current
+   * bar in its own baseline understates every volume spike.
+   */
+  static getPriorVolumeAverage(candles: Candle[], period: number = 20): number {
+    const prior = candles.slice(-(period + 1), -1);
+    if (prior.length === 0) return 0;
+    return prior.reduce((sum, c) => sum + Math.max(0, c.volume || 0), 0) / prior.length;
   }
 
   /**

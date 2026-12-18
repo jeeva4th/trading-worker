@@ -23,9 +23,11 @@ export function resolveSymbolCostRates(
   symbol: string,
   settings?: Partial<Pick<StrategySettings, 'feeBps' | 'slippageBps' | 'spreadBps'>>
 ): { feeBps: number; slippageBps: number; spreadBps: number } {
-  const rawFee = settings?.feeBps ?? DEFAULT_COST_MODEL.feeBps;
-  const rawSlip = settings?.slippageBps ?? DEFAULT_COST_MODEL.slippageBps;
-  const rawSpread = settings?.spreadBps ?? DEFAULT_COST_MODEL.spreadBps;
+  const floorRate = (v: number | undefined, d: number) =>
+    Number.isFinite(v) ? Math.max(0, v as number) : d;
+  const rawFee = floorRate(settings?.feeBps, DEFAULT_COST_MODEL.feeBps);
+  const rawSlip = floorRate(settings?.slippageBps, DEFAULT_COST_MODEL.slippageBps);
+  const rawSpread = floorRate(settings?.spreadBps, DEFAULT_COST_MODEL.spreadBps);
   const upper = (symbol || '').trim().toUpperCase();
 
   if (isIndianMarketSymbol(symbol)) {
@@ -54,9 +56,9 @@ export function computeRoundTripCostFrac(rates: {
   slippageBps?: number;
   spreadBps?: number;
 }): number {
-  const feeBps = rates.feeBps ?? DEFAULT_COST_MODEL.feeBps;
-  const slippageBps = rates.slippageBps ?? DEFAULT_COST_MODEL.slippageBps;
-  const spreadBps = rates.spreadBps ?? DEFAULT_COST_MODEL.spreadBps;
+  const feeBps = Math.max(0, Number.isFinite(rates.feeBps) ? rates.feeBps! : DEFAULT_COST_MODEL.feeBps);
+  const slippageBps = Math.max(0, Number.isFinite(rates.slippageBps) ? rates.slippageBps! : DEFAULT_COST_MODEL.slippageBps);
+  const spreadBps = Math.max(0, Number.isFinite(rates.spreadBps) ? rates.spreadBps! : DEFAULT_COST_MODEL.spreadBps);
   return (feeBps * 2 + slippageBps * 2 + spreadBps) / 10000;
 }
 

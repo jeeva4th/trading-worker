@@ -1,5 +1,5 @@
 @echo off
-cd /d C:\Users\Jeeva\trading-worker
+cd /d %~dp0
 echo Starting AetherQuant Device Database Sync (PC <-> Render)...
 :loop
 node dist/db/syncClient.js

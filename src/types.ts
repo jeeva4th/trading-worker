@@ -168,6 +168,12 @@ export interface SetupDiagnostics {
 
 export interface TradeSignal {
   type: SignalType;
+  /**
+   * ENTRY signals may open a position and must carry stopLoss+takeProfit.
+   * EXIT signals only close/reduce an existing position and must never be
+   * treated as an opposite-side entry. Undefined = legacy ENTRY.
+   */
+  intent?: 'ENTRY' | 'EXIT';
   price: number;
   timestamp: number;
   reason: string;
@@ -230,6 +236,7 @@ export interface TradeRecord {
   initialRisk?: number;
   rMultiple?: number;
   partialExit?: boolean;
+  positionId?: string;
   maePercent?: number;
   mfePercent?: number;
 }
@@ -280,6 +287,9 @@ export interface RiskStateSnapshot {
   cooldownUntil: number | null;
   dailyProfitTargetHit: boolean;
   dailyLossLimitHit: boolean;
+  weekKey?: string;
+  weeklyStartEquity?: number;
+  weeklyLossLimitHit?: boolean;
   emergencyShutdown: boolean;
   killSwitchReason: string | null;
   portfolioHeatPercent: number;

@@ -4,6 +4,8 @@ import { EmaVwapLiquidityStrategy } from './emaVwapLiquidityStrategy';
 import { AdaptiveRegimeStrategy } from './adaptiveRegimeStrategy';
 import { TrendFollowingStrategy } from './trendFollowing';
 import { MeanReversionStrategy } from './meanReversion';
+import { validateEntryLevels } from '../engine/entryValidation';
+import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
 
 /**
  * Multi-Model Quant Ensemble:
@@ -33,10 +35,13 @@ export class QuantEnsembleStrategy implements Strategy {
   }
 
   analyze(candles: Candle[]): TradeSignal {
-    const evalCandles = this.settings.requireClosedCandle && candles.length > 45
+    const evalCandles = this.settings.requireClosedCandle && candles.length > 1
       ? candles.slice(0, -1)
       : candles;
     const current = evalCandles[evalCandles.length - 1];
+    if (!current) {
+      return { type: 'HOLD', intent: 'ENTRY', price: 0, timestamp: 0, reason: 'No candles' };
+    }
     if (evalCandles.length < 40) {
       return {
         type: 'HOLD',
@@ -46,25 +51,25 @@ export class QuantEnsembleStrategy implements Strategy {
       };
     }
 
-    const liqSig = this.liquidityModel.analyze(evalCandles);
-    const adpSig = this.adaptiveModel.analyze(evalCandles);
-    const trdSig = this.trendModel.analyze(evalCandles);
-    const revSig = this.reversionModel.analyze(evalCandles);
+    const liqSig = this.liquidityModel.analyze(candles);
+    const adpSig = this.adaptiveModel.analyze(candles);
+    const trdSig = this.trendModel.analyze(candles);
+    const revSig = this.reversionModel.analyze(candles);
 
     const atrList = TechnicalIndicators.getATR(evalCandles, 14);
     const adxList = TechnicalIndicators.getADX(evalCandles, 14);
-    const volSma = TechnicalIndicators.getVolumeSMA(evalCandles, 20);
     const macroEma = TechnicalIndicators.getEMA(evalCandles, this.settings.macroEmaPeriod);
 
     const currentAtr = atrList.length > 0 ? atrList[atrList.length - 1] : current.close * 0.015;
     const currentAdx = adxList.length > 0 ? adxList[adxList.length - 1].adx : 20;
-    const avgVol = volSma.length > 0 ? volSma[volSma.length - 1] : current.volume;
+    const avgVol = TechnicalIndicators.getPriorVolumeAverage(evalCandles, 20);
     const hasVolFeed = avgVol > 0;
     const rvol = hasVolFeed ? current.volume / avgVol : 1;
     const rvolOk = !hasVolFeed || rvol >= 0.85;
     const rvolConfirmed = !hasVolFeed || rvol >= 1.25;
     const currentMacro = macroEma.length > 0 ? macroEma[macroEma.length - 1] : null;
-    const aboveMacro = currentMacro === null || current.close >= currentMacro * 0.992;
+    const aboveMacro = currentMacro !== null && current.close > currentMacro;
+    const belowMacro = currentMacro !== null && current.close < currentMacro;
 
     // Weighted vote across engines
     const weights = {
@@ -74,25 +79,21 @@ export class QuantEnsembleStrategy implements Strategy {
       reversion: 0.15
     };
 
+    const isEntry = (sig: TradeSignal, target: 'BUY' | 'SELL') =>
+      sig.type === target && sig.intent !== 'EXIT';
     const scoreSide = (target: 'BUY' | 'SELL') =>
-      (liqSig.type === target ? weights.liquidity : 0) +
-      (adpSig.type === target ? weights.adaptive : 0) +
-      (trdSig.type === target ? weights.trend : 0) +
-      (revSig.type === target ? weights.reversion : 0);
+      (isEntry(liqSig, target) ? weights.liquidity : 0) +
+      (isEntry(adpSig, target) ? weights.adaptive : 0) +
+      (isEntry(trdSig, target) ? weights.trend : 0) +
+      (isEntry(revSig, target) ? weights.reversion : 0);
 
     const buyVote = scoreSide('BUY');
     const sellVote = scoreSide('SELL');
 
     const baseScore = liqSig.diagnostics?.score ?? 50;
-    const ensembleScore = Math.min(
-      100,
-      Math.round(
-        baseScore * 0.65 +
-        buyVote * 35 +
-        (rvolConfirmed ? 10 : 0) +
-        (aboveMacro ? 5 : -10)
-      )
-    );
+    const buyScore = Math.min(100, Math.round(baseScore * 0.65 + buyVote * 35 + (rvolConfirmed ? 10 : 0) + (aboveMacro ? 5 : -10)));
+    const sellScore = Math.min(100, Math.round(baseScore * 0.65 + sellVote * 35 + (rvolConfirmed ? 10 : 0) + (belowMacro ? 5 : -10)));
+    const ensembleScore = sellVote > buyVote ? sellScore : buyScore;
 
     const stopLoss = (this.settings.slPercent && this.settings.slPercent > 0)
       ? current.close * (1 - this.settings.slPercent / 100)
@@ -110,7 +111,7 @@ export class QuantEnsembleStrategy implements Strategy {
           rvolConfirmed,
           rvolRatio: Number(rvol.toFixed(2)),
           entryQuality: ensembleScore >= 80 ? 'A+ ENTRY' : ensembleScore >= 65 ? 'HIGH' : ensembleScore >= 45 ? 'WATCH' : 'WAIT',
-          isGreatEntry: ensembleScore >= 75 && buyVote >= 0.4,
+          isGreatEntry: ensembleScore >= 75 && Math.max(buyVote, sellVote) >= 0.4,
           suggestedStopLoss: Number(stopLoss.toFixed(4)),
           suggestedTakeProfit: Number(takeProfit.toFixed(4))
         }
@@ -120,11 +121,19 @@ export class QuantEnsembleStrategy implements Strategy {
     const inChopZone = currentAdx >= 18 && currentAdx <= 22;
 
     // Consensus BUY: requires >= 0.40 vote OR strong liquidity+RVOL confluence above macro trend, and healthy volume
+    const slowEma = TechnicalIndicators.getEMA(evalCandles, this.settings.slowEmaPeriod);
+    const slowVal = slowEma.length > 0 ? slowEma[slowEma.length - 1] : current.close;
+    const notChasing = Math.abs(current.close - slowVal) <= currentAtr * 1.8;
+    const costFrac = computeRoundTripCostFrac(resolveSymbolCostRates('BTC/USDT', this.settings));
+    const buyLevels = validateEntryLevels({
+      side: 'BUY', entryPrice: current.close, stopLoss, takeProfit,
+      minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0, roundTripCostFrac: costFrac
+    });
     const strongBuy =
-      rvolOk &&
+      rvolOk && notChasing && buyLevels.valid && buyVote - sellVote >= 0.15 &&
       ((buyVote >= 0.40 && aboveMacro && (!inChopZone || rvolConfirmed)) ||
-      (buyVote >= 0.30 && ensembleScore >= 70 && aboveMacro && !inChopZone) ||
-      (liqSig.type === 'BUY' && rvolConfirmed && aboveMacro && ensembleScore >= 70));
+      (buyVote >= 0.30 && buyScore >= 70 && aboveMacro && !inChopZone) ||
+      (isEntry(liqSig, 'BUY') && rvolConfirmed && aboveMacro && buyScore >= 70));
 
     if (strongBuy) {
       const voters = [
@@ -136,22 +145,43 @@ export class QuantEnsembleStrategy implements Strategy {
 
       return {
         type: 'BUY',
+        intent: 'ENTRY',
         price: current.close,
         timestamp: current.timestamp,
-        reason: `Ensemble BUY [${voters.join('+')}] | Score ${ensembleScore}% | RVOL ${rvol.toFixed(2)}x | ADX ${currentAdx.toFixed(1)}`,
+        reason: `Ensemble BUY [${voters.join('+')}] | Score ${buyScore}% | RVOL ${rvol.toFixed(2)}x | ADX ${currentAdx.toFixed(1)}`,
         stopLoss,
         takeProfit,
         diagnostics
       };
     }
 
-    if (sellVote >= 0.45 || (liqSig.type === 'SELL' && sellVote >= 0.4)) {
+    const shortStop = (this.settings.slPercent && this.settings.slPercent > 0)
+      ? current.close * (1 + this.settings.slPercent / 100)
+      : ((isEntry(liqSig, 'SELL') ? liqSig.stopLoss : undefined) ?? (isEntry(adpSig, 'SELL') ? adpSig.stopLoss : undefined) ?? (current.close + 2.0 * currentAtr));
+    const shortRiskDist = Math.abs(shortStop - current.close);
+    const shortTp = (this.settings.tpPercent && this.settings.tpPercent > 0)
+      ? current.close * (1 - this.settings.tpPercent / 100)
+      : ((isEntry(liqSig, 'SELL') ? liqSig.takeProfit : undefined) ?? (current.close - shortRiskDist * Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2)));
+    const sellLevels = validateEntryLevels({
+      side: 'SELL', entryPrice: current.close, stopLoss: shortStop, takeProfit: shortTp,
+      minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0, roundTripCostFrac: costFrac
+    });
+    const strongSell =
+      rvolOk && notChasing && sellLevels.valid && sellVote - buyVote >= 0.15 && belowMacro &&
+      ((sellVote >= 0.45 && (!inChopZone || rvolConfirmed)) ||
+       (isEntry(liqSig, 'SELL') && sellVote >= 0.4 && sellScore >= 70));
+    if (strongSell) {
       return {
         type: 'SELL',
+        intent: 'ENTRY',
         price: current.close,
         timestamp: current.timestamp,
-        reason: `Ensemble SELL (${Math.round(sellVote * 100)}% bearish consensus) | ADX ${currentAdx.toFixed(1)}`,
-        diagnostics
+        reason: `Ensemble SELL (${Math.round(sellVote * 100)}% bearish consensus) | Score ${sellScore}% | RVOL ${rvol.toFixed(2)}x | ADX ${currentAdx.toFixed(1)}`,
+        stopLoss: shortStop,
+        takeProfit: shortTp,
+        diagnostics: diagnostics
+          ? { ...diagnostics, score: sellScore, suggestedStopLoss: Number(shortStop.toFixed(4)), suggestedTakeProfit: Number(shortTp.toFixed(4)) }
+          : undefined
       };
     }
 

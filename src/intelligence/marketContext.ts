@@ -64,7 +64,7 @@ export function buildSharedMarketContext(
   enforceSessionHours = false
 ): SharedMarketContext | null {
   const cfg = { ...DEFAULT_STRATEGY_SETTINGS, ...settings };
-  const evalCandles = cfg.requireClosedCandle !== false && candles.length > 48
+  const evalCandles = cfg.requireClosedCandle !== false && candles.length > 1
     ? candles.slice(0, -1)
     : candles;
 
@@ -81,7 +81,6 @@ export function buildSharedMarketContext(
   const rsiList = TechnicalIndicators.getRSI(evalCandles, cfg.rsiPeriod || 14);
   const macdList = TechnicalIndicators.getMACD(evalCandles, 12, 26, 9);
   const atrList = TechnicalIndicators.getATR(evalCandles, 14);
-  const volSmaList = TechnicalIndicators.getVolumeSMA(evalCandles, 20);
 
   const ema9 = ema9List[ema9List.length - 1] ?? current.close;
   const prevEma9 = ema9List[ema9List.length - 2] ?? ema9;
@@ -97,14 +96,14 @@ export function buildSharedMarketContext(
   const macd = macdList.length > 0 ? macdList[macdList.length - 1] : null;
   const prevMacd = macdList.length > 1 ? macdList[macdList.length - 2] : null;
   const atr = atrList[atrList.length - 1] ?? current.close * 0.015;
-  const avgVol = volSmaList[volSmaList.length - 1] ?? current.volume;
+  const avgVol = TechnicalIndicators.getPriorVolumeAverage(evalCandles, 20);
   const hasVolFeed = avgVol > 0;
   const rvol = hasVolFeed ? current.volume / avgVol : 1;
 
   const regime = MarketIntelligenceEngine.analyze(evalCandles, symbol, {
     adxPeriod: cfg.adxPeriod,
     macroEmaPeriod: cfg.macroEmaPeriod,
-    minRvol: 0.25,
+    minRvol: 0.5,
     enforceSessionHours,
     newsSnapshot
   });
@@ -115,14 +114,12 @@ export function buildSharedMarketContext(
   const fvgs = detectFairValueGaps(evalCandles, 40);
   const unmitigatedBull = fvgs.filter(z => z.type === 'BULLISH' && !z.mitigated);
   const unmitigatedBear = fvgs.filter(z => z.type === 'BEARISH' && !z.mitigated);
+  // Only a zone price is actually interacting with counts; a stale
+  // unmitigated zone far away is not confluence.
   const activeBullFvg =
-    unmitigatedBull.find(z => current.low <= z.high * 1.003 && current.close >= z.low * 0.997) ||
-    unmitigatedBull[unmitigatedBull.length - 1] ||
-    null;
+    unmitigatedBull.find(z => current.low <= z.high * 1.003 && current.close >= z.low * 0.997) || null;
   const activeBearFvg =
-    unmitigatedBear.find(z => current.high >= z.low * 0.997 && current.close <= z.high * 1.003) ||
-    unmitigatedBear[unmitigatedBear.length - 1] ||
-    null;
+    unmitigatedBear.find(z => current.high >= z.low * 0.997 && current.close <= z.high * 1.003) || null;
   const volumeProfile = computeVolumeProfile(evalCandles.slice(-60));
   const orderBlocks = detectOrderBlocks(evalCandles, 40);
   const candlestick = detectCandlestickPattern(evalCandles);

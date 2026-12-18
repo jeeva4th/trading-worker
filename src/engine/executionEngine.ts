@@ -109,9 +109,14 @@ export class ExecutionEngine {
       return { executed: false, order, cashDelta: 0 };
     }
 
-    if (!(req.rawPrice > 0) || !(req.quantity > 0) || !Number.isFinite(req.rawPrice) || !Number.isFinite(req.quantity)) {
+    const levelsValid = Number.isFinite(req.stopLoss) && Number.isFinite(req.takeProfit) &&
+      (req.side === 'LONG'
+        ? req.stopLoss < req.rawPrice && req.takeProfit > req.rawPrice
+        : req.stopLoss > req.rawPrice && req.takeProfit < req.rawPrice);
+    if (!(req.rawPrice > 0) || !(req.quantity > 0) || !Number.isFinite(req.rawPrice) ||
+        !Number.isFinite(req.quantity) || !Number.isFinite(req.availableCash) || !levelsValid) {
       order.status = 'REJECTED';
-      order.rejectionReason = 'Invalid price or quantity';
+      order.rejectionReason = !levelsValid ? 'Invalid SL/TP placement for side' : 'Invalid price, quantity or cash';
       order.updatedAt = Date.now();
       return { executed: false, order, cashDelta: 0 };
     }
@@ -214,7 +219,7 @@ export class ExecutionEngine {
     const closeQty = isPartial ? pos.amount * ratio : pos.amount;
     const side = pos.side || 'LONG';
     const action: OrderRecord['action'] = isPartial ? 'PARTIAL_CLOSE' : 'CLOSE';
-    const idempotencyKey = req.idempotencyKey || `${pos.symbol}:${action}:${Math.floor(now / 5000)}`;
+    const idempotencyKey = req.idempotencyKey || `${pos.id || pos.symbol}:${action}:${ratio}:${Math.floor(now / 5000)}`;
 
     const order: OrderRecord = {
       id: this.nextId('ord', now),
@@ -240,7 +245,7 @@ export class ExecutionEngine {
       return { executed: false, order, remainingPosition: pos, cashDelta: 0 };
     }
 
-    if (!(req.rawExitPrice > 0) || !(closeQty > 0)) {
+    if (!(req.rawExitPrice > 0) || !Number.isFinite(req.rawExitPrice) || !(closeQty > 0)) {
       order.status = 'REJECTED';
       order.rejectionReason = 'Invalid exit price or quantity';
       return { executed: false, order, remainingPosition: pos, cashDelta: 0 };
@@ -316,6 +321,7 @@ export class ExecutionEngine {
       initialRisk,
       rMultiple: Number(rMultiple.toFixed(2)),
       partialExit: isPartial,
+      positionId: pos.id,
       maePercent: Number(maePercent.toFixed(2)),
       mfePercent: Number(mfePercent.toFixed(2))
     };
@@ -361,9 +367,9 @@ export class ExecutionEngine {
     const initRisk = pos.initialRisk || Math.max(atr * 1.5, Math.abs(pos.entryPrice - (pos.stopLoss || pos.entryPrice - 2 * atr)));
     const useTrailing = settings.useTrailingStop !== false && !pos.manualTargetsLocked;
     const partialEnabled = settings.partialTpEnabled !== false;
-    const partialTpR = Math.max(1.0, settings.partialTpR ?? 1.5);
-    const partialRatio = Math.min(0.8, Math.max(0.2, settings.partialTpRatio ?? 0.5));
-    const breakEvenR = Math.max(0.5, settings.breakEvenR ?? 1.0);
+    const partialTpR = Math.max(1.4, settings.partialTpR ?? 1.6);
+    const partialRatio = Math.min(0.5, Math.max(0.2, settings.partialTpRatio ?? 0.4));
+    const breakEvenR = Math.max(1.0, settings.breakEvenR ?? 1.2);
     const atrMult = settings.trailingStopAtrMult || 1.8;
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(pos.symbol, settings));
     const roundTripCostPerUnit = pos.entryPrice * roundTripCostFrac;
@@ -435,9 +441,19 @@ export class ExecutionEngine {
         }
       }
 
-      // 5. Net-profit-aware reversal exit (only after covering round-trip fees+slippage+spread AND >= 0.75R net)
+      // 4b. A stop raised on this bar must survive this bar (conservative path)
+      if (updatedStopLoss !== undefined && updatedStopLoss !== pos.stopLoss && bar.low <= updatedStopLoss) {
+        return {
+          action: 'CLOSE',
+          exitReason: `Trailing/BE Stop Hit (${updatedStopLoss.toFixed(2)})`,
+          exitPrice: updatedStopLoss,
+          updatedStopLoss
+        };
+      }
+
+      // 5. Net-profit-aware reversal exit (>= 1.25R net; earlier locks choked winners)
       const netMovePerUnit = (bar.close - pos.entryPrice) - roundTripCostPerUnit;
-      if (signal.type === 'SELL' && netMovePerUnit >= Math.max(initRisk * 0.75, roundTripCostPerUnit * 2.5)) {
+      if (signal.type === 'SELL' && netMovePerUnit >= Math.max(initRisk * 1.25, roundTripCostPerUnit * 2.5)) {
         return {
           action: 'CLOSE',
           exitReason: `Profit Lock Reversal: ${signal.reason}`,
@@ -508,9 +524,18 @@ export class ExecutionEngine {
         }
       }
 
+      if (updatedStopLoss !== undefined && updatedStopLoss !== pos.stopLoss && bar.high >= updatedStopLoss) {
+        return {
+          action: 'CLOSE',
+          exitReason: `Trailing/BE Stop Hit (${updatedStopLoss.toFixed(2)})`,
+          exitPrice: updatedStopLoss,
+          updatedStopLoss
+        };
+      }
+
       // 5. Net-profit-aware reversal exit
       const netMovePerUnit = (pos.entryPrice - bar.close) - roundTripCostPerUnit;
-      if (signal.type === 'BUY' && netMovePerUnit >= Math.max(initRisk * 0.75, roundTripCostPerUnit * 2.5)) {
+      if (signal.type === 'BUY' && netMovePerUnit >= Math.max(initRisk * 1.25, roundTripCostPerUnit * 2.5)) {
         return {
           action: 'CLOSE',
           exitReason: `Profit Lock Reversal: ${signal.reason}`,

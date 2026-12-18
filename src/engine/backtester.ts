@@ -12,7 +12,7 @@ import {
 import { TechnicalIndicators } from '../indicators';
 import { detectMarketSession } from '../intelligence/marketRegime';
 import { createStrategy } from '../strategies';
-import { CostModelConfig } from './costModel';
+import { CostModelConfig, resolveSymbolCostRates } from './costModel';
 import { ExecutionEngine } from './executionEngine';
 import { RiskManager } from './riskManager';
 
@@ -114,7 +114,7 @@ export class BacktestEngine {
 
     for (let i = warmUp; i < candles.length; i++) {
       // Strictly non-lookahead: slice contains only bars <= i
-      const startIdx = Math.max(0, i - 229);
+      const startIdx = Math.max(0, i - 399);
       const slice = candles.slice(startIdx, i + 1);
       const currentCandle = candles[i];
       const atrIdx = i - atrPeriod;
@@ -159,9 +159,12 @@ export class BacktestEngine {
             totalFeesPaid += closeRes.order.feePaid;
             totalSlippageCost += closeRes.order.slippageCost;
             trades.push(closeRes.trade);
+            const priorPartialPnl = position.partialRealizedPnl || 0;
             position = closeRes.remainingPosition;
             if (!position) {
-              riskManager.recordTradeClosed(closeRes.trade.pnl, cashBalance, currentCandle.timestamp);
+              // Consecutive-loss/daily-PnL accounting uses the whole trade,
+              // including any earlier partial-TP tranche.
+              riskManager.recordTradeClosed(priorPartialPnl + closeRes.trade.pnl, cashBalance, currentCandle.timestamp);
             }
           }
         }
@@ -170,24 +173,29 @@ export class BacktestEngine {
       // 2. Evaluate New Entry on next-bar/current-bar close without look-ahead
       const openPositions = position ? [position] : [];
       const currentEquityBeforeEntry = this.computeEquity(cashBalance, position, currentCandle.close);
-      if (!position && (signal.type === 'BUY' || (signal.type === 'SELL' && signal.stopLoss))) {
+      // Symmetric entry rule: ENTRY intent + explicit SL/TP on both sides.
+      // EXIT signals and level-less signals never open a backtest position,
+      // and no SL/TP is invented for either side.
+      if (!position && signal.intent !== 'EXIT' &&
+          (signal.type === 'BUY' || signal.type === 'SELL') &&
+          signal.stopLoss !== undefined && signal.takeProfit !== undefined) {
         const entrySide: 'LONG' | 'SHORT' = signal.type === 'BUY' ? 'LONG' : 'SHORT';
-        const sl = signal.stopLoss ?? (entrySide === 'LONG' ? signal.price - 2 * currentAtr : signal.price + 2 * currentAtr);
-        const rr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.5);
-        const stopDist = Math.max(currentAtr * 0.5, Math.abs(signal.price - sl));
-        const tp = signal.takeProfit ?? (entrySide === 'LONG' ? signal.price + stopDist * rr : signal.price - stopDist * rr);
+        const sl = signal.stopLoss;
+        const tp = signal.takeProfit;
+        // Fill at this bar's close, not the signal bar's close: with
+        // requireClosedCandle the signal is computed on bar i-1, so booking
+        // signal.price at bar i would be a stale, favourable fill.
+        const entryPrice = currentCandle.close;
 
         const riskCheck = riskManager.evaluateEntry({
           symbol,
           side: entrySide,
-          entryPrice: signal.price,
+          entryPrice,
           stopLoss: sl,
           takeProfit: tp,
           currentEquity: currentEquityBeforeEntry,
           openPositions,
-          feeBps: this.settings.feeBps,
-          slippageBps: this.settings.slippageBps,
-          spreadBps: this.settings.spreadBps,
+          ...resolveSymbolCostRates(symbol, this.settings),
           now: currentCandle.timestamp
         });
 
@@ -195,7 +203,7 @@ export class BacktestEngine {
           const sizing = riskManager.calculatePositionSize({
             equity: currentEquityBeforeEntry,
             availableCash: cashBalance,
-            entryPrice: signal.price,
+            entryPrice,
             stopLoss: sl,
             openPositions,
             feeBps: this.settings.feeBps,
@@ -208,7 +216,7 @@ export class BacktestEngine {
               {
                 symbol,
                 side: entrySide,
-                rawPrice: signal.price,
+                rawPrice: entryPrice,
                 quantity: sizing.quantity,
                 availableCash: cashBalance,
                 atr: currentAtr,

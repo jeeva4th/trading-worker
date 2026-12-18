@@ -6,6 +6,8 @@ import {
   detectFairValueGaps,
   detectSupportResistance
 } from '../intelligence/marketStructure';
+import { validateEntryLevels } from '../engine/entryValidation';
+import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
 
 /**
  * Alpha Quant Pro Strategy:
@@ -25,10 +27,11 @@ export class AlphaQuantStrategy implements Strategy {
 
   analyze(candles: Candle[]): TradeSignal {
     // Evaluate on closed candle when requireClosedCandle is enabled and enough bars exist
-    const evalCandles = this.settings.requireClosedCandle && candles.length > 48
+    const evalCandles = this.settings.requireClosedCandle && candles.length > 1
       ? candles.slice(0, -1)
       : candles;
     const current = evalCandles[evalCandles.length - 1];
+    if (!current) return { type: 'HOLD', intent: 'ENTRY', price: 0, timestamp: 0, reason: 'No candles' };
     const prev = evalCandles[evalCandles.length - 2];
     const lookback = Math.max(10, this.settings.liquidityLookback || 20);
 
@@ -50,7 +53,6 @@ export class AlphaQuantStrategy implements Strategy {
     const macdList = TechnicalIndicators.getMACD(evalCandles, 12, 26, 9);
     const bbList = TechnicalIndicators.getBollingerBands(evalCandles, this.settings.bbPeriod || 20, this.settings.bbStdDev || 2);
     const vwapList = TechnicalIndicators.getSessionVWAP(evalCandles);
-    const volSma = TechnicalIndicators.getVolumeSMA(evalCandles, 20);
     const stList = TechnicalIndicators.getSupertrend(
       evalCandles,
       this.settings.supertrendPeriod || 10,
@@ -72,7 +74,7 @@ export class AlphaQuantStrategy implements Strategy {
     const slow = emaSlow[emaSlow.length - 1];
     const prevSlow = emaSlow[emaSlow.length - 2];
     const midTrend = ema50.length > 0 ? ema50[ema50.length - 1] : slow;
-    const macro = emaMacro.length > 0 ? emaMacro[emaMacro.length - 1] : midTrend;
+    const macro = emaMacro.length > 0 ? emaMacro[emaMacro.length - 1] : null;
     const atr = atrList[atrList.length - 1];
     const closedAtr = atrList[atrList.length - 2] || atr;
     const rsi = rsiList[rsiList.length - 1];
@@ -84,7 +86,7 @@ export class AlphaQuantStrategy implements Strategy {
     const vwap = vwapList.length > 0 ? vwapList[vwapList.length - 1] : { vwap: current.close, upper: current.close, lower: current.close };
     const st = stList[stList.length - 1];
     const prevSt = stList[stList.length - 2];
-    const avgVol = volSma.length > 0 ? volSma[volSma.length - 1] : current.volume;
+    const avgVol = TechnicalIndicators.getPriorVolumeAverage(evalCandles, 20);
     const rvol = avgVol > 0 ? current.volume / avgVol : 1;
 
     const poolWindow = evalCandles.slice(-(lookback + 1), -1);
@@ -113,8 +115,8 @@ export class AlphaQuantStrategy implements Strategy {
     const macdBullish = Boolean(macd && prevMacd && (macd.histogram ?? 0) > (prevMacd.histogram ?? 0));
     const macdBearish = Boolean(macd && prevMacd && (macd.histogram ?? 0) < (prevMacd.histogram ?? 0));
 
-    const aboveMacro = current.close >= macro * 0.996 && midTrend >= macro * 0.99;
-    const belowMacro = current.close <= macro * 1.004 && midTrend <= macro * 1.01;
+    const aboveMacro = macro !== null && current.close > macro && midTrend > macro;
+    const belowMacro = macro !== null && current.close < macro && midTrend < macro;
     const hasVolFeed = avgVol > 0;
     const rvolOk = !hasVolFeed || rvol >= 0.65;
     const rvolStrong = !hasVolFeed || rvol >= 1.1;
@@ -185,20 +187,29 @@ export class AlphaQuantStrategy implements Strategy {
     );
 
     // Anti-chasing guard & 5-pillar calibrated score (0-100)
-    const notChasing = Math.abs(current.close - slow) <= atr * 2.2;
+    const notChasing = Math.abs(current.close - slow) <= atr * 1.8;
     const minScore = this.settings.minSetupConfidence ?? 65;
 
-    let score = 0;
-    if (st.trend === 'UP' && fast > slow) score += 20;
-    else if (st.trend === 'DOWN' && fast < slow) score += 20;
-    if (aboveMacro || belowMacro) score += 15;
-    if (bullishSweep || bearishSweep) score += 20;
-    if (rvol >= 1.15) score += 15;
-    else if (rvolOk) score += 8;
-    if (macdBullish || macdBearish) score += 10;
-    if ((st.trend === 'UP' && current.close > vwap.vwap) || (st.trend === 'DOWN' && current.close < vwap.vwap)) score += 10;
-    if ((st.trend === 'UP' && (bullFvg || structure.bias === 'BULLISH')) || (st.trend === 'DOWN' && (bearFvg || structure.bias === 'BEARISH'))) score += 10;
-    score = Math.min(100, score);
+    const volPoints = !hasVolFeed ? 0 : rvol >= 1.15 ? 15 : rvolOk ? 8 : 0;
+    let longScore = 0;
+    if (st.trend === 'UP' && fast > slow) longScore += 20;
+    if (aboveMacro) longScore += 15;
+    if (bullishSweep) longScore += 20;
+    if (current.close > current.open) longScore += volPoints;
+    if (macdBullish) longScore += 10;
+    if (st.trend === 'UP' && current.close > vwap.vwap) longScore += 10;
+    if (st.trend === 'UP' && (bullFvg || structure.bias === 'BULLISH')) longScore += 10;
+    let shortScore = 0;
+    if (st.trend === 'DOWN' && fast < slow) shortScore += 20;
+    if (belowMacro) shortScore += 15;
+    if (bearishSweep) shortScore += 20;
+    if (current.close < current.open) shortScore += volPoints;
+    if (macdBearish) shortScore += 10;
+    if (st.trend === 'DOWN' && current.close < vwap.vwap) shortScore += 10;
+    if (st.trend === 'DOWN' && (bearFvg || structure.bias === 'BEARISH')) shortScore += 10;
+    longScore = Math.min(100, longScore);
+    shortScore = Math.min(100, shortScore);
+    let score = Math.max(longScore, shortScore);
 
     const redFlags: string[] = [];
     const caps: string[] = [];
@@ -219,12 +230,12 @@ export class AlphaQuantStrategy implements Strategy {
             ? 'CLEAN'
             : 'OK';
 
-    const canExecute = redFlags.length === 0 && caps.length === 0 && score >= minScore;
-    const isBuy = canExecute && (trendLong || sweepLong || rangeLong);
-    const isSell = !isBuy && canExecute && (trendShort || sweepShort || rangeShort);
+    const gatesClear = redFlags.length === 0 && caps.length === 0;
+    const isBuy = gatesClear && longScore >= minScore && longScore - shortScore >= 10 && (trendLong || sweepLong || rangeLong);
+    const isSell = !isBuy && gatesClear && shortScore >= minScore && shortScore - longScore >= 10 && (trendShort || sweepShort || rangeShort);
 
     // Wider structural ATR stop (2.5x ATR) so intraday noise does not stop out trend trades prematurely
-    const anchor = prev.close;
+    const anchor = current.close;
     const rr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.5);
     const slDist = Math.max(closedAtr * 2.2, Math.min(closedAtr * 3.2, Math.abs(anchor - sellSideLiquidity) * 0.4 + closedAtr * 1.8));
     const longSl = (this.settings.slPercent && this.settings.slPercent > 0)
@@ -246,7 +257,7 @@ export class AlphaQuantStrategy implements Strategy {
       score,
       confidenceCalibrated: false,
       entryQuality: score >= 80 || isBuy || isSell ? 'A+ ENTRY' : score >= 65 ? 'HIGH' : score >= 45 ? 'WATCH' : 'WAIT',
-      isGreatEntry: isBuy || isSell || score >= 75,
+      isGreatEntry: isBuy || isSell,
       structureState: bullishSweep
         ? 'SWEEP_RECLAIM'
         : isSell || st.trend === 'DOWN'
@@ -289,15 +300,24 @@ export class AlphaQuantStrategy implements Strategy {
       const activeTp = (this.settings.tpPercent && this.settings.tpPercent > 0)
         ? current.close * (1 + this.settings.tpPercent / 100)
         : current.close + Math.abs(current.close - activeSl) * rr;
-      return {
-        type: 'BUY',
-        price: current.close,
-        timestamp: current.timestamp,
-        reason: `Alpha LONG [${triggerTag}] | ADX ${adx.toFixed(1)} | RVOL ${rvol.toFixed(2)}x | Score ${score}%`,
-        stopLoss: activeSl,
-        takeProfit: activeTp,
-        diagnostics
-      };
+      const check = validateEntryLevels({
+        side: 'BUY', entryPrice: current.close, stopLoss: activeSl, takeProfit: activeTp,
+        minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0,
+        roundTripCostFrac: computeRoundTripCostFrac(resolveSymbolCostRates('BTC/USDT', this.settings))
+      });
+      if (check.valid) {
+        return {
+          type: 'BUY',
+          intent: 'ENTRY',
+          price: current.close,
+          timestamp: current.timestamp,
+          reason: `Alpha LONG [${triggerTag}] | ADX ${adx.toFixed(1)} | RVOL ${rvol.toFixed(2)}x | Score ${longScore}%`,
+          stopLoss: activeSl,
+          takeProfit: activeTp,
+          diagnostics: { ...diagnostics, score: longScore }
+        };
+      }
+      diagnostics.rejectionReasons = [...(diagnostics.rejectionReasons || []), ...check.reasons];
     }
 
     if (isSell) {
@@ -308,15 +328,24 @@ export class AlphaQuantStrategy implements Strategy {
       const activeTp = (this.settings.tpPercent && this.settings.tpPercent > 0)
         ? current.close * (1 - this.settings.tpPercent / 100)
         : current.close - Math.abs(activeSl - current.close) * rr;
-      return {
-        type: 'SELL',
-        price: current.close,
-        timestamp: current.timestamp,
-        reason: `Alpha SHORT [${triggerTag}] | ADX ${adx.toFixed(1)} | RVOL ${rvol.toFixed(2)}x | Score ${score}%`,
-        stopLoss: activeSl,
-        takeProfit: activeTp,
-        diagnostics
-      };
+      const check = validateEntryLevels({
+        side: 'SELL', entryPrice: current.close, stopLoss: activeSl, takeProfit: activeTp,
+        minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0,
+        roundTripCostFrac: computeRoundTripCostFrac(resolveSymbolCostRates('BTC/USDT', this.settings))
+      });
+      if (check.valid) {
+        return {
+          type: 'SELL',
+          intent: 'ENTRY',
+          price: current.close,
+          timestamp: current.timestamp,
+          reason: `Alpha SHORT [${triggerTag}] | ADX ${adx.toFixed(1)} | RVOL ${rvol.toFixed(2)}x | Score ${shortScore}%`,
+          stopLoss: activeSl,
+          takeProfit: activeTp,
+          diagnostics: { ...diagnostics, score: shortScore }
+        };
+      }
+      diagnostics.rejectionReasons = [...(diagnostics.rejectionReasons || []), ...check.reasons];
     }
 
     return {

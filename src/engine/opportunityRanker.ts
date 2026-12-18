@@ -52,14 +52,14 @@ export class OpportunityRankingEngine {
     const { current, prev, ema9, ema20, ema50, ema200, vwap, vwapUpper, vwapLower, rsi, macd, prevMacd, atr, adx, rvol, hasVolFeed, structure, sweeps, sr, activeBullFvg, activeBearFvg, candlestick, regime } = ctx;
 
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, settings));
-    const minCostSafeStop = current.close * (roundTripCostFrac / 0.35);
+    const minCostSafeStop = current.close * (roundTripCostFrac / 0.20);
     const baseStop = Math.max(atr * 1.6, Math.min(atr * 4.2, minCostSafeStop));
     const minRr = Math.max(1.5, settings.minRiskRewardRatio ?? 2.0);
     const macdHist = macd?.histogram ?? 0;
     const prevMacdHist = prevMacd?.histogram ?? 0;
     const volOk = !hasVolFeed || rvol >= 0.65;
     const volStrong = !hasVolFeed || rvol >= 1.15;
-    const notOverextended = Math.abs(current.close - ema20) <= atr * 2.5;
+    const notOverextended = Math.abs(current.close - ema20) <= atr * 1.8;
     const barRange = Math.max(1e-8, current.high - current.low);
     const bullBar = current.close > current.open;
     const bearBar = current.close < current.open;
@@ -149,12 +149,12 @@ export class OpportunityRankingEngine {
 
     // 5. MOMENTUM TRADING
     add('MOMENTUM_CONTINUATION', 'BUY',
-      volStrong && (current.close - current.open) / barRange >= 0.55 && current.close > prev.high && ema9 > ema20 && rsi >= 52 && rsi <= 71,
+      volStrong && notOverextended && (current.close - current.open) / barRange >= 0.55 && current.close > prev.high && ema9 > ema20 && rsi >= 52 && rsi <= 68,
       2.0, atr * 1.9, 70, 0.48, isTrending || regime.detailedRegime === 'BREAKOUT' ? 'OPTIMAL' : 'NEUTRAL',
       [`Strong bullish displacement (${rvol.toFixed(2)}x RVOL)`, 'Broke prior bar high']
     );
     add('MOMENTUM_CONTINUATION', 'SELL',
-      volStrong && (current.open - current.close) / barRange >= 0.55 && current.close < prev.low && ema9 < ema20 && rsi <= 48 && rsi >= 29,
+      volStrong && notOverextended && (current.open - current.close) / barRange >= 0.55 && current.close < prev.low && ema9 < ema20 && rsi <= 48 && rsi >= 32,
       2.0, atr * 1.9, 70, 0.48, isTrending || regime.detailedRegime === 'BREAKOUT' ? 'OPTIMAL' : 'NEUTRAL',
       [`Strong bearish displacement (${rvol.toFixed(2)}x RVOL)`, 'Broke prior bar low']
     );
@@ -237,10 +237,10 @@ export class OpportunityRankingEngine {
       const rankScore = Number((expectedValueR * 45 + adjConfidence * 0.55 + (c.regimeFit === 'OPTIMAL' ? 8 : 0)).toFixed(2));
 
       const oppose = [...c.oppose];
-      if (costInR > 0.38) oppose.push(`High cost-to-risk (${(costInR * 100).toFixed(0)}% of 1R)`);
+      if (costInR > 0.20) oppose.push(`High cost-to-risk (${(costInR * 100).toFixed(0)}% of 1R)`);
       if (regime.recommendedStrategy === 'CAPITAL_PRESERVATION') oppose.push(`Regime ${regime.detailedRegime} favors Capital Preservation`);
 
-      const passed = regime.tradeable && regime.recommendedStrategy !== 'CAPITAL_PRESERVATION' && costInR <= 0.38 && expectedValueR > 0.15;
+      const passed = regime.tradeable && regime.recommendedStrategy !== 'CAPITAL_PRESERVATION' && costInR <= 0.20 && expectedValueR > 0.15 && adjConfidence >= (settings.minSetupConfidence ?? 65);
 
       return {
         id: `opp_${symbol}_${c.family}_${idx}`,
@@ -262,6 +262,24 @@ export class OpportunityRankingEngine {
       };
     });
 
-    return ranked.sort((a, b) => b.rankScore - a.rankScore);
+    const sorted = ranked.sort((a, b) => b.rankScore - a.rankScore);
+    // One trade idea per bar: only the best family per side may pass, and if
+    // both sides pass the bar is conflicted — neither may pass.
+    const bestPassedBySide = new Map<string, RankedOpportunity>();
+    for (const opp of sorted) {
+      if (opp.passed && !bestPassedBySide.has(opp.side)) bestPassedBySide.set(opp.side, opp);
+    }
+    const conflicted = bestPassedBySide.has('BUY') && bestPassedBySide.has('SELL');
+    for (const opp of sorted) {
+      if (!opp.passed) continue;
+      if (conflicted) {
+        opp.passed = false;
+        opp.opposingReasons.push('Opposite-side setup also passed — conflicted bar, no entry');
+      } else if (bestPassedBySide.get(opp.side) !== opp) {
+        opp.passed = false;
+        opp.opposingReasons.push('Superseded by higher-ranked same-side family (duplicate setup)');
+      }
+    }
+    return sorted;
   }
 }

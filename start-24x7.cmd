@@ -1,5 +1,5 @@
 @echo off
-cd /d C:\Users\Jeeva\trading-worker
+cd /d %~dp0
 set AUTO_START_BOT=true
 :loop
 node dist/server.js >> data\server-24x7.log 2>&1

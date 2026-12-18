@@ -273,7 +273,6 @@ export class MarketIntelligenceEngine {
     const atrList = TechnicalIndicators.getATR(candles, 14);
     const emaMacro = TechnicalIndicators.getEMA(candles, options.macroEmaPeriod || 200);
     const bbList = TechnicalIndicators.getBollingerBands(candles, 20, 2);
-    const volSma = TechnicalIndicators.getVolumeSMA(candles, 20);
 
     const adx = adxList.length > 0 ? adxList[adxList.length - 1].adx : 20;
     const atr = atrList.length > 0 ? atrList[atrList.length - 1] : latest.close * 0.01;
@@ -290,7 +289,7 @@ export class MarketIntelligenceEngine {
       atrPercentile = (below / recentAtr.length) * 100;
     }
 
-    const avgVol = volSma.length > 0 ? volSma[volSma.length - 1] : latest.volume;
+    const avgVol = TechnicalIndicators.getPriorVolumeAverage(candles, 20);
     const recentVols = candles.slice(-21, -1).map(c => c.volume).filter(v => v > 0).sort((a, b) => a - b);
     const medianVol = recentVols.length > 0 ? recentVols[Math.floor(recentVols.length / 2)] : avgVol;
     const baselineVol = medianVol > 0 && avgVol > 0 ? Math.min(avgVol, medianVol * 1.4) : avgVol;
@@ -408,6 +407,10 @@ export class MarketIntelligenceEngine {
       regimeConfidence = Math.min(85, Math.round(55 + Math.max(0, 22 - adx) * 1.5));
     }
 
+    if (recommendedStrategy === 'CAPITAL_PRESERVATION' &&
+        !blockReasons.some(r => r.includes('Capital Preservation'))) {
+      blockReasons.push(`Regime ${detailedRegime} requires Capital Preservation (WAIT)`);
+    }
     const tradeable = blockReasons.length === 0;
     const summary = `${detailedRegime} (${regime}) · Session ${session} · ADX ${adx.toFixed(1)} · ATR% ${atrPercent.toFixed(2)}% · RVOL ${rvol.toFixed(2)}x`;
 

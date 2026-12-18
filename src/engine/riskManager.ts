@@ -55,6 +55,30 @@ export interface PositionSizeResult {
   cappedByHeat: boolean;
 }
 
+function clampFinite(value: number, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+/** NaN/Infinity config must never silently disable a risk check. */
+export function sanitizeRiskConfig(config: RiskConfig): RiskConfig {
+  const d = DEFAULT_RISK_CONFIG;
+  return {
+    ...config,
+    riskPerTradePercent: clampFinite(config.riskPerTradePercent, d.riskPerTradePercent, 0.05, 2),
+    maxDailyLossPercent: clampFinite(config.maxDailyLossPercent, d.maxDailyLossPercent, 0.5, 10),
+    maxWeeklyLossPercent: clampFinite(config.maxWeeklyLossPercent ?? d.maxWeeklyLossPercent!, d.maxWeeklyLossPercent!, 0.5, 20),
+    maxDailyTrades: Math.round(clampFinite(config.maxDailyTrades, d.maxDailyTrades, 1, 50)),
+    maxConsecutiveLosses: Math.round(clampFinite(config.maxConsecutiveLosses, d.maxConsecutiveLosses, 1, 10)),
+    dailyProfitTargetPercent: clampFinite(config.dailyProfitTargetPercent, d.dailyProfitTargetPercent, 0, 50),
+    maxOpenPositions: Math.round(clampFinite(config.maxOpenPositions, d.maxOpenPositions, 1, 5)),
+    lossCooldownMinutes: clampFinite(config.lossCooldownMinutes, d.lossCooldownMinutes, 0, 1440),
+    minRiskRewardRatio: clampFinite(config.minRiskRewardRatio, d.minRiskRewardRatio, 1.5, 10),
+    maxPortfolioHeatPercent: clampFinite(config.maxPortfolioHeatPercent, d.maxPortfolioHeatPercent, 0.5, 10),
+    maxPositionAllocationPercent: clampFinite(config.maxPositionAllocationPercent, d.maxPositionAllocationPercent, 5, 95)
+  };
+}
+
 function getUtcDayKey(ts: number): string {
   return new Date(ts).toISOString().slice(0, 10);
 }
@@ -112,19 +136,19 @@ export class RiskManager {
     savedState?: Partial<RiskStateSnapshot>,
     now = Date.now()
   ) {
-    this.config = { ...DEFAULT_RISK_CONFIG, ...config };
+    this.config = sanitizeRiskConfig({ ...DEFAULT_RISK_CONFIG, ...config });
     this.state = {
       dayKey: savedState?.dayKey || getUtcDayKey(now),
-      weekKey: getUtcWeekKey(now),
+      weekKey: savedState?.weekKey || getUtcWeekKey(now),
       dailyStartEquity: savedState?.dailyStartEquity && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : initialEquity,
-      weeklyStartEquity: savedState?.dailyStartEquity && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : initialEquity,
+      weeklyStartEquity: savedState?.weeklyStartEquity && savedState.weeklyStartEquity > 0 ? savedState.weeklyStartEquity : initialEquity,
       dailyTradesCount: savedState?.dailyTradesCount ?? 0,
       consecutiveLosses: savedState?.consecutiveLosses ?? 0,
       lastLossAt: savedState?.lastLossAt ?? null,
       cooldownUntil: savedState?.cooldownUntil ?? null,
       dailyProfitTargetHit: Boolean(savedState?.dailyProfitTargetHit),
       dailyLossLimitHit: Boolean(savedState?.dailyLossLimitHit),
-      weeklyLossLimitHit: false,
+      weeklyLossLimitHit: Boolean(savedState?.weeklyLossLimitHit),
       emergencyShutdown: Boolean(savedState?.emergencyShutdown),
       killSwitchReason: savedState?.killSwitchReason ?? null
     };
@@ -141,20 +165,7 @@ export class RiskManager {
   }
 
   updateConfig(partial: Partial<RiskConfig>): RiskConfig {
-    this.config = {
-      ...this.config,
-      ...partial,
-      riskPerTradePercent: Math.min(5, Math.max(0.1, Number(partial.riskPerTradePercent ?? this.config.riskPerTradePercent))),
-      maxDailyLossPercent: Math.min(20, Math.max(0.5, Number(partial.maxDailyLossPercent ?? this.config.maxDailyLossPercent))),
-      maxDailyTrades: Math.min(5000, Math.max(1, Number(partial.maxDailyTrades ?? this.config.maxDailyTrades))),
-      maxConsecutiveLosses: Math.min(15, Math.max(1, Number(partial.maxConsecutiveLosses ?? this.config.maxConsecutiveLosses))),
-      dailyProfitTargetPercent: Math.min(50, Math.max(0, Number(partial.dailyProfitTargetPercent ?? this.config.dailyProfitTargetPercent))),
-      maxOpenPositions: Math.min(15, Math.max(1, Number(partial.maxOpenPositions ?? this.config.maxOpenPositions))),
-      lossCooldownMinutes: Math.min(1440, Math.max(0, Number(partial.lossCooldownMinutes ?? this.config.lossCooldownMinutes))),
-      minRiskRewardRatio: Math.min(10, Math.max(1.0, Number(partial.minRiskRewardRatio ?? this.config.minRiskRewardRatio))),
-      maxPortfolioHeatPercent: Math.min(20, Math.max(0.5, Number(partial.maxPortfolioHeatPercent ?? this.config.maxPortfolioHeatPercent))),
-      maxPositionAllocationPercent: Math.min(95, Math.max(5, Number(partial.maxPositionAllocationPercent ?? this.config.maxPositionAllocationPercent)))
-    };
+    this.config = sanitizeRiskConfig({ ...this.config, ...partial });
     return this.getConfig();
   }
 
@@ -162,13 +173,13 @@ export class RiskManager {
     const today = getUtcDayKey(now);
     const thisWeek = getUtcWeekKey(now);
     let rolled = false;
-    if (thisWeek !== this.state.weekKey) {
+    if (thisWeek > this.state.weekKey) {
       this.state.weekKey = thisWeek;
       this.state.weeklyStartEquity = Math.max(1, currentEquity);
       this.state.weeklyLossLimitHit = false;
       rolled = true;
     }
-    if (today !== this.state.dayKey) {
+    if (today > this.state.dayKey) {
       this.state.dayKey = today;
       this.state.dailyStartEquity = Math.max(1, currentEquity);
       this.state.dailyTradesCount = 0;
@@ -235,7 +246,16 @@ export class RiskManager {
     this.evaluateDailyLimits(params.currentEquity, now);
 
     const reasons: string[] = [];
+    if (!Number.isFinite(params.entryPrice) || params.entryPrice <= 0) {
+      reasons.push(`Invalid entry price (${params.entryPrice})`);
+    }
+    if (!Number.isFinite(params.currentEquity) || params.currentEquity <= 0) {
+      reasons.push(`Invalid current equity (${params.currentEquity})`);
+    }
     const heatPct = this.computePortfolioHeatPercent(params.openPositions, params.currentEquity);
+    if (heatPct + this.config.riskPerTradePercent > this.config.maxPortfolioHeatPercent + 1e-9) {
+      reasons.push(`Portfolio heat ${heatPct.toFixed(2)}% + proposed ${this.config.riskPerTradePercent}% exceeds cap ${this.config.maxPortfolioHeatPercent}%`);
+    }
 
     if (this.state.emergencyShutdown) {
       reasons.push(`Emergency trading shutdown active${this.state.killSwitchReason ? `: ${this.state.killSwitchReason}` : ''}`);
@@ -256,7 +276,7 @@ export class RiskManager {
       if (this.state.cooldownUntil && now < this.state.cooldownUntil) {
         const minsLeft = Math.ceil((this.state.cooldownUntil - now) / 60000);
         reasons.push(`Max consecutive losses (${this.config.maxConsecutiveLosses}) hit — cooldown (${minsLeft}m left)`);
-      } else if (!this.state.cooldownUntil) {
+      } else if (!this.state.cooldownUntil && this.config.lossCooldownMinutes > 0) {
         reasons.push(`Max consecutive losses (${this.config.maxConsecutiveLosses}) reached — reset or wait required`);
       }
     } else if (this.state.cooldownUntil && now < this.state.cooldownUntil) {
@@ -285,7 +305,8 @@ export class RiskManager {
     }
 
     let rr = 0;
-    if (params.stopLoss === undefined || params.takeProfit === undefined) {
+    if (params.stopLoss === undefined || params.takeProfit === undefined ||
+        !Number.isFinite(params.stopLoss) || !Number.isFinite(params.takeProfit)) {
       reasons.push('Stop-loss and take-profit are required for risk validation');
     } else {
       const validSlDirection = params.side === 'LONG'
@@ -305,15 +326,15 @@ export class RiskManager {
           reasons.push(`Risk-to-reward 1:${rr.toFixed(2)} below minimum 1:${this.config.minRiskRewardRatio.toFixed(2)}`);
         }
 
-        // Cost-to-Risk Guard: reject ultra-tight stops where round-trip transaction costs exceed 42% of stop risk
+        // Cost-to-Risk Guard: reject stops where round-trip costs exceed 20% of stop risk (audit: fees were ~46% of loss)
         const feeBps = params.feeBps ?? 4;
         const slipBps = params.slippageBps ?? 2;
         const spreadBps = params.spreadBps ?? 1;
         const roundTripCostFrac = (feeBps * 2 + slipBps * 2 + spreadBps) / 10000;
         const stopDistFrac = params.entryPrice > 0 ? risk / params.entryPrice : 0;
-        if (stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.42) {
+        if (stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.15) {
           reasons.push(
-            `Fee/slippage trap: round-trip cost (${(roundTripCostFrac * 100).toFixed(2)}%) exceeds 42% of stop distance (${(stopDistFrac * 100).toFixed(2)}%)`
+            `Fee/slippage trap: round-trip cost (${(roundTripCostFrac * 100).toFixed(2)}%) exceeds 15% of stop distance (${(stopDistFrac * 100).toFixed(2)}%)`
           );
         }
       }
@@ -356,7 +377,10 @@ export class RiskManager {
     // Anti-martingale: never increase size after consecutive losses
     const lossScale = this.state.consecutiveLosses >= 2 ? 0.75 : 1.0;
 
-    const scaledRiskPct = this.config.riskPerTradePercent * convMult * corrScale * volScale * lossScale;
+    const scaledRiskPct = Math.min(
+      this.config.riskPerTradePercent,
+      this.config.riskPerTradePercent * convMult * corrScale * volScale * lossScale
+    );
     const effectiveRiskPct = Math.min(scaledRiskPct, remainingHeatPct);
     const cappedByHeat = effectiveRiskPct < this.config.riskPerTradePercent;
     const riskUsd = Math.max(0, params.equity * (effectiveRiskPct / 100));
@@ -398,13 +422,17 @@ export class RiskManager {
 
   recordTradeClosed(pnl: number, currentEquity: number, now = Date.now()): void {
     this.rollDayIfNeeded(currentEquity, now);
-    if (pnl <= 0) {
+    if (pnl < -1e-9) {
       this.state.consecutiveLosses += 1;
       this.state.lastLossAt = now;
-      if (this.state.consecutiveLosses >= this.config.maxConsecutiveLosses && this.config.lossCooldownMinutes > 0) {
-        this.state.cooldownUntil = now + this.config.lossCooldownMinutes * 60 * 1000;
+      if (this.state.consecutiveLosses >= this.config.maxConsecutiveLosses) {
+        if (this.config.lossCooldownMinutes > 0) {
+          this.state.cooldownUntil = now + this.config.lossCooldownMinutes * 60 * 1000;
+        } else {
+          this.state.consecutiveLosses = 0;
+        }
       }
-    } else {
+    } else if (pnl > 1e-9) {
       this.state.consecutiveLosses = 0;
       this.state.cooldownUntil = null;
     }
@@ -420,6 +448,7 @@ export class RiskManager {
     this.state.emergencyShutdown = false;
     this.state.killSwitchReason = null;
     this.state.dailyLossLimitHit = false;
+    this.state.weeklyLossLimitHit = false;
     this.state.dailyProfitTargetHit = false;
     this.state.consecutiveLosses = 0;
     this.state.cooldownUntil = null;
@@ -443,6 +472,9 @@ export class RiskManager {
       cooldownUntil: this.state.cooldownUntil,
       dailyProfitTargetHit: this.state.dailyProfitTargetHit,
       dailyLossLimitHit: this.state.dailyLossLimitHit,
+      weekKey: this.state.weekKey,
+      weeklyStartEquity: Number(this.state.weeklyStartEquity.toFixed(2)),
+      weeklyLossLimitHit: this.state.weeklyLossLimitHit,
       emergencyShutdown: this.state.emergencyShutdown,
       killSwitchReason: this.state.killSwitchReason,
       portfolioHeatPercent: Number(this.computePortfolioHeatPercent(openPositions, currentEquity).toFixed(2))

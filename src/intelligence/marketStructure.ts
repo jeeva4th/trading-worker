@@ -376,6 +376,18 @@ export function computeSessionHighLowLevels(candles: Candle[]): {
  */
 export function detectLiquiditySweeps(candles: Candle[], lookback = 20): LiquiditySweepAnalysis {
   const current = candles[candles.length - 1];
+  if (!current || candles.length < 2) {
+    const px = current?.close ?? 0;
+    return {
+      sellSideLiquidity: px, buySideLiquidity: px,
+      previousDayHigh: null, previousDayLow: null,
+      previousWeekHigh: null, previousWeekLow: null,
+      bullishSweep: false, bearishSweep: false,
+      bullishReactionConfirmed: false, bearishReactionConfirmed: false,
+      sweptLevelLabel: null, falseBreakoutUp: false, falseBreakoutDown: false,
+      lowerWickRatio: 0, upperWickRatio: 0
+    };
+  }
   const prev = candles[candles.length - 2] || current;
   const poolWindow = candles.slice(-(lookback + 1), -1);
   const sellSideLiquidity = Math.min(...poolWindow.map(c => c.low));

@@ -1,6 +1,7 @@
 node_modules/
 .env
-.env.local
+.env.*
+!.env.example
 dist/
 build/
 data/
@@ -8,3 +9,8 @@ data/
 .task_spec.md
 order-flow-screener/
 order-flow-mcp/
+*.lnk
+.DS_Store
+Thumbs.db
+coverage/
+*.tmp

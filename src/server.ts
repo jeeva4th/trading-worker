@@ -33,14 +33,18 @@ import { exportDataDirBundle, importDataDirBundle, RemoteDbClient } from './db/d
 import { DexPoolAggregator, DexRiskScorer } from './dex';
 import { EconomicNewsEngine } from './news';
 
-const PORT = Number(process.env.PORT || 5555);
+const numParam = (v: unknown, fallback: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const PORT = Math.min(65535, Math.max(1, Math.round(numParam(process.env.PORT, 5555))));
 const HOST = process.env.HOST || '0.0.0.0';
-const WEB_DIR = path.join(process.cwd(), 'web');
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+const WEB_DIR = path.join(__dirname, '..', 'web');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
 const REMOTE_DB_URL = (process.env.REMOTE_DB_URL || '').trim();
 const SYNC_SECRET = (process.env.SYNC_SECRET || '').trim();
-const ORDERFLOW_PORT = Number(process.env.ORDERFLOW_PORT || 4568);
-const ORDERFLOW_DIR = path.join(process.cwd(), 'order-flow-screener');
+const ORDERFLOW_PORT = Math.min(65535, Math.max(1, Math.round(numParam(process.env.ORDERFLOW_PORT, 4568))));
+const ORDERFLOW_DIR = path.join(__dirname, '..', 'order-flow-screener');
 let orderflowProcess: ReturnType<typeof spawn> | null = null;
 let orderflowLastError: string | null = null;
 
@@ -364,39 +368,55 @@ function alignSeries(candles: Candle[], values: number[]): { time: number; value
 }
 
 function parseSettings(source: Record<string, any>): StrategySettings {
-  return {
-    fastEmaPeriod: Math.max(2, Number(source.fastEmaPeriod || source.fastEma || DEFAULT_STRATEGY_SETTINGS.fastEmaPeriod)),
-    slowEmaPeriod: Math.max(5, Number(source.slowEmaPeriod || source.slowEma || DEFAULT_STRATEGY_SETTINGS.slowEmaPeriod)),
-    macroEmaPeriod: Math.max(20, Number(source.macroEmaPeriod || source.macroEma || DEFAULT_STRATEGY_SETTINGS.macroEmaPeriod)),
-    liquidityLookback: Math.max(5, Number(source.liquidityLookback || source.lookback || DEFAULT_STRATEGY_SETTINGS.liquidityLookback)),
-    minWickRatio: Math.min(0.9, Math.max(0.05, Number(source.minWickRatio || source.minWick || DEFAULT_STRATEGY_SETTINGS.minWickRatio))),
-    riskPerTradePercent: Math.min(10, Math.max(0.25, Number(source.riskPerTradePercent || source.risk || DEFAULT_STRATEGY_SETTINGS.riskPerTradePercent))),
-    riskRewardRatio: Math.max(1.0, Number(source.riskRewardRatio || source.rr || DEFAULT_STRATEGY_SETTINGS.riskRewardRatio)),
-    useTrailingStop: source.useTrailingStop !== undefined ? String(source.useTrailingStop) !== 'false' && source.useTrailingStop !== false : DEFAULT_STRATEGY_SETTINGS.useTrailingStop,
-    trailingStopAtrMult: Math.min(6, Math.max(0.5, Number(source.trailingStopAtrMult || source.trailMult || DEFAULT_STRATEGY_SETTINGS.trailingStopAtrMult))),
-    tpPercent: Math.min(200, Math.max(0, Number(source.tpPercent || 0))),
-    slPercent: Math.min(50, Math.max(0, Number(source.slPercent || 0))),
-    rsiPeriod: Math.min(50, Math.max(4, Number(source.rsiPeriod || DEFAULT_STRATEGY_SETTINGS.rsiPeriod))),
-    adxPeriod: Math.min(50, Math.max(5, Number(source.adxPeriod || DEFAULT_STRATEGY_SETTINGS.adxPeriod))),
-    bbPeriod: Math.min(60, Math.max(5, Number(source.bbPeriod || DEFAULT_STRATEGY_SETTINGS.bbPeriod))),
-    bbStdDev: Math.min(4, Math.max(1, Number(source.bbStdDev || DEFAULT_STRATEGY_SETTINGS.bbStdDev))),
-    supertrendPeriod: Math.min(50, Math.max(5, Number(source.supertrendPeriod || DEFAULT_STRATEGY_SETTINGS.supertrendPeriod))),
-    supertrendMultiplier: Math.min(6, Math.max(1, Number(source.supertrendMultiplier || DEFAULT_STRATEGY_SETTINGS.supertrendMultiplier))),
-    initialBalance: Math.max(100, Number(source.initialBalance || DEFAULT_STRATEGY_SETTINGS.initialBalance)),
-    feeBps: Math.min(200, Math.max(0, Number(source.feeBps ?? DEFAULT_STRATEGY_SETTINGS.feeBps))),
-    slippageBps: Math.min(200, Math.max(0, Number(source.slippageBps ?? DEFAULT_STRATEGY_SETTINGS.slippageBps))),
-    spreadBps: Math.min(100, Math.max(0, Number(source.spreadBps ?? DEFAULT_STRATEGY_SETTINGS.spreadBps))),
-    maxDailyLossPercent: Math.min(20, Math.max(0.5, Number(source.maxDailyLossPercent ?? DEFAULT_STRATEGY_SETTINGS.maxDailyLossPercent))),
-    maxDailyTrades: Math.min(5000, Math.max(1, Number(source.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades))),
-    maxConsecutiveLosses: Math.min(15, Math.max(1, Number(source.maxConsecutiveLosses ?? DEFAULT_STRATEGY_SETTINGS.maxConsecutiveLosses))),
-    dailyProfitTargetPercent: Math.min(50, Math.max(0, Number(source.dailyProfitTargetPercent ?? DEFAULT_STRATEGY_SETTINGS.dailyProfitTargetPercent))),
-    maxOpenPositions: Math.min(15, Math.max(1, Number(source.maxOpenPositions ?? DEFAULT_STRATEGY_SETTINGS.maxOpenPositions))),
-    lossCooldownMinutes: Math.min(1440, Math.max(0, Number(source.lossCooldownMinutes ?? DEFAULT_STRATEGY_SETTINGS.lossCooldownMinutes))),
-    minRiskRewardRatio: Math.min(10, Math.max(1.0, Number(source.minRiskRewardRatio ?? DEFAULT_STRATEGY_SETTINGS.minRiskRewardRatio))),
-    minSetupConfidence: Math.min(95, Math.max(25, Number(source.minSetupConfidence ?? DEFAULT_STRATEGY_SETTINGS.minSetupConfidence))),
-    maxPortfolioHeatPercent: Math.min(20, Math.max(0.5, Number(source.maxPortfolioHeatPercent ?? DEFAULT_STRATEGY_SETTINGS.maxPortfolioHeatPercent))),
-    partialTpEnabled: source.partialTpEnabled !== undefined ? String(source.partialTpEnabled) !== 'false' && source.partialTpEnabled !== false : DEFAULT_STRATEGY_SETTINGS.partialTpEnabled
+  const num = (v: any, fallback: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
   };
+  const parsed: StrategySettings = {
+    fastEmaPeriod: Math.max(2, num(source.fastEmaPeriod || source.fastEma || DEFAULT_STRATEGY_SETTINGS.fastEmaPeriod, 0)),
+    slowEmaPeriod: Math.max(5, num(source.slowEmaPeriod || source.slowEma || DEFAULT_STRATEGY_SETTINGS.slowEmaPeriod, 0)),
+    macroEmaPeriod: Math.max(20, num(source.macroEmaPeriod || source.macroEma || DEFAULT_STRATEGY_SETTINGS.macroEmaPeriod, 0)),
+    liquidityLookback: Math.max(5, num(source.liquidityLookback || source.lookback || DEFAULT_STRATEGY_SETTINGS.liquidityLookback, 0)),
+    minWickRatio: Math.min(0.9, Math.max(0.05, num(source.minWickRatio || source.minWick || DEFAULT_STRATEGY_SETTINGS.minWickRatio, 0))),
+    riskPerTradePercent: Math.min(2, Math.max(0.05, num(source.riskPerTradePercent || source.risk || DEFAULT_STRATEGY_SETTINGS.riskPerTradePercent, 0))),
+    riskRewardRatio: Math.max(1.5, num(source.riskRewardRatio || source.rr || DEFAULT_STRATEGY_SETTINGS.riskRewardRatio, 0)),
+    useTrailingStop: source.useTrailingStop !== undefined ? String(source.useTrailingStop) !== 'false' && source.useTrailingStop !== false : DEFAULT_STRATEGY_SETTINGS.useTrailingStop,
+    trailingStopAtrMult: Math.min(6, Math.max(0.5, num(source.trailingStopAtrMult || source.trailMult || DEFAULT_STRATEGY_SETTINGS.trailingStopAtrMult, 0))),
+    tpPercent: Math.min(200, Math.max(0, num(source.tpPercent || 0, 0))),
+    slPercent: Math.min(50, Math.max(0, num(source.slPercent || 0, 0))),
+    rsiPeriod: Math.min(50, Math.max(4, num(source.rsiPeriod || DEFAULT_STRATEGY_SETTINGS.rsiPeriod, 0))),
+    adxPeriod: Math.min(50, Math.max(5, num(source.adxPeriod || DEFAULT_STRATEGY_SETTINGS.adxPeriod, 0))),
+    bbPeriod: Math.min(60, Math.max(5, num(source.bbPeriod || DEFAULT_STRATEGY_SETTINGS.bbPeriod, 0))),
+    bbStdDev: Math.min(4, Math.max(1, num(source.bbStdDev || DEFAULT_STRATEGY_SETTINGS.bbStdDev, 0))),
+    supertrendPeriod: Math.min(50, Math.max(5, num(source.supertrendPeriod || DEFAULT_STRATEGY_SETTINGS.supertrendPeriod, 0))),
+    supertrendMultiplier: Math.min(6, Math.max(1, num(source.supertrendMultiplier || DEFAULT_STRATEGY_SETTINGS.supertrendMultiplier, 0))),
+    initialBalance: Math.max(100, num(source.initialBalance || DEFAULT_STRATEGY_SETTINGS.initialBalance, 0)),
+    feeBps: Math.min(200, Math.max(0, num(source.feeBps ?? DEFAULT_STRATEGY_SETTINGS.feeBps, 0))),
+    slippageBps: Math.min(200, Math.max(0, num(source.slippageBps ?? DEFAULT_STRATEGY_SETTINGS.slippageBps, 0))),
+    spreadBps: Math.min(100, Math.max(0, num(source.spreadBps ?? DEFAULT_STRATEGY_SETTINGS.spreadBps, 0))),
+    maxDailyLossPercent: Math.min(10, Math.max(0.5, num(source.maxDailyLossPercent ?? DEFAULT_STRATEGY_SETTINGS.maxDailyLossPercent, 0))),
+    maxDailyTrades: Math.min(50, Math.max(1, num(source.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades, 0))),
+    maxConsecutiveLosses: Math.min(10, Math.max(1, num(source.maxConsecutiveLosses ?? DEFAULT_STRATEGY_SETTINGS.maxConsecutiveLosses, 0))),
+    dailyProfitTargetPercent: Math.min(50, Math.max(0, num(source.dailyProfitTargetPercent ?? DEFAULT_STRATEGY_SETTINGS.dailyProfitTargetPercent, 0))),
+    maxOpenPositions: Math.min(5, Math.max(1, num(source.maxOpenPositions ?? DEFAULT_STRATEGY_SETTINGS.maxOpenPositions, 0))),
+    lossCooldownMinutes: Math.min(1440, Math.max(0, num(source.lossCooldownMinutes ?? DEFAULT_STRATEGY_SETTINGS.lossCooldownMinutes, 0))),
+    minRiskRewardRatio: Math.min(10, Math.max(1.5, num(source.minRiskRewardRatio ?? DEFAULT_STRATEGY_SETTINGS.minRiskRewardRatio, 0))),
+    minSetupConfidence: Math.min(95, Math.max(25, num(source.minSetupConfidence ?? DEFAULT_STRATEGY_SETTINGS.minSetupConfidence, 0))),
+    maxPortfolioHeatPercent: Math.min(10, Math.max(0.5, num(source.maxPortfolioHeatPercent ?? DEFAULT_STRATEGY_SETTINGS.maxPortfolioHeatPercent, 0))),
+    partialTpEnabled: source.partialTpEnabled !== undefined ? String(source.partialTpEnabled) !== 'false' && source.partialTpEnabled !== false : DEFAULT_STRATEGY_SETTINGS.partialTpEnabled,
+    partialTpRatio: Math.min(0.5, Math.max(0.2, num(source.partialTpRatio ?? DEFAULT_STRATEGY_SETTINGS.partialTpRatio, 0.4))),
+    partialTpR: Math.min(5, Math.max(1.4, num(source.partialTpR ?? DEFAULT_STRATEGY_SETTINGS.partialTpR, 1.6))),
+    breakEvenR: Math.min(5, Math.max(1.0, num(source.breakEvenR ?? DEFAULT_STRATEGY_SETTINGS.breakEvenR, 1.2))),
+    requireClosedCandle: source.requireClosedCandle !== undefined ? String(source.requireClosedCandle) !== 'false' && source.requireClosedCandle !== false : DEFAULT_STRATEGY_SETTINGS.requireClosedCandle
+  };
+  // Any non-numeric input fell back to 0 above; restore safe defaults for
+  // fields where 0 would disable a protection.
+  if (!(parsed.riskPerTradePercent > 0)) parsed.riskPerTradePercent = DEFAULT_STRATEGY_SETTINGS.riskPerTradePercent;
+  if (!((parsed.maxDailyTrades ?? 0) >= 1)) parsed.maxDailyTrades = DEFAULT_STRATEGY_SETTINGS.maxDailyTrades;
+  if (!((parsed.maxOpenPositions ?? 0) >= 1)) parsed.maxOpenPositions = DEFAULT_STRATEGY_SETTINGS.maxOpenPositions;
+  if (!((parsed.minRiskRewardRatio ?? 0) >= 1.5)) parsed.minRiskRewardRatio = DEFAULT_STRATEGY_SETTINGS.minRiskRewardRatio;
+  if (!(parsed.initialBalance >= 100)) parsed.initialBalance = DEFAULT_STRATEGY_SETTINGS.initialBalance;
+  return parsed;
 }
 
 function classifyRegime(adx: number, close: number, ema200: number | null) {
@@ -666,7 +686,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = url.searchParams.get('timeframe') || '1h';
       const strategyId = (url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(Number(url.searchParams.get('limit') || 350), 1000);
+      const limit = Math.min(numParam(url.searchParams.get('limit'), 350), 1000);
       const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
 
       const [candles, ticker] = await Promise.all([
@@ -1212,7 +1232,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
       const strategyId = (body.strategy || url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 500), 1000);
+      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 500), 1000);
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
 
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
@@ -1222,7 +1242,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         settings.initialBalance,
         settings.riskPerTradePercent,
         settings.useTrailingStop,
-        { feeBps: settings.feeBps, slippageBps: settings.slippageBps }
+        { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
+        settings
       );
       const result = engine.run(candles, symbol);
 
@@ -1248,8 +1269,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
       const strategyId = (body.strategy || url.searchParams.get('strategy') || 'alpha_quant') as StrategyId;
-      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 600), 1000);
-      const folds = Math.min(6, Math.max(2, Number(body.folds || url.searchParams.get('folds') || 4)));
+      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 600), 1000);
+      const folds = Math.min(6, Math.max(2, numParam(body.folds || url.searchParams.get('folds'), 4)));
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
 
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
@@ -1271,7 +1292,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
-      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 350), 1000);
+      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 350), 1000);
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
       const arena = runStrategyArena(candles, symbol, timeframe, settings);
@@ -1510,13 +1531,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (url.pathname === '/api/worker/orders' && req.method === 'GET') {
-      const limit = Math.min(200, Math.max(10, Number(url.searchParams.get('limit') || 50)));
+      const limit = Math.min(200, Math.max(10, numParam(url.searchParams.get('limit'), 50)));
       sendJson(res, 200, { orders: paperTrader.getOrders(limit) });
       return true;
     }
 
     if (url.pathname === '/api/worker/rejections' && req.method === 'GET') {
-      const limit = Math.min(150, Math.max(10, Number(url.searchParams.get('limit') || 50)));
+      const limit = Math.min(150, Math.max(10, numParam(url.searchParams.get('limit'), 50)));
       sendJson(res, 200, { rejections: paperTrader.getRejectedSetups(limit) });
       return true;
     }
@@ -1526,8 +1547,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
       const strategyId = (body.strategy || url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 600), 1000);
-      const folds = Math.min(6, Math.max(2, Number(body.folds || url.searchParams.get('folds') || 4)));
+      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 600), 1000);
+      const folds = Math.min(6, Math.max(2, numParam(body.folds || url.searchParams.get('folds'), 4)));
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
 
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
@@ -1537,7 +1558,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         settings.initialBalance,
         settings.riskPerTradePercent,
         settings.useTrailingStop,
-        { feeBps: settings.feeBps, slippageBps: settings.slippageBps }
+        { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
+        settings
       );
       const report = engine.runWalkForward(candles, symbol, folds);
       sendJson(res, 200, report);
@@ -1560,7 +1582,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (url.pathname === '/api/dex/radar' && req.method === 'GET') {
-      const limit = Math.min(25, Math.max(5, Number(url.searchParams.get('limit') || 16)));
+      const limit = Math.min(25, Math.max(5, numParam(url.searchParams.get('limit'), 16)));
       const tokens = await dexPoolAggregator.fetchTrendingSolanaRadar(limit);
       sendJson(res, 200, { tokens, updatedAt: Date.now() });
       return true;
