@@ -104,6 +104,10 @@ export interface TelegramConfig {
   minScore: number;
   cooldownMinutes: number;
   pollingEnabled?: boolean;
+  /** Extra authorized chat IDs (in addition to chatId). */
+  allowedChatIds?: string[];
+  /** Authorized Telegram user IDs; when set, sender must match. */
+  allowedUserIds?: string[];
 }
 
 export interface FvgZone {

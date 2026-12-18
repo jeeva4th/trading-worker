@@ -19,7 +19,9 @@ import { ChatTurn, QuantChatAgent } from './analyst/chatAgent';
 import { PatternAnalyzer } from './analyst/patternAnalyzer';
 import { getMarketSessionStatus, MarketIntelligenceEngine } from './intelligence/marketRegime';
 import { buildQuantIntelligence } from './intelligence/quantIntelligence';
-import { TelegramNotifier } from './notifications/telegram';
+import { escapeTelegramHtml, TelegramControl, TelegramNotifier } from './notifications/telegram';
+import { AlertStore, sanitizeForLog, SETTING_SPECS, validateSetting as validateTelegramSetting } from './notifications/telegramControl';
+import { gradeCandidate } from './engine/gradeGate';
 import { formatPreMarketTelegramHtml, MarketOpenNotifier } from './notifications/marketOpenNotifier';
 import { AssetPredictor, DEFAULT_PREDICTION_ASSETS } from './intelligence/assetPredictor';
 import { createStrategy, EmaVwapLiquidityStrategy, STRATEGY_CATALOG } from './strategies';
@@ -33,6 +35,7 @@ import { exportDataDirBundle, importDataDirBundle, RemoteDbClient } from './db/d
 import { DexPoolAggregator, DexRiskScorer } from './dex';
 import { EconomicNewsEngine } from './news';
 import {
+  formatInstrumentPrice,
   hydrateInstrumentsFromCcxt,
   instrumentsPublicJson,
   isSessionOpen,
@@ -117,8 +120,784 @@ void hydrateInstrumentsFromCcxt(() => exchange.loadMarketsForHydration());
 
 const telegramChatHistories = new Map<string, ChatTurn[]>();
 
+// ---------------------------------------------------------------------------
+// Telegram mobile control (ctx.control): implemented over the SAME
+// paperTrader / exchange / order-flow / candle-sync singletons as the
+// dashboard API. Paper only — nothing here can enable live trading.
+// All replies are HTML with user/market strings escaped; missing or stale
+// data is stated explicitly instead of inventing numbers.
+// ---------------------------------------------------------------------------
+
+const telegramAlertStore = new AlertStore(path.join(DATA_DIR, 'telegram_alerts.json'));
+let telegramAlertTimer: NodeJS.Timeout | null = null;
+let telegramAlertCheckRunning = false;
+let telegramBacktestRunning = false;
+
+const tgEsc = (v: unknown): string => escapeTelegramHtml(String(v ?? ''));
+const tgNum = (v: unknown, digits = 2): string =>
+  typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : 'unavailable';
+const tgSigned = (v: unknown, digits = 2): string =>
+  typeof v === 'number' && Number.isFinite(v) ? `${v >= 0 ? '+' : '-'}${Math.abs(v).toFixed(digits)}` : 'unavailable';
+const tgTrunc = (v: unknown, max = 220): string => {
+  const s = String(v ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+};
+const tgErrText = (err: unknown): string =>
+  tgEsc(tgTrunc(sanitizeForLog(err instanceof Error ? err.message : String(err ?? 'unknown error')), 180));
+const tgAge = (ms: number | null | undefined): string => {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return 'unavailable';
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+  return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
+};
+const tgUptime = (): string => tgAge(process.uptime() * 1000);
+
+/** Bare-symbol normalization shared by every control command. */
+function tgNormalizeSymbol(input?: string | null): string | null {
+  const raw = String(input ?? '').trim().toUpperCase().replace(/\s+/g, '');
+  if (!raw) return null;
+  if (raw === 'GOLD' || raw === 'XAUUSD' || raw === 'XAU') return 'XAU/USD';
+  if (raw === 'NIFTY' || raw === 'NIFTY50') return 'NIFTY50';
+  if (raw === 'BANKNIFTY') return 'BANKNIFTY';
+  const bareCrypto = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE'];
+  if (bareCrypto.includes(raw)) return `${raw}/USDT`;
+  if (raw.endsWith('USDT') && bareCrypto.includes(raw.slice(0, -4))) return `${raw.slice(0, -4)}/USDT`;
+  return raw;
+}
+
+const TG_TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d', '1w'];
+function tgTimeframe(tf?: string): string | null {
+  if (!tf) return paperTrader.getState().timeframe || '1h';
+  const wanted = String(tf).trim().toLowerCase();
+  return TG_TIMEFRAMES.includes(wanted) ? wanted : null;
+}
+const tgBadTf = (tf?: string): string =>
+  `⚠️ Unsupported timeframe <code>${tgEsc(tf)}</code>. Allowed: ${TG_TIMEFRAMES.join(', ')}.`;
+
+function tgFmtPrice(symbol: string, value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return 'unavailable';
+  const inst = resolveInstrument(symbol);
+  return inst ? formatInstrumentPrice(inst, value) : tgNum(value, value >= 100 ? 2 : 4);
+}
+
+function tgAtr(candles: Candle[], period = 14): number {
+  if (candles.length < 2) return 0;
+  const trs: number[] = [];
+  for (let i = Math.max(1, candles.length - period); i < candles.length; i++) {
+    const c = candles[i];
+    const prevClose = candles[i - 1].close;
+    trs.push(Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose)));
+  }
+  return trs.length ? trs.reduce((a, b) => a + b, 0) / trs.length : 0;
+}
+
+/** Parity report mirroring GET /api/data/parity-check exactly. */
+async function tgParityReport(symbol: string, timeframe: string) {
+  const inst = resolveInstrument(symbol);
+  if (!inst) return null;
+  const startedAt = Date.now();
+  let source = 'candleSync-ws';
+  if (inst.marketType === 'binance_spot' || inst.marketType === 'binance_futures') {
+    candleSync.ensureStream(symbol, timeframe);
+  }
+  let candle = candleSync.getLatest(symbol, timeframe);
+  let lastPrice: number | null = null;
+  try {
+    lastPrice = await exchange.fetchFastPrice(symbol);
+  } catch { lastPrice = null; }
+  if (!candle) {
+    try {
+      const klines = await exchange.fetchFastKlines(symbol, timeframe, 2);
+      if (klines && klines.length) {
+        candleSync.seed(symbol, timeframe, klines);
+        candle = candleSync.getLatest(symbol, timeframe);
+        source = 'rest-klines';
+      }
+    } catch { /* explicit unavailable below */ }
+  }
+  if (!candle && lastPrice === null) source = 'unavailable';
+  const snap = orderFlowConnector.getCachedOrRefresh(symbol);
+  const report = buildParityReport(inst, symbol, timeframe, {
+    candle,
+    lastPrice,
+    spreadBps: snap ? snap.spreadBps : null,
+    latencyMs: Date.now() - startedAt,
+    health: candleSync.health(inst, symbol, timeframe),
+    sessionOpen: isSessionOpen(inst),
+    source
+  });
+  return { inst, report, sync: candleSync.stats(symbol, timeframe) };
+}
+
+/** One council + confluence evaluation over fresh candles (260 bars). */
+async function tgEvaluate(symbol: string, timeframe: string) {
+  const state = paperTrader.getState();
+  const candles = await exchange.fetchCandles(symbol, timeframe, 260);
+  if (!candles || candles.length === 0) {
+    throw new Error(`no candles returned for ${symbol} ${timeframe} (feed unavailable)`);
+  }
+  const orderFlow = await orderFlowConnector.fetchSnapshot(symbol).catch(() => null);
+  const council = new MultiAgentTradingCouncil(state.settings).evaluate(
+    candles, symbol, null, null, false,
+    { equity: state.equity, availableCash: state.cashBalance, openPositions: state.positions, orderFlow }
+  );
+  const confluence = ConfluenceEntryEngine.evaluate(candles, symbol, state.settings);
+  const diagnostics = council.signal.diagnostics || confluence.signal.diagnostics || null;
+  const last = candles[candles.length - 1];
+  const atr = council.regime?.atr > 0 ? council.regime.atr : tgAtr(candles);
+  return { state, candles, orderFlow, council, confluence, diagnostics, price: last.close, atr };
+}
+
+type TgEvaluation = Awaited<ReturnType<typeof tgEvaluate>>;
+
+function tgGradeSetup(
+  symbol: string,
+  ev: TgEvaluation,
+  side: 'LONG' | 'SHORT',
+  entry: number,
+  stopLoss?: number,
+  takeProfit?: number
+) {
+  return gradeCandidate({
+    symbol,
+    side,
+    price: entry,
+    atr: ev.atr,
+    stopLoss,
+    takeProfit,
+    diagnostics: ev.diagnostics,
+    regime: ev.council.regime,
+    mtf: null,
+    orderFlow: ev.orderFlow,
+    settings: ev.state.settings
+  });
+}
+
+const TG_GRADE_ORDER: Record<string, number> = { 'A+': 0, A: 1, B: 2, C: 3 };
+
+function buildTelegramControl(): TelegramControl {
+  return {
+    async health() {
+      const st = paperTrader.getState();
+      const stream = exchange.getStreamStats();
+      const tickAge = st.lastTickAt ? Date.now() - st.lastTickAt : null;
+      let parityLine = 'Parity: unavailable';
+      try {
+        const p = await tgParityReport(st.symbol, st.timeframe);
+        parityLine = p
+          ? `Parity (${tgEsc(st.symbol)}): ${p.report.stale ? '⚠️ STALE' : '✅ fresh'} · tick age ${tgAge(p.report.tickAgeMs)} · source ${tgEsc(p.report.source)}${p.report.warnings.length ? ` · ${p.report.warnings.length} warning(s)` : ''}`
+          : `Parity: unknown instrument ${tgEsc(st.symbol)}`;
+      } catch (err) {
+        parityLine = `Parity: unavailable (${tgErrText(err)})`;
+      }
+      const risk = st.riskState;
+      return [
+        `🩺 <b>Health — PAPER</b> (live trading off)`,
+        `Uptime: ${tgUptime()} · Bot: ${st.running ? (st.paused ? '⏸ paused' : '▶️ running') : '⏹ stopped'}`,
+        `Active: <b>${tgEsc(st.symbol)}</b> ${tgEsc(st.timeframe)} · ${tgEsc(st.strategyName)}`,
+        `Equity: $${tgNum(st.equity)} · Open positions: ${st.positions.length} · Pending limits: ${(st.pendingLimitOrders || []).length}`,
+        `Feed: ${tgEsc(exchange.getExchangeName())} · WS streams ${stream.wsActiveStreams} · cached series ${stream.cachedCandleSeries}`,
+        `Last tick: ${st.lastTickAt ? `${tgAge(tickAge)} ago` : 'unavailable (no tick yet)'}`,
+        parityLine,
+        `Circuit breaker: ${st.circuitBreakerTriggered || risk?.emergencyShutdown ? `🛑 TRIGGERED${risk?.killSwitchReason ? ` (${tgEsc(tgTrunc(risk.killSwitchReason, 120))})` : ''}` : '✅ clear'} · Daily PnL: ${tgSigned(risk?.dailyPnl)} (${tgSigned(risk?.dailyPnlPercent)}%)`,
+        `Telegram: ${telegramNotifier.getPublicConfig().configured ? 'configured' : 'not configured'}`
+      ].join('\n');
+    },
+
+    async parity(symbolArg?: string) {
+      const st = paperTrader.getState();
+      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
+      try {
+        const p = await tgParityReport(symbol, st.timeframe);
+        if (!p) return `⚠️ Unknown instrument: <code>${tgEsc(symbolArg || symbol)}</code> — parity unavailable.`;
+        const r = p.report;
+        const lines = [
+          `🧭 <b>Parity — ${tgEsc(symbol)}</b> ${tgEsc(st.timeframe)} ${r.stale ? '⚠️ STALE' : '✅ fresh'}`,
+          `TV: <code>${tgEsc(r.tvSymbol)}</code> · Venue: ${tgEsc(r.venue.exchange)}/${tgEsc(r.venue.marketType)} · Session: ${r.sessionOpen ? 'open' : 'closed'} (${tgEsc(r.timezone)})`,
+          `Last price: ${tgFmtPrice(symbol, r.lastPrice)} · Candle close: ${r.candle ? tgFmtPrice(symbol, r.candle.close) : 'unavailable'}${r.candle ? ` (${r.candle.closed ? 'closed' : 'forming'})` : ''}`,
+          `Tick age: ${tgAge(r.tickAgeMs)} (stale after ${tgAge(r.staleAfterMs)}) · Source: ${tgEsc(r.source)} · Latency: ${r.feedLatencyMs === null ? 'unavailable' : `${r.feedLatencyMs}ms`}`,
+          `Spread: ${r.spreadBps === null ? 'unavailable' : `${tgNum(r.spreadBps, 2)} bps`} · Sync bars: ${p.sync.bars} · gaps: ${p.sync.openGaps} open / ${p.sync.gapsDetected} detected · dropped OOO: ${p.sync.droppedOutOfOrder}`,
+          `Precision: ${r.pricePrecision} dp (${tgEsc(r.precisionSource)}) · Tick: ${tgNum(r.tickSize, 8)}${r.basisBadge ? ` · ⚠️ basis: ${tgEsc(tgTrunc(r.basisNote || 'chart feed differs from execution venue', 140))}` : ''}`
+        ];
+        if (r.warnings.length) lines.push(...r.warnings.map(w => `⚠️ ${tgEsc(w)}`));
+        return lines.join('\n');
+      } catch (err) {
+        return `⚠️ Parity unavailable for <b>${tgEsc(symbol)}</b>: ${tgErrText(err)}`;
+      }
+    },
+
+    async feed() {
+      const st = paperTrader.getState();
+      const stream = exchange.getStreamStats();
+      const sync = candleSync.stats(st.symbol, st.timeframe);
+      const prices = Object.entries(st.priceBySymbol || {}).slice(0, 12);
+      return [
+        `📡 <b>Feed — ${tgEsc(exchange.getExchangeName())}</b> (PAPER)`,
+        `WS streams: ${stream.wsActiveStreams} · Cached candle series: ${stream.cachedCandleSeries}`,
+        `Active ${tgEsc(st.symbol)} ${tgEsc(st.timeframe)}: sync bars ${sync.bars} · last sync tick ${sync.lastTickAt ? `${tgAge(Date.now() - sync.lastTickAt)} ago` : 'unavailable'} · open gaps ${sync.openGaps}`,
+        `Worker last tick: ${st.lastTickAt ? `${tgAge(Date.now() - st.lastTickAt)} ago` : 'unavailable (no tick yet)'} · Poll: ${tgAge(st.pollIntervalMs)}`,
+        prices.length
+          ? `Last prices:\n${prices.map(([sym, px]) => `• ${tgEsc(sym)}: ${tgFmtPrice(sym, px)}`).join('\n')}`
+          : 'Last prices: unavailable (none recorded yet)'
+      ].join('\n');
+    },
+
+    logs(n?: number) {
+      const limit = Math.min(50, Math.max(1, Math.floor(Number(n) || 15)));
+      try {
+        const entries = [...paperTrader.getAuditLogs(limit)].reverse();
+        if (!entries.length) return '🧾 <b>Logs</b>\nNo audit log entries recorded yet.';
+        return [
+          `🧾 <b>Logs</b> (last ${entries.length}, oldest → newest)`,
+          ...entries.map(e =>
+            `<code>${tgEsc(new Date(e.timestamp).toISOString().slice(11, 19))}</code> [${tgEsc(e.level)}] ${tgEsc(tgTrunc(sanitizeForLog(e.message), 200))}`
+          )
+        ].join('\n');
+      } catch (err) {
+        return `⚠️ Logs unavailable: ${tgErrText(err)}`;
+      }
+    },
+
+    rules() {
+      return [
+        `📜 <b>Trading Rules — AetherQuant</b> (summary of TRADING_RULES.md)`,
+        `<b>Grades:</b> A+ 6/6 pillars → 1.0× size · A 5/6 → 0.5× · B/C → no trade, shadow-journal only. Order flow required for A+.`,
+        `<b>Risk:</b> base ≤0.5% equity/trade (grade multipliers never exceed it) · min R:R 2.0 after fees/slippage/spread · correlation cluster = one bet.`,
+        `<b>Entry:</b> retest of broken level/zone after displacement — never chase. Stop beyond invalidation; never widen stop, never average a loser.`,
+        `<b>Gates:</b> session, volatility, high-impact news blackout, correlation cap — any failure = shadow with reason.`,
+        `<b>Discipline:</b> max 3 trades/day · 2 consecutive losses → 60m revenge cooldown · drawdown cuts: −3%→0.5×, −6%→0.25× (never &gt;1.0×, no martingale).`,
+        `<b>Expectancy:</b> bucket (family|grade|session) auto-disables at ≥30 trades with expectancy &lt;0R or PF &lt;1; re-enable = 10-trade probation.`,
+        `<b>Phase 12 gate:</b> 100–200 paper trades under these rules before any live review. Paper is default; live stays OFF.`
+      ].join('\n');
+    },
+
+    version() {
+      let pkgVersion = 'unavailable';
+      try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+        if (typeof pkg?.version === 'string' && pkg.version) pkgVersion = pkg.version;
+      } catch { /* explicit unavailable above */ }
+      const commit = (process.env.GIT_COMMIT || '').trim();
+      return [
+        `🏷️ <b>AetherQuant trading-worker</b>`,
+        `Version: ${tgEsc(pkgVersion)} · Node: ${tgEsc(process.version)}`,
+        `Commit: ${commit ? `<code>${tgEsc(commit)}</code>` : 'unavailable (GIT_COMMIT not set)'}`,
+        `Mode: PAPER (live trading off) · Uptime: ${tgUptime()}`
+      ].join('\n');
+    },
+
+    kill() {
+      try {
+        const st = paperTrader.triggerEmergencyShutdown('Kill switch via Telegram /kill');
+        return [
+          `🛑 <b>Kill switch engaged — PAPER</b>`,
+          `Trading halted and paused; circuit breaker triggered.`,
+          `Open positions: ${st.positions.length} (kill does not flatten — use /flatten to close) · Pending limits: ${(st.pendingLimitOrders || []).length}`,
+          `Use /resetbreakers to clear when ready.`
+        ].join('\n');
+      } catch (err) {
+        return `⚠️ Kill switch failed: ${tgErrText(err)}`;
+      }
+    },
+
+    resetBreakers() {
+      try {
+        const st = paperTrader.resetCircuitBreaker();
+        return `✅ <b>Circuit breakers reset — PAPER</b>\nBreaker cleared, pause lifted. Bot: ${st.running ? 'running' : 'stopped'} · Equity: $${tgNum(st.equity)} · Open positions: ${st.positions.length}.`;
+      } catch (err) {
+        return `⚠️ Reset breakers failed: ${tgErrText(err)}`;
+      }
+    },
+
+    async flatten() {
+      try {
+        const res = await paperTrader.flattenAll('Manual flatten via Telegram');
+        return `${res.ok ? '🧹' : '⚠️'} <b>Flatten — PAPER</b>\n${tgEsc(res.text)}`;
+      } catch (err) {
+        return `⚠️ Flatten failed: ${tgErrText(err)}`;
+      }
+    },
+
+    async closePosition(symbolArg: string) {
+      const symbol = tgNormalizeSymbol(symbolArg);
+      if (!symbol) return '⚠️ Usage: /close &lt;symbol&gt; e.g. /close BTC';
+      try {
+        const res = await paperTrader.closePositionManual(symbol, 'Manual close via Telegram');
+        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
+      } catch (err) {
+        return `⚠️ Close failed for <b>${tgEsc(symbol)}</b>: ${tgErrText(err)}`;
+      }
+    },
+
+    pending() {
+      const pending = paperTrader.getState().pendingLimitOrders || [];
+      if (!pending.length) return '⏳ <b>Pending limit orders</b>\nNone.';
+      return [
+        `⏳ <b>Pending limit orders</b> (${pending.length})`,
+        ...pending.map((o, i) =>
+          `#${i + 1} ${tgEsc(o.side)} <b>${tgEsc(o.symbol)}</b> grade ${tgEsc(o.grade)} · limit ${tgFmtPrice(o.symbol, o.plan.limitPrice)} · SL ${tgFmtPrice(o.symbol, o.plan.stopLoss)} · TP ${tgFmtPrice(o.symbol, o.plan.takeProfit)} · waited ${o.barCounter}/${o.plan.expiryBars} bars`
+        ),
+        `Cancel: /cancelpending &lt;#|symbol|all&gt;`
+      ].join('\n');
+    },
+
+    cancelPending(id?: string) {
+      try {
+        const raw = String(id ?? '').trim();
+        const target = !raw || /^\d+$/.test(raw) || raw.toLowerCase() === 'all'
+          ? (raw || undefined)
+          : (tgNormalizeSymbol(raw) || raw);
+        const res = paperTrader.cancelPendingLimitOrders(target);
+        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
+      } catch (err) {
+        return `⚠️ Cancel pending failed: ${tgErrText(err)}`;
+      }
+    },
+
+    async price(symbolArg: string) {
+      const st = paperTrader.getState();
+      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
+      const inst = resolveInstrument(symbol);
+      let live: number | null = null;
+      try { live = await exchange.fetchFastPrice(symbol); } catch { live = null; }
+      if (live !== null && Number.isFinite(live)) {
+        return `💲 <b>${tgEsc(symbol)}</b>: <b>${tgFmtPrice(symbol, live)}</b>${inst ? ` · TV <code>${tgEsc(inst.tvSymbol)}</code> · session ${isSessionOpen(inst) ? 'open' : 'closed'}` : ''}`;
+      }
+      const cached = st.priceBySymbol?.[symbol];
+      if (typeof cached === 'number' && Number.isFinite(cached)) {
+        return `⚠️ Live price unavailable for <b>${tgEsc(symbol)}</b>. Last known (may be stale): ${tgFmtPrice(symbol, cached)}.`;
+      }
+      return `⚠️ Price unavailable for <b>${tgEsc(symbol)}</b> (feed returned nothing, no cached price).`;
+    },
+
+    async scan() {
+      const st = paperTrader.getState();
+      const timeframe = st.timeframe || '1h';
+      const symbols = [...new Set((st.watchlist || []).map(s => tgNormalizeSymbol(s)).filter(Boolean) as string[])].slice(0, 6);
+      if (!symbols.length) return '⚠️ Scan unavailable: watchlist is empty.';
+      type Row = { symbol: string; gradeOrder: number; rank: number; line: string };
+      const rows: Row[] = await Promise.all(symbols.map(async (symbol): Promise<Row> => {
+        try {
+          const ev = await tgEvaluate(symbol, timeframe);
+          const top = ev.council.rankedOpportunities?.[0];
+          if (!top) {
+            return {
+              symbol, gradeOrder: 9, rank: -Infinity,
+              line: `<b>${tgEsc(symbol)}</b> — no ranked setup · council ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)} · ${tgFmtPrice(symbol, ev.price)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`
+            };
+          }
+          const side = top.side === 'BUY' ? 'LONG' : 'SHORT';
+          const graded = tgGradeSetup(symbol, ev, side, top.entryPrice, top.stopLoss, top.takeProfit);
+          return {
+            symbol, gradeOrder: TG_GRADE_ORDER[graded.grade] ?? 9, rank: top.rankScore,
+            line: `<b>${tgEsc(symbol)}</b> ${side} · Grade <b>${tgEsc(graded.grade)}</b> (${graded.passed}/6)${graded.canOpen ? '' : ' shadow-only'} · rank ${tgNum(top.rankScore, 1)} · entry ${tgFmtPrice(symbol, top.entryPrice)} SL ${tgFmtPrice(symbol, top.stopLoss)} TP ${tgFmtPrice(symbol, top.takeProfit)} · R:R ${tgNum(top.riskRewardRatio)} · council ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`
+          };
+        } catch (err) {
+          return { symbol, gradeOrder: 10, rank: -Infinity, line: `<b>${tgEsc(symbol)}</b> — ⚠️ unavailable: ${tgErrText(err)}` };
+        }
+      }));
+      rows.sort((a, b) => a.gradeOrder - b.gradeOrder || b.rank - a.rank);
+      return [
+        `🔎 <b>Scan — watchlist top ${symbols.length}</b> ${tgEsc(timeframe)} (PAPER, graded; B/C = shadow-only)`,
+        ...rows.map((r, i) => `${i + 1}. ${r.line}`)
+      ].join('\n');
+    },
+
+    async grade(symbolArg: string, tfArg?: string) {
+      const st = paperTrader.getState();
+      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
+      const timeframe = tgTimeframe(tfArg);
+      if (!timeframe) return tgBadTf(tfArg);
+      try {
+        const ev = await tgEvaluate(symbol, timeframe);
+        const top = ev.council.rankedOpportunities?.[0];
+        const sig = ev.council.signal;
+        let side: 'LONG' | 'SHORT' | null = null;
+        let entry = ev.price;
+        let stopLoss: number | undefined;
+        let takeProfit: number | undefined;
+        let setupLine: string;
+        if (top) {
+          side = top.side === 'BUY' ? 'LONG' : 'SHORT';
+          entry = top.entryPrice; stopLoss = top.stopLoss; takeProfit = top.takeProfit;
+          setupLine = `Top ranked setup: ${side} (${tgEsc(top.family)}) · rank ${tgNum(top.rankScore, 1)} · R:R ${tgNum(top.riskRewardRatio)}`;
+        } else if (sig.type === 'BUY' || sig.type === 'SELL') {
+          side = sig.type === 'BUY' ? 'LONG' : 'SHORT';
+          entry = sig.price > 0 ? sig.price : ev.price;
+          stopLoss = sig.stopLoss; takeProfit = sig.takeProfit;
+          setupLine = `No ranked setup — grading the council signal side (${side})${stopLoss && takeProfit ? ' with its levels' : '; signal levels unavailable'}.`;
+        } else {
+          return [
+            `🎓 <b>Grade — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)}`,
+            `No setup: council is ${tgEsc(ev.council.action)} (${tgNum(ev.council.consensusScore, 0)}, ${tgEsc(ev.council.verdict)}) with no ranked opportunity and no directional signal to grade.`,
+            ev.council.vetoReasons.length ? `Veto: ${tgEsc(tgTrunc(ev.council.vetoReasons.join('; '), 260))}` : `Summary: ${tgEsc(tgTrunc(ev.council.summary, 260))}`,
+            `Price: ${tgFmtPrice(symbol, ev.price)} · Regime: ${tgEsc(ev.council.regime.regime)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`
+          ].join('\n');
+        }
+        const graded = tgGradeSetup(symbol, ev, side, entry, stopLoss, takeProfit);
+        const rr = stopLoss && takeProfit && Math.abs(entry - stopLoss) > 0
+          ? Math.abs(takeProfit - entry) / Math.abs(entry - stopLoss) : null;
+        return [
+          `🎓 <b>Grade — ${tgEsc(symbol)} ${side}</b> ${tgEsc(timeframe)}: <b>${tgEsc(graded.grade)}</b> (${graded.passed}/6 pillars)${graded.canOpen ? ' · can open (paper)' : ' · shadow-only'} · size ×${tgNum(graded.sizeMultiplier)}`,
+          setupLine,
+          `Entry ${tgFmtPrice(symbol, entry)} · SL ${stopLoss ? tgFmtPrice(symbol, stopLoss) : 'unavailable'} · TP ${takeProfit ? tgFmtPrice(symbol, takeProfit) : 'unavailable'}${rr !== null ? ` · R:R ${tgNum(rr)}` : ''} · mode ${tgEsc(graded.gradeMode)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`,
+          ...graded.pillars.map(p =>
+            `${p.pass ? '✅' : '❌'} <b>${tgEsc(p.name)}</b>${p.reasons.length ? ` — ${tgEsc(tgTrunc(p.reasons.join('; '), 200))}` : ''}`
+          )
+        ].join('\n');
+      } catch (err) {
+        return `⚠️ Grade unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
+      }
+    },
+
+    async analysis(symbolArg: string, tfArg?: string) {
+      const st = paperTrader.getState();
+      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
+      const timeframe = tgTimeframe(tfArg);
+      if (!timeframe) return tgBadTf(tfArg);
+      try {
+        const ev = await tgEvaluate(symbol, timeframe);
+        try {
+          const b = await AiTradingAnalyst.generateBriefing({
+            symbol,
+            signal: ev.council.signal,
+            diagnostics: ev.diagnostics,
+            regime: ev.council.regime,
+            trades: st.trades || [],
+            rejections: paperTrader.getRejectedSetups(20),
+            initialBalance: st.initialBalance,
+            settings: st.settings,
+            riskConfig: paperTrader.getRiskConfig(),
+            useLlm: false
+          });
+          return [
+            `🧠 <b>Analysis — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)} (PAPER)`,
+            tgEsc(tgTrunc(b.marketSummary, 500)),
+            `<b>Signal:</b> ${tgEsc(tgTrunc(b.entryExplanation, 500))}`,
+            `<b>Rejections:</b> ${tgEsc(tgTrunc(b.rejectionExplanation, 300))}`,
+            `<b>Diagnostics:</b> ${tgEsc(tgTrunc(b.recurringMistakes[0] || 'Nominal', 300))}`,
+            `Council: ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)} · ${tgEsc(ev.council.verdict)} · Price ${tgFmtPrice(symbol, ev.price)}`
+          ].join('\n');
+        } catch {
+          return [
+            `🧠 <b>Analysis — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)} (analyst briefing unavailable; council summary)`,
+            tgEsc(tgTrunc(ev.council.summary, 600)),
+            `Council: ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)} · ${tgEsc(ev.council.verdict)} · Regime ${tgEsc(ev.council.regime.regime)} · Price ${tgFmtPrice(symbol, ev.price)}`
+          ].join('\n');
+        }
+      } catch (err) {
+        return `⚠️ Analysis unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
+      }
+    },
+
+    async council(symbolArg: string, tfArg?: string) {
+      const st = paperTrader.getState();
+      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
+      const timeframe = tgTimeframe(tfArg);
+      if (!timeframe) return tgBadTf(tfArg);
+      try {
+        const ev = await tgEvaluate(symbol, timeframe);
+        const c = ev.council;
+        const lines = [
+          `🏛️ <b>Council — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: <b>${tgEsc(c.action)}</b> · consensus ${tgNum(c.consensusScore, 0)} · ${tgEsc(c.verdict)} · risk ×${tgNum(c.riskMultiplier)}`,
+          `Regime: ${tgEsc(c.regime.regime)} · Price ${tgFmtPrice(symbol, ev.price)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`,
+          tgEsc(tgTrunc(c.summary, 400))
+        ];
+        if (c.votes.length) {
+          lines.push(...c.votes.map(v =>
+            `• ${tgEsc(v.agent)}: <b>${tgEsc(v.vote)}</b> ${tgNum(v.confidence, 0)}%${v.veto ? ' 🛑 VETO' : ''} — ${tgEsc(tgTrunc(v.reason, 160))}`
+          ));
+        } else {
+          lines.push('Votes: unavailable (council warming up or degraded).');
+        }
+        if (c.vetoReasons.length) lines.push(`🛑 Veto: ${tgEsc(tgTrunc(c.vetoReasons.join('; '), 300))}`);
+        if (c.supportingAgents.length) lines.push(`Supporting: ${tgEsc(c.supportingAgents.join(', '))}`);
+        if (c.opposingAgents.length) lines.push(`Opposing: ${tgEsc(c.opposingAgents.join(', '))}`);
+        return lines.join('\n');
+      } catch (err) {
+        return `⚠️ Council unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
+      }
+    },
+
+    watchlist() {
+      const st = paperTrader.getState();
+      const list = st.watchlist || [];
+      return `👁️ <b>Watchlist</b> (${list.length})\n${list.length ? list.map(s => `• ${tgEsc(s)}${s === st.symbol ? ' (active)' : ''}`).join('\n') : '(empty)'}`;
+    },
+
+    addWatch(symbolArg: string) {
+      const symbol = tgNormalizeSymbol(symbolArg);
+      if (!symbol) return '⚠️ Usage: /addwatch &lt;symbol&gt; e.g. /addwatch SOL';
+      try {
+        const res = paperTrader.updateWatchlist('add', symbol);
+        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
+      } catch (err) {
+        return `⚠️ Add to watchlist failed: ${tgErrText(err)}`;
+      }
+    },
+
+    removeWatch(symbolArg: string) {
+      const symbol = tgNormalizeSymbol(symbolArg);
+      if (!symbol) return '⚠️ Usage: /removewatch &lt;symbol&gt; e.g. /removewatch SOL';
+      try {
+        const res = paperTrader.updateWatchlist('remove', symbol);
+        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
+      } catch (err) {
+        return `⚠️ Remove from watchlist failed: ${tgErrText(err)}`;
+      }
+    },
+
+    expectancy() {
+      try {
+        const stats = paperTrader.getExpectancyStats();
+        const t = stats.totals;
+        const pf = t.profitFactor === null
+          ? (t.trades > 0 ? 'n/a (no losses)' : 'unavailable')
+          : tgNum(t.profitFactor);
+        const buckets = [...stats.buckets].sort((a, b) => b.trades - a.trades).slice(0, 8);
+        const sh = stats.shadows;
+        const lines = [
+          `📐 <b>Expectancy — PAPER</b> · grade mode ${tgEsc(stats.gradeMode)}`,
+          t.trades > 0
+            ? `Closed: ${t.trades} · Win rate ${tgNum(t.winRate * 100, 1)}% · Expectancy ${tgSigned(t.expectancyR, 3)}R · Total ${tgSigned(t.totalR)}R · PF ${pf}`
+            : 'Closed: 0 — expectancy unavailable until paper trades close.',
+          `Disabled buckets: ${stats.disabledBuckets.length ? tgEsc(stats.disabledBuckets.join(', ')) : 'none'}`,
+          `Shadows: ${sh.total} total · ${sh.open} open · ${sh.resolved} resolved${sh.resolved > 0 ? ` · shadow expectancy ${tgSigned(sh.overall.expectancyR, 3)}R` : ' · shadow expectancy unavailable (none resolved)'}`
+        ];
+        if (buckets.length) {
+          lines.push('<b>Buckets</b> (family|grade|session):');
+          lines.push(...buckets.map(b =>
+            `• ${tgEsc(b.key)}: ${b.trades} trades · ${tgSigned(b.expectancyR, 3)}R · PF ${b.profitFactor === null ? 'n/a' : tgNum(b.profitFactor)}${b.disabled ? ' 🛑 disabled' : ''}`
+          ));
+        }
+        if (stats.loadWarning) lines.push(`⚠️ ${tgEsc(tgTrunc(stats.loadWarning, 200))}`);
+        return lines.join('\n');
+      } catch (err) {
+        return `⚠️ Expectancy unavailable: ${tgErrText(err)}`;
+      }
+    },
+
+    shadow(n?: number) {
+      const limit = Math.min(30, Math.max(1, Math.floor(Number(n) || 10)));
+      try {
+        const open = paperTrader.getOpenShadows(limit);
+        if (!open.length) return '👻 <b>Open shadows</b>\nNone — no B/C or gated setups are being shadow-tracked right now.';
+        return [
+          `👻 <b>Open shadows</b> (${open.length} shown)`,
+          ...open.map(s => {
+            const recorded = typeof s.recordedAt === 'number' ? s.recordedAt : Date.parse(String(s.recordedAt));
+            const age = Number.isFinite(recorded) && recorded > 0 ? ` · ${tgAge(Date.now() - recorded)} ago` : '';
+            return `• <b>${tgEsc(s.symbol)}</b> ${tgEsc(s.direction)} grade ${tgEsc(s.grade)} · entry ${tgFmtPrice(s.symbol, s.entry)} SL ${tgFmtPrice(s.symbol, s.stopLoss)} TP ${tgFmtPrice(s.symbol, s.takeProfit)}${age} — ${tgEsc(tgTrunc(s.reason, 140))}`;
+          })
+        ].join('\n');
+      } catch (err) {
+        return `⚠️ Shadows unavailable: ${tgErrText(err)}`;
+      }
+    },
+
+    async backtest(symbolArg: string, tfArg?: string, strategyArg?: string) {
+      const st = paperTrader.getState();
+      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
+      const timeframe = tgTimeframe(tfArg);
+      if (!timeframe) return tgBadTf(tfArg);
+      const wanted = String(strategyArg || st.strategyId).trim().toLowerCase();
+      const meta = STRATEGY_CATALOG.find(s => s.id.toLowerCase() === wanted);
+      if (!meta) {
+        return `⚠️ Unknown strategy <code>${tgEsc(strategyArg)}</code>. Allowed: ${STRATEGY_CATALOG.map(s => tgEsc(s.id)).join(', ')}.`;
+      }
+      if (telegramBacktestRunning) return '⏳ A backtest is already running — try again when it finishes.';
+      telegramBacktestRunning = true;
+      try {
+        const candles = await exchange.fetchCandles(symbol, timeframe, 500);
+        if (!candles || candles.length < 50) {
+          return `⚠️ Backtest unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: only ${candles?.length ?? 0} candles returned (need 50+).`;
+        }
+        const settings = st.settings;
+        const engine = new BacktestEngine(
+          createStrategy(meta.id, settings),
+          settings.initialBalance,
+          settings.riskPerTradePercent,
+          settings.useTrailingStop,
+          { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
+          settings
+        );
+        const r = engine.run(candles, symbol);
+        return [
+          `🧪 <b>Backtest — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)} · ${tgEsc(meta.name)}`,
+          `Candles: ${candles.length} (cap 500) · Trades: ${r.totalTrades} (${r.winningTrades}W/${r.losingTrades}L) · Win rate ${tgNum(r.winRate, 1)}%`,
+          `Net PnL: ${tgSigned(r.totalPnl)} (${tgSigned(r.totalPnlPercent)}%) · Final $${tgNum(r.finalBalance)} from $${tgNum(r.initialBalance)}`,
+          `PF: ${tgNum(r.profitFactor)} · Max DD: ${tgNum(r.maxDrawdownPercent)}% · Sharpe: ${tgNum(r.sharpeRatio)} · Expectancy/trade: $${tgSigned(r.expectancy)}`,
+          `Fees: $${tgNum(r.totalFeesPaid)} · Slippage: $${tgNum(r.totalSlippageCost)}`,
+          `Backtest only — not a promise of future returns. Paper mode unchanged.`
+        ].join('\n');
+      } catch (err) {
+        return `⚠️ Backtest failed for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
+      } finally {
+        telegramBacktestRunning = false;
+      }
+    },
+
+    settings() {
+      const st = paperTrader.getState();
+      const current = st.settings as unknown as Record<string, unknown>;
+      const lines = Object.entries(SETTING_SPECS).map(([key, spec]) => {
+        const v = current[key];
+        return `• <code>${tgEsc(key)}</code> (${tgEsc(spec.label)}): <b>${v === undefined ? 'unavailable' : tgEsc(String(v))}</b>`;
+      });
+      return [
+        `⚙️ <b>Settings — PAPER</b> · ${tgEsc(st.symbol)} ${tgEsc(st.timeframe)} · ${tgEsc(st.strategyName)}`,
+        ...lines,
+        `Change: /set &lt;key&gt; &lt;value&gt; (risk-raising changes need confirmation).`
+      ].join('\n');
+    },
+
+    validateSetting(key: string, value: string) {
+      const mappedKey = String(key ?? '').trim() === 'riskPercent' ? 'riskPerTradePercent' : key;
+      const current = paperTrader.getState().settings as unknown as Record<string, unknown>;
+      return validateTelegramSetting(mappedKey, value, current);
+    },
+
+    applySetting(key: string, value: unknown) {
+      const mappedKey = String(key ?? '').trim() === 'riskPercent' ? 'riskPerTradePercent' : key;
+      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+        return `⚠️ Invalid value for <code>${tgEsc(key)}</code> — nothing changed.`;
+      }
+      try {
+        const current = paperTrader.getState().settings as unknown as Record<string, unknown>;
+        const validation = validateTelegramSetting(mappedKey, value, current);
+        if (!validation.ok) return `⚠️ ${tgEsc(validation.error)} — nothing changed.`;
+        const { settings: next } = paperTrader.applySettingsPatch(
+          { [validation.key]: validation.value } as Partial<StrategySettings>
+        );
+        const appliedValue = (next as unknown as Record<string, unknown>)[validation.key];
+        if (String(appliedValue) !== String(validation.value)) {
+          return `⚠️ <code>${tgEsc(validation.key)}</code> was not applied (patch rejected/clamped by worker): still <b>${tgEsc(String(appliedValue ?? 'unavailable'))}</b>.`;
+        }
+        return `✅ <b>${tgEsc(validation.label)}</b> (<code>${tgEsc(validation.key)}</code>): ${tgEsc(String(validation.oldValue ?? 'unavailable'))} → <b>${tgEsc(String(appliedValue))}</b>${validation.clamped ? ' (clamped to allowed range)' : ''} — PAPER settings updated.`;
+      } catch (err) {
+        return `⚠️ Apply setting failed: ${tgErrText(err)} — nothing changed.`;
+      }
+    },
+
+    strategy(arg?: string) {
+      const st = paperTrader.getState();
+      const wanted = String(arg ?? '').trim().toLowerCase();
+      if (wanted) {
+        const meta = STRATEGY_CATALOG.find(s => s.id.toLowerCase() === wanted || s.name.toLowerCase() === wanted);
+        if (!meta) return `⚠️ Unknown strategy <code>${tgEsc(arg)}</code>. Allowed: ${STRATEGY_CATALOG.map(s => tgEsc(s.id)).join(', ')}.`;
+        return `🧩 <b>${tgEsc(meta.name)}</b> (<code>${tgEsc(meta.id)}</code>)${meta.id === st.strategyId ? ' — current' : ''}\n${tgEsc(meta.description)}`;
+      }
+      return [
+        `🧩 <b>Strategies</b> (current: <code>${tgEsc(st.strategyId)}</code>)`,
+        ...STRATEGY_CATALOG.map(s =>
+          `${s.id === st.strategyId ? '▶️' : '•'} <code>${tgEsc(s.id)}</code> — ${tgEsc(s.name)}`
+        ),
+        `Switch: /setstrategy &lt;id&gt;`
+      ].join('\n');
+    },
+
+    setStrategy(id: string) {
+      const wanted = String(id ?? '').trim().toLowerCase();
+      const meta = STRATEGY_CATALOG.find(s => s.id.toLowerCase() === wanted);
+      if (!meta) {
+        return `⚠️ Unknown strategy <code>${tgEsc(id)}</code>. Allowed: ${STRATEGY_CATALOG.map(s => tgEsc(s.id)).join(', ')}.`;
+      }
+      try {
+        const before = paperTrader.getState();
+        const after = paperTrader.configure({ strategyId: meta.id });
+        return `✅ Strategy: <code>${tgEsc(before.strategyId)}</code> → <b>${tgEsc(after.strategyName)}</b> (<code>${tgEsc(after.strategyId)}</code>) — PAPER.`;
+      } catch (err) {
+        return `⚠️ Set strategy failed: ${tgErrText(err)}`;
+      }
+    },
+
+    addAlert(symbolArg: string, direction: 'above' | 'below', alertPrice: number, chatId: string) {
+      const symbol = tgNormalizeSymbol(symbolArg);
+      if (!symbol) return '⚠️ Usage: /alert &lt;symbol&gt; &lt;above|below&gt; &lt;price&gt;';
+      if (direction !== 'above' && direction !== 'below') {
+        return `⚠️ Alert direction must be <code>above</code> or <code>below</code>, got <code>${tgEsc(direction)}</code>.`;
+      }
+      if (!Number.isFinite(alertPrice) || alertPrice <= 0) {
+        return `⚠️ Alert price must be a positive number, got <code>${tgEsc(String(alertPrice))}</code>.`;
+      }
+      try {
+        const alert = telegramAlertStore.add({ symbol, direction, price: alertPrice, chatId });
+        return `🔔 Alert set: <b>${tgEsc(alert.symbol)}</b> ${tgEsc(alert.direction)} <b>${tgFmtPrice(alert.symbol, alert.price)}</b> · id <code>${tgEsc(alert.id)}</code> (checked every 20s, fires once).`;
+      } catch (err) {
+        return `⚠️ Add alert failed: ${tgErrText(err)}`;
+      }
+    },
+
+    listAlerts(chatId: string) {
+      try {
+        const alerts = telegramAlertStore.list(chatId);
+        if (!alerts.length) return '🔔 <b>Price alerts</b>\nNone set. Add: /alert &lt;symbol&gt; &lt;above|below&gt; &lt;price&gt;';
+        return [
+          `🔔 <b>Price alerts</b> (${alerts.length})`,
+          ...alerts.map(a =>
+            `• <code>${tgEsc(a.id)}</code> <b>${tgEsc(a.symbol)}</b> ${tgEsc(a.direction)} ${tgFmtPrice(a.symbol, a.price)} · set ${tgAge(Date.now() - a.createdAt)} ago`
+          ),
+          `Delete: /delalert &lt;id&gt;`
+        ].join('\n');
+      } catch (err) {
+        return `⚠️ List alerts failed: ${tgErrText(err)}`;
+      }
+    },
+
+    deleteAlert(id: string, chatId: string) {
+      try {
+        const removed = telegramAlertStore.remove(String(id ?? '').trim(), chatId);
+        return removed
+          ? `✅ Alert <code>${tgEsc(id)}</code> deleted.`
+          : `⚠️ No alert <code>${tgEsc(id)}</code> found for this chat.`;
+      } catch (err) {
+        return `⚠️ Delete alert failed: ${tgErrText(err)}`;
+      }
+    }
+  };
+}
+
+/** 20s price-alert checker: configured chat only, never crashes the server. */
+async function checkTelegramPriceAlerts(): Promise<void> {
+  if (telegramAlertCheckRunning) return;
+  telegramAlertCheckRunning = true;
+  try {
+    const symbols = [...new Set(telegramAlertStore.list().map(a => a.symbol))];
+    if (!symbols.length) return;
+    const priceBySymbol: Record<string, number> = {};
+    await Promise.all(symbols.map(async symbol => {
+      try {
+        const px = await exchange.fetchFastPrice(symbol);
+        if (px !== null && Number.isFinite(px)) priceBySymbol[symbol] = px;
+      } catch { /* symbol skipped this round; alert stays armed */ }
+    }));
+    if (!Object.keys(priceBySymbol).length) return;
+    const triggered = telegramAlertStore.checkPrices(priceBySymbol);
+    for (const alert of triggered) {
+      const current = priceBySymbol[alert.symbol];
+      await telegramNotifier.sendFormattedHtml(
+        `🔔 <b>Price alert — ${tgEsc(alert.symbol)}</b>\n${tgEsc(alert.symbol)} is now <b>${tgFmtPrice(alert.symbol, current)}</b> (${tgEsc(alert.direction)} your ${tgFmtPrice(alert.symbol, alert.price)} alert, id <code>${tgEsc(alert.id)}</code>).`,
+        `price-alert:${alert.id}`,
+        24 * 60 * 60 * 1000
+      ).catch(() => null);
+    }
+  } catch {
+    // Alert checking must never crash the server.
+  } finally {
+    telegramAlertCheckRunning = false;
+  }
+}
+
+if (!telegramAlertTimer) {
+  telegramAlertTimer = setInterval(() => { void checkTelegramPriceAlerts(); }, 20_000);
+  telegramAlertTimer.unref();
+}
+
 function buildTelegramCommandContext() {
   return {
+    control: buildTelegramControl(),
     getState: () => paperTrader.getState(),
     startBot: () => paperTrader.start(),
     pauseBot: () => paperTrader.pause('Paused via Telegram /pause'),
@@ -2246,6 +3025,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     if (url.pathname === '/api/worker/position/tpsl' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const state = paperTrader.updatePositionTargets({
+        symbol: body.symbol ? String(body.symbol) : undefined,
         stopLoss: body.stopLoss !== undefined ? Number(body.stopLoss) : undefined,
         takeProfit: body.takeProfit !== undefined ? Number(body.takeProfit) : undefined,
         slPercent: body.slPercent !== undefined ? Number(body.slPercent) : undefined,

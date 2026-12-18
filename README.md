@@ -40,3 +40,27 @@ checkout that is intentionally not committed to this repo (it is listed in
 without it those scripts will fail and the dashboard's Order Flow view stays
 offline. Everything else (paper trading, council, backtester, Telegram)
 runs without it.
+
+## Telegram Mobile Control
+
+The whole paper-trading project can be controlled from Telegram. Set
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (see `.env.example`), start
+`npm run web`, then send `/menu` to your bot for inline buttons or `/help`
+for the full catalogue:
+
+- **Status:** `/status /health /parity [SYM] /feed /logs [n] /rules /version`
+- **Control:** `/pause /resume /kill /resetbreakers /flatten /close SYM /closeall /pending /cancelpending [id|all]`
+- **Portfolio:** `/positions /pnl /trades [n] /balance /report [daily|weekly]`
+- **Market:** `/price SYM /scan /grade SYM [tf] /analysis SYM [tf] /council SYM /watchlist /addwatch SYM /removewatch SYM /premarket /predict`
+- **Quant:** `/expectancy /shadow [n] /backtest SYM [tf] [strategy]`
+- **Settings:** `/settings /set <key> <value> /strategy [set <id>]`
+- **Alerts:** `/alert SYM above|below PRICE /alerts /delalert ID`
+- **Chat:** `/ask <question>` or type freely; `/clear` resets chat memory.
+
+Security: only the paired chat (plus optional `TELEGRAM_ALLOWED_CHAT_IDS` /
+`TELEGRAM_ALLOWED_USER_IDS`) can command the bot; destructive actions and
+risk-raising settings require a single-use button confirmation; commands are
+rate-limited and audit-logged to `data/telegram_audit.jsonl`. Live/real-money
+trading can never be enabled from Telegram, and secrets are never accepted
+or echoed via chat. Pairing a new chat is opt-in: set
+`TELEGRAM_ALLOW_PAIRING=true` once, send `/start`, then turn it off.
