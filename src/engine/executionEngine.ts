@@ -368,10 +368,10 @@ export class ExecutionEngine {
     const maePrice = pos.maePrice ?? pos.entryPrice;
     const mfePrice = pos.mfePrice ?? pos.entryPrice;
     const maePercent = pos.entryPrice > 0
-      ? (side === 'LONG' ? ((maePrice - pos.entryPrice) / pos.entryPrice) * 100 : ((pos.entryPrice - maePrice) / pos.entryPrice) * 100)
+      ? Math.max(0, side === 'LONG' ? ((pos.entryPrice - maePrice) / pos.entryPrice) * 100 : ((maePrice - pos.entryPrice) / pos.entryPrice) * 100)
       : 0;
     const mfePercent = pos.entryPrice > 0
-      ? (side === 'LONG' ? ((mfePrice - pos.entryPrice) / pos.entryPrice) * 100 : ((pos.entryPrice - mfePrice) / pos.entryPrice) * 100)
+      ? Math.max(0, side === 'LONG' ? ((mfePrice - pos.entryPrice) / pos.entryPrice) * 100 : ((pos.entryPrice - mfePrice) / pos.entryPrice) * 100)
       : 0;
 
     this.recentOrderKeys.set(idempotencyKey, now);

@@ -18,7 +18,7 @@
     "orderflow:build": "npm --prefix order-flow-screener run build -- --webpack",
     "orderflow:dev": "npm --prefix order-flow-screener run dev -- -p 4568",
     "orderflow:start": "npm --prefix order-flow-screener run start -- -p 4568",
-    "test": "node --test test/sniperAndRiskUpgrade.test.js test/marketIntelligenceCenter.test.js test/historicalStrategies.test.js test/quantAndDex.test.js test/platformUpgrade.test.js test/circuitBreakerRollover.test.js test/marketSessionDetection.test.js"
+    "test": "node --test test/agentSkillsIntegration.test.js test/tradeEntryToolkit.test.js test/tradeIndication.test.js test/sniperAndRiskUpgrade.test.js test/marketIntelligenceCenter.test.js test/historicalStrategies.test.js test/quantAndDex.test.js test/platformUpgrade.test.js test/circuitBreakerRollover.test.js test/marketSessionDetection.test.js"
   },
   "keywords": [
     "algorithmic-trading",

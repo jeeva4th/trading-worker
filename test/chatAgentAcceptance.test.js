@@ -34,6 +34,9 @@ function makeCandles(count = 120, trend = 1, stale = false) {
 function createHarness() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-chat-accept-'));
   const now = Date.now();
+  const d = new Date(now);
+  const utcDayStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  const todayTs = offsetMs => Math.max(utcDayStart + 500, now - offsetMs);
   const state = {
     symbol: 'XAU/USD',
     timeframe: '15m',
@@ -44,15 +47,15 @@ function createHarness() {
     lastPrice: 2650,
     positions: [],
     orders: [
-      { id: 'ord-1', idempotencyKey: 'k1', symbol: 'BTC/USDT', side: 'LONG', action: 'OPEN', status: 'PENDING', requestedPrice: 45000, requestedQty: 0.02, filledQty: 0, feePaid: 0, slippageCost: 0, spreadCost: 0, createdAt: now - 60000, updatedAt: now - 60000, reason: 'Limit entry' }
+      { id: 'ord-1', idempotencyKey: 'k1', symbol: 'BTC/USDT', side: 'LONG', action: 'OPEN', status: 'PENDING', requestedPrice: 45000, requestedQty: 0.02, filledQty: 0, feePaid: 0, slippageCost: 0, spreadCost: 0, createdAt: todayTs(60000), updatedAt: todayTs(60000), reason: 'Limit entry' }
     ],
     trades: [
-      { id: 't1', symbol: 'ETH/USDT', type: 'SHORT', entryPrice: 1430, exitPrice: 1438, amount: 8, pnl: -64, pnlPercent: -0.55, stopLoss: 1437, takeProfit: 1410, entryTime: now - 3600000, exitTime: now - 1800000, exitReason: 'Stop Loss Hit (1437.00)', strategyId: 'multi_agent_council', timeframe: '15m' },
-      { id: 't2', symbol: 'SOL/USDT', type: 'SHORT', entryPrice: 61.0, exitPrice: 61.36, amount: 180, pnl: -64.8, pnlPercent: -0.59, stopLoss: 61.35, takeProfit: 60.0, entryTime: now - 7200000, exitTime: now - 5400000, exitReason: 'Stop Loss Hit (61.35)', strategyId: 'multi_agent_council', timeframe: '15m' },
-      { id: 't3', symbol: 'XRP/USDT', type: 'SHORT', entryPrice: 0.768, exitPrice: 0.772, amount: 14000, pnl: -56, pnlPercent: -0.52, stopLoss: 0.772, takeProfit: 0.755, entryTime: now - 10800000, exitTime: now - 9000000, exitReason: 'Stop Loss Hit (0.772)', strategyId: 'multi_agent_council', timeframe: '15m' }
+      { id: 't1', symbol: 'ETH/USDT', type: 'SHORT', entryPrice: 1430, exitPrice: 1438, amount: 8, pnl: -64, pnlPercent: -0.55, stopLoss: 1437, takeProfit: 1410, entryTime: todayTs(3600000), exitTime: todayTs(1800000), exitReason: 'Stop Loss Hit (1437.00)', strategyId: 'multi_agent_council', timeframe: '15m' },
+      { id: 't2', symbol: 'SOL/USDT', type: 'SHORT', entryPrice: 61.0, exitPrice: 61.36, amount: 180, pnl: -64.8, pnlPercent: -0.59, stopLoss: 61.35, takeProfit: 60.0, entryTime: todayTs(7200000), exitTime: todayTs(5400000), exitReason: 'Stop Loss Hit (61.35)', strategyId: 'multi_agent_council', timeframe: '15m' },
+      { id: 't3', symbol: 'XRP/USDT', type: 'SHORT', entryPrice: 0.768, exitPrice: 0.772, amount: 14000, pnl: -56, pnlPercent: -0.52, stopLoss: 0.772, takeProfit: 0.755, entryTime: todayTs(10800000), exitTime: todayTs(9000000), exitReason: 'Stop Loss Hit (0.772)', strategyId: 'multi_agent_council', timeframe: '15m' }
     ],
     rejectedSetups: [
-      { timestamp: now - 300000, symbol: 'NIFTY50', timeframe: '15m', strategyId: 'multi_agent_council', side: 'HOLD', price: 24500, score: 42, reasons: ['MARKET_CLOSED outside NSE 09:15-15:30 IST'], regime: 'RANGE', riskCheckPassed: true }
+      { timestamp: todayTs(300000), symbol: 'NIFTY50', timeframe: '15m', strategyId: 'multi_agent_council', side: 'HOLD', price: 24500, score: 42, reasons: ['MARKET_CLOSED outside NSE 09:15-15:30 IST'], regime: 'RANGE', riskCheckPassed: true }
     ],
     watchlist: ['XAU/USD', 'BTC/USDT', 'ETH/USDT'],
     settings: {

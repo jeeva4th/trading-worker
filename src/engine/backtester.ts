@@ -158,13 +158,14 @@ export class BacktestEngine {
           );
 
           if (closeRes.executed && closeRes.trade) {
+            const combinedTradePnl = (position.partialRealizedPnl || 0) + closeRes.trade.pnl;
             cashBalance += closeRes.cashDelta;
             totalFeesPaid += closeRes.order.feePaid;
             totalSlippageCost += closeRes.order.slippageCost;
             trades.push(closeRes.trade);
             position = closeRes.remainingPosition;
             if (!position) {
-              riskManager.recordTradeClosed(closeRes.trade.pnl, cashBalance, currentCandle.timestamp);
+              riskManager.recordTradeClosed(combinedTradePnl, cashBalance, currentCandle.timestamp);
             }
           }
         }

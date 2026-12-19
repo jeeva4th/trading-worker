@@ -17,3 +17,17 @@
 | 13 | Trade Opportunity Scanner | Opportunity Intelligence | `specializedAgents.ts` | Evaluates 10 strategy families via `OpportunityRankingEngine` |
 | 14 | Trade Exit Specialist | Trading Operations | `specializedAgents.ts` | Regime-adaptive trailing ATR, partial TP, break-even |
 | 15 | Self-Improvement Intel | Learning Intelligence | `specializedAgents.ts` | Post-trade memory, agent IQ, mistake/pattern feedback |
+
+## Skill-to-Agent Bindings (`src/agents/skillRegistry.ts`)
+- **Market Structure Analyst**: `smc`, `technical-analyst`, `channel-trading`, `triangle-patterns`, `wedge-patterns`
+- **Liquidity Intelligence**: `smc`, `double-top-bottom`, `head-and-shoulders`
+- **Technical Analyst**: `technical-analyst`, `channel-trading`, `cup-and-handle`, `flag-pennant`, `triangle-patterns`, `wedge-patterns`, `uptrend-analyzer`
+- **Price Action Specialist**: `candlestick`, `smc`, `double-top-bottom`, `head-and-shoulders`, `flag-pennant`, `wedge-patterns`
+- **Strategy Director**: `technical-analyst`, `market-breadth-analyzer`, `market-top-detector`, `uptrend-analyzer`, `mit-trader`
+- **Market Regime Detector**: `market-breadth-analyzer`, `uptrend-analyzer`, `market-top-detector`, `breadth-chart-analyst`
+- **Volume & Order Flow**: `technical-analyst`, `market-top-detector`, `smc`
+- **Multi-Timeframe Analyst**: `technical-analyst`, `channel-trading`, `smc`
+- **Trade Opportunity Scanner**: `cup-and-handle`, `flag-pennant`, `triangle-patterns`, `wedge-patterns`, `double-top-bottom`, `head-and-shoulders`, `channel-trading`, `candlestick`, `smc`
+- **Risk Management Specialist**: `ml4t-kill-switch`, `ml4t-position-sizing`, `ml4t-cost-model`
+- **Self-Improvement Intel**: `ml4t-walk-forward-cv`, `ml4t-cost-model`, `mit-trader`
+- **QuantChatAgent**: Dynamically injects matching `.agents/skills/*/SKILL.md` frameworks into LLM & deterministic market briefings (`GET /api/skills`)

@@ -336,7 +336,13 @@ export class IndianMarketDataService {
     const upper = symbolOrId.trim().toUpperCase();
     const indexDef = getIndexById(upper);
     if (indexDef) return indexDef.yahooTicker;
-    if (upper.startsWith('^') || upper.endsWith('.NS') || upper.endsWith('.BO') || upper.includes('=')) {
+    if (
+      upper.startsWith('^') ||
+      upper.endsWith('.NS') ||
+      upper.endsWith('.BO') ||
+      upper.includes('=') ||
+      /-[A-Z]{3,5}$/.test(upper)
+    ) {
       return upper;
     }
     if (upper.startsWith('NSE:')) return `${upper.slice(4)}.NS`;

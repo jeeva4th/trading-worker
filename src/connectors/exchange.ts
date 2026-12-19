@@ -45,6 +45,7 @@ export class ExchangeConnector {
   private marketsLoaded = { spot: false, future: false };
   private indianMarket = new IndianMarketConnector();
   private wsManager: BinanceWsStreamManager | null;
+  private binanceRestCooldownUntil = 0;
 
   constructor(exchangeId: string = 'binance', enableWebSocket = true) {
     this.exchangeId = exchangeId.toLowerCase();
@@ -81,13 +82,43 @@ export class ExchangeConnector {
     return { client: this.spotExchange, marketSymbol: inst.ccxtSymbol, isFuture: false, restSymbol: inst.restSymbol };
   }
 
+  private recordBinanceCooldown(statusOrText: number | string): void {
+    const now = Date.now();
+    if (typeof statusOrText === 'string') {
+      const m = statusOrText.match(/banned until (\d{10,15})/i);
+      if (m) {
+        const until = Number(m[1]);
+        this.binanceRestCooldownUntil = Math.max(
+          this.binanceRestCooldownUntil,
+          Math.min(now + 15 * 60_000, Math.max(now + 60_000, until))
+        );
+        return;
+      }
+      if (/418|429|-1003|too many requests|teapot/i.test(statusOrText)) {
+        this.binanceRestCooldownUntil = Math.max(this.binanceRestCooldownUntil, now + 90_000);
+      }
+      return;
+    }
+    if (statusOrText === 418 || statusOrText === 429) {
+      this.binanceRestCooldownUntil = Math.max(this.binanceRestCooldownUntil, now + (statusOrText === 418 ? 120_000 : 45_000));
+    }
+  }
+
   private async fetchWithRetry(url: string, retries = 2, timeoutMs = 7000): Promise<Response | null> {
+    if (url.includes('binance.com') && Date.now() < this.binanceRestCooldownUntil) {
+      return null;
+    }
     for (let attempt = 0; attempt <= retries; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const res = await fetch(url, { signal: controller.signal });
         if (res.ok) return res;
+        if (res.status === 418 || res.status === 429) {
+          const bodyTxt = await res.text().catch(() => '');
+          this.recordBinanceCooldown(bodyTxt || res.status);
+          return null;
+        }
         if (res.status >= 400 && res.status < 429) return null;
       } catch {
         // Retry with small backoff
@@ -107,12 +138,17 @@ export class ExchangeConnector {
     }
     if (this.exchangeId !== 'binance') return null;
 
-    if (this.wsManager && limit <= 2) {
+    if (this.wsManager) {
       this.wsManager.ensureKlineStream(symbol, timeframe);
-      const wsCandle = this.wsManager.getFreshLatestCandle(symbol, timeframe);
-      if (wsCandle) {
-        return [wsCandle];
+      if (limit <= 2) {
+        const wsCandle = this.wsManager.getFreshLatestCandle(symbol, timeframe);
+        if (wsCandle) {
+          return [wsCandle];
+        }
       }
+    }
+    if (Date.now() < this.binanceRestCooldownUntil) {
+      return null;
     }
 
     const { isFuture, restSymbol } = this.resolveTarget(symbol);
@@ -189,12 +225,13 @@ export class ExchangeConnector {
       }
     }
 
-    if (isGoldSymbol(symbol)) {
-      const yahooGold = await indianDataService.fetchNormalizedQuote('XAUUSD=X').catch(() => null)
-        || await indianDataService.fetchNormalizedQuote('GC=F').catch(() => null);
-      if (yahooGold?.price != null && Number.isFinite(yahooGold.price)) {
-        this.priceCache.set(symbol, { price: yahooGold.price, expiresAt: Date.now() + 3000 });
-        return yahooGold.price;
+    if (isGoldSymbol(symbol) || getYahooFallbackSymbols(symbol).length > 0) {
+      for (const ySym of getYahooFallbackSymbols(symbol)) {
+        const yahooQ = await indianDataService.fetchNormalizedQuote(ySym).catch(() => null);
+        if (yahooQ?.price != null && Number.isFinite(yahooQ.price)) {
+          this.priceCache.set(symbol, { price: yahooQ.price, expiresAt: Date.now() + 3000 });
+          return yahooQ.price;
+        }
       }
     }
     return null;
@@ -218,6 +255,9 @@ export class ExchangeConnector {
     let candles = await this.fetchFastKlines(symbol, timeframe, limit).catch(() => null);
     if (!candles || candles.length === 0) {
       try {
+        if (this.exchangeId === 'binance' && Date.now() < this.binanceRestCooldownUntil) {
+          throw new Error('Binance REST cooldown active');
+        }
         const { client, marketSymbol } = this.resolveTarget(symbol);
         const raw = await client.fetchOHLCV(marketSymbol, timeframe, undefined, limit);
         candles = raw.map(([timestamp, open, high, low, close, volume]) => ({
@@ -228,7 +268,8 @@ export class ExchangeConnector {
           close: Number(close),
           volume: Number(volume)
         }));
-      } catch (err) {
+      } catch (err: any) {
+        this.recordBinanceCooldown(err?.message || String(err));
         for (const ySym of getYahooFallbackSymbols(symbol)) {
           const yahooRes = await indianDataService.fetchCandles(ySym, timeframe, Math.min(limit, 700)).catch(() => null);
           if (yahooRes?.candles && yahooRes.candles.length > 0) {
@@ -236,7 +277,7 @@ export class ExchangeConnector {
             break;
           }
         }
-        if ((!candles || candles.length === 0) && isGoldSymbol(symbol)) {
+        if ((!candles || candles.length === 0) && isGoldSymbol(symbol) && Date.now() >= this.binanceRestCooldownUntil) {
           try {
             const rawPaxg = await this.spotExchange.fetchOHLCV('PAXG/USDT', timeframe, undefined, limit);
             candles = rawPaxg.map(([timestamp, open, high, low, close, volume]) => ({
@@ -297,8 +338,12 @@ export class ExchangeConnector {
       }
     }
     try {
+      if (this.exchangeId === 'binance' && Date.now() < this.binanceRestCooldownUntil) {
+        throw new Error('Binance REST cooldown active');
+      }
       return await client.fetchTicker(marketSymbol);
-    } catch (err) {
+    } catch (err: any) {
+      this.recordBinanceCooldown(err?.message || String(err));
       for (const ySym of getYahooFallbackSymbols(symbol)) {
         const q = await indianDataService.fetchNormalizedQuote(ySym).catch(() => null);
         if (q?.price != null) {

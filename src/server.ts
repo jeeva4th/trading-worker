@@ -32,7 +32,9 @@ import { formatPreMarketTelegramHtml, MarketOpenNotifier } from './notifications
 import { AssetPredictor, DEFAULT_PREDICTION_ASSETS } from './intelligence/assetPredictor';
 import { createStrategy, EmaVwapLiquidityStrategy, STRATEGY_CATALOG } from './strategies';
 import { ConfluenceEntryEngine } from './engine/confluenceEngine';
+import { TradeEntryToolkit } from './engine/tradeEntryToolkit';
 import { MultiAgentTradingCouncil } from './agents/tradingCouncil';
+import { AgentSkillRegistry } from './agents/skillRegistry';
 import { ALL_MTF_TIMEFRAMES, AutonomousMtfCoordinator, MtfTimeframe } from './agents/autonomousMtfAgents';
 import { globalPerfMonitor } from './monitoring/perfMonitor';
 import { Candle, DEFAULT_STRATEGY_SETTINGS, StrategyId, StrategySettings } from './types';
@@ -43,6 +45,7 @@ import { DexPoolAggregator, DexRiskScorer } from './dex';
 import { EconomicNewsEngine, sharedMacroIntelBridge } from './news';
 import { buildAgentLensPacket, parseAgentLensWebhook } from './intelligence/agentLens';
 import { buildMarketIntelligenceCenterSnapshot } from './intelligence/marketIntelligenceCenter';
+import { TradeIndicationEngine } from './intelligence/tradeIndicationEngine';
 import { TradeDiscoveryEngine } from './intelligence/tradeDiscoveryEngine';
 import { sharedIntelligenceMemory } from './intelligence/intelligenceMemory';
 import { evaluateIntelligenceImpactAB } from './intelligence/intelligenceBacktester';
@@ -1098,6 +1101,142 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/skills' && req.method === 'GET') {
+      const reload = url.searchParams.get('reload') === 'true';
+      if (reload) AgentSkillRegistry.loadSkills(undefined, true);
+      const skills = AgentSkillRegistry.getAllSkills().map(s => ({
+        name: s.name,
+        category: s.category,
+        description: s.description,
+        author: s.author,
+        version: s.version,
+        license: s.license,
+        keyRules: s.keyRules,
+        references: s.references
+      }));
+      sendJson(res, 200, {
+        ok: true,
+        totalSkills: skills.length,
+        skills,
+        agentBindings: AgentSkillRegistry.getAgentSkillMatrix()
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/trade/entry-plan' && (req.method === 'GET' || req.method === 'POST')) {
+      const state = paperTrader.getState();
+      const body = (req.method === 'POST' ? await readJsonBody(req).catch(() => ({})) : {}) as Record<string, any>;
+      const symbol = String(url.searchParams.get('symbol') || body.symbol || state.symbol || 'XAU/USD');
+      const timeframe = String(url.searchParams.get('timeframe') || body.timeframe || state.timeframe || '15m');
+      const rawSide = String(url.searchParams.get('side') || body.side || 'BUY').toUpperCase();
+      const side: 'BUY' | 'SELL' = rawSide === 'SELL' ? 'SELL' : 'BUY';
+      const candles = await exchange.fetchCandles(symbol, timeframe, 120).catch(() => []);
+      const riskSnap = paperTrader.getRiskSnapshot();
+      const equity = Number(body.accountEquity ?? url.searchParams.get('equity') ?? state.equity ?? 10000);
+      const riskPercent = Number(body.riskPercent ?? url.searchParams.get('riskPercent') ?? 0.5);
+      const plan = TradeEntryToolkit.evaluate({
+        symbol,
+        side,
+        candles,
+        accountEquity: Number.isFinite(equity) && equity > 0 ? equity : 10000,
+        riskPercent: Number.isFinite(riskPercent) && riskPercent > 0 ? riskPercent : 0.5,
+        dailyPnlPercent: riskSnap.dailyPnlPercent || 0,
+        consecutiveLosses: riskSnap.consecutiveLosses || 0,
+        openPositions: state.positions || [],
+        customEntryPrice: body.entryPrice ? Number(body.entryPrice) : undefined,
+        customStopLoss: body.stopLoss ? Number(body.stopLoss) : undefined,
+        customTakeProfit: body.takeProfit ? Number(body.takeProfit) : undefined
+      });
+      sendJson(res, 200, { ok: true, plan });
+      return true;
+    }
+
+    if (url.pathname === '/api/indication' && req.method === 'GET') {
+      const state = paperTrader.getState();
+      const symbol = String(url.searchParams.get('symbol') || state.symbol || 'XAU/USD');
+      const timeframe = String(url.searchParams.get('timeframe') || state.timeframe || '1h');
+      const riskPercent = Number(url.searchParams.get('riskPercent') ?? 0.5);
+      const htfMap: Record<string, string> = { '1m': '15m', '5m': '15m', '15m': '1h', '1h': '4h', '4h': '1d', '1d': '1d' };
+      const htf = htfMap[timeframe] || '4h';
+      const [candles, htfCandles, newsSnapshot] = await Promise.all([
+        exchange.fetchCandles(symbol, timeframe, 160).catch(() => []),
+        htf !== timeframe ? exchange.fetchCandles(symbol, htf, 100).catch(() => []) : Promise.resolve([]),
+        economicNewsEngine.getMacroSnapshot().catch(() => null)
+      ]);
+      let mtf: { higherTimeframe: string; bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' } | null = null;
+      if (htfCandles.length >= 50) {
+        const htfEma20 = TechnicalIndicators.getEMA(htfCandles, 20);
+        const htfEma50 = TechnicalIndicators.getEMA(htfCandles, 50);
+        const lastHtf = htfCandles[htfCandles.length - 1];
+        const e20 = htfEma20[htfEma20.length - 1];
+        const e50 = htfEma50[htfEma50.length - 1];
+        const bias = lastHtf.close > e20 && e20 > e50 ? 'BULLISH' : lastHtf.close < e20 && e20 < e50 ? 'BEARISH' : 'NEUTRAL';
+        mtf = { higherTimeframe: htf, bias };
+      }
+      const riskSnap = paperTrader.getRiskSnapshot();
+      const indication = TradeIndicationEngine.build({
+        symbol,
+        timeframe,
+        candles,
+        mtf,
+        newsSnapshot,
+        accountEquity: state.equity || 10000,
+        riskPercent: Number.isFinite(riskPercent) && riskPercent > 0 ? riskPercent : 0.5,
+        dailyPnlPercent: riskSnap.dailyPnlPercent || 0,
+        consecutiveLosses: riskSnap.consecutiveLosses || 0,
+        openPositions: state.positions || [],
+        settings: state.settings
+      });
+      const shouldNotify = url.searchParams.get('notify') === 'true';
+      const telegram = shouldNotify
+        ? await telegramNotifier.notifyTradeIndication(indication, true)
+        : undefined;
+      sendJson(res, 200, { ok: true, indication, telegram });
+      return true;
+    }
+
+    if (url.pathname === '/api/indication/telegram' && req.method === 'POST') {
+      const state = paperTrader.getState();
+      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, any>;
+      const symbol = String(body.symbol || url.searchParams.get('symbol') || state.symbol || 'XAU/USD');
+      const timeframe = String(body.timeframe || url.searchParams.get('timeframe') || state.timeframe || '1h');
+      const riskPercent = Number(body.riskPercent ?? url.searchParams.get('riskPercent') ?? 0.5);
+      const htfMap: Record<string, string> = { '1m': '15m', '5m': '15m', '15m': '1h', '1h': '4h', '4h': '1d', '1d': '1d' };
+      const htf = htfMap[timeframe] || '4h';
+      const [candles, htfCandles, newsSnapshot] = await Promise.all([
+        exchange.fetchCandles(symbol, timeframe, 160).catch(() => []),
+        htf !== timeframe ? exchange.fetchCandles(symbol, htf, 100).catch(() => []) : Promise.resolve([]),
+        economicNewsEngine.getMacroSnapshot().catch(() => null)
+      ]);
+      let mtf: { higherTimeframe: string; bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' } | null = null;
+      if (htfCandles.length >= 50) {
+        const htfEma20 = TechnicalIndicators.getEMA(htfCandles, 20);
+        const htfEma50 = TechnicalIndicators.getEMA(htfCandles, 50);
+        const lastHtf = htfCandles[htfCandles.length - 1];
+        const e20 = htfEma20[htfEma20.length - 1];
+        const e50 = htfEma50[htfEma50.length - 1];
+        const bias = lastHtf.close > e20 && e20 > e50 ? 'BULLISH' : lastHtf.close < e20 && e20 < e50 ? 'BEARISH' : 'NEUTRAL';
+        mtf = { higherTimeframe: htf, bias };
+      }
+      const riskSnap = paperTrader.getRiskSnapshot();
+      const indication = TradeIndicationEngine.build({
+        symbol,
+        timeframe,
+        candles,
+        mtf,
+        newsSnapshot,
+        accountEquity: state.equity || 10000,
+        riskPercent: Number.isFinite(riskPercent) && riskPercent > 0 ? riskPercent : 0.5,
+        dailyPnlPercent: riskSnap.dailyPnlPercent || 0,
+        consecutiveLosses: riskSnap.consecutiveLosses || 0,
+        openPositions: state.positions || [],
+        settings: state.settings
+      });
+      const telegram = await telegramNotifier.notifyTradeIndication(indication, true);
+      sendJson(res, telegram.sent ? 200 : 400, { ok: telegram.sent, telegram, indication });
+      return true;
+    }
+
     if (url.pathname === '/api/market' && req.method === 'GET') {
       const symbol = url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = url.searchParams.get('timeframe') || '1h';
@@ -1108,11 +1247,16 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const tMarket0 = performance.now();
       const [candles, ticker] = await Promise.all([
         exchange.fetchCandles(symbol, timeframe, limit),
-        exchange.fetchTicker(symbol)
+        exchange.fetchTicker(symbol).catch(() => null)
       ]);
-
-      const analytics = computeMarketAnalytics(candles, symbol, timeframe, strategyId, settings);
       const calcMs = Number((performance.now() - tMarket0).toFixed(1));
+      if (!Array.isArray(candles) || candles.length === 0) {
+        sendJson(res, 503, { error: `Market candles unavailable for ${symbol} (${timeframe})`, symbol, timeframe, candles: [] });
+        return true;
+      }
+
+      sharedCandleSync.recordFeedSample(symbol, calcMs, Date.now());
+      const analytics = computeMarketAnalytics(candles, symbol, timeframe, strategyId, settings);
       const latestCandle = candles[candles.length - 1];
 
       sendJson(res, 200, {
@@ -1136,11 +1280,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         indicators: analytics.indicators,
         metrics: analytics.metrics,
         ticker: {
-          last: ticker.last ?? latestCandle.close,
-          changePercent: ticker.percentage ?? 0,
-          high: ticker.high ?? latestCandle.high,
-          low: ticker.low ?? latestCandle.low,
-          volume: ticker.baseVolume ?? 0
+          last: ticker?.last ?? latestCandle.close,
+          changePercent: ticker?.percentage ?? 0,
+          high: ticker?.high ?? latestCandle.high,
+          low: ticker?.low ?? latestCandle.low,
+          volume: ticker?.baseVolume ?? 0
         },
         signal: analytics.signal,
         diagnostics: analytics.diagnostics

@@ -1,7 +1,7 @@
 import path from 'path';
 import { ExchangeConnector } from '../connectors/exchange';
 import { isIndianMarketSymbol } from '../connectors/indianMarket';
-import { OrderFlowConnector } from '../connectors/orderFlowConnector';
+import { OrderFlowConnector, OrderFlowSnapshot } from '../connectors/orderFlowConnector';
 import { TechnicalIndicators } from '../indicators';
 import { createStrategy, sharedStrategyQuarantine } from '../strategies';
 import {
@@ -26,6 +26,7 @@ import {
   formatTradeOpenedHtml
 } from '../notifications/telegramTemplates';
 import { DexRiskScorer } from '../dex';
+import { TradeIndicationEngine } from '../intelligence/tradeIndicationEngine';
 import { EconomicNewsEngine, MacroIntelBridge, MacroNewsSnapshot } from '../news';
 import { RiskConfig, RiskManager, RiskProfileName } from './riskManager';
 import { resolveSymbolCostRates } from './costModel';
@@ -34,7 +35,7 @@ import { IncrementalPortfolioEngine } from './portfolioEngine';
 import { runStrategyArena } from './strategyArena';
 import { globalPerfMonitor } from '../monitoring/perfMonitor';
 import { extractSetupFeatures, SetupDatasetLogger } from './setupDatasetLogger';
-import { sharedMlEntryGate } from '../intelligence/mlEntryGate';
+import { MlEntryPrediction, sharedMlEntryGate } from '../intelligence/mlEntryGate';
 import { CouncilDecision, HtfBiasVetoEngine, MultiAgentTradingCouncil } from '../agents/tradingCouncil';
 import { SuperBrainBridge } from '../intelligence/superBrainBridge';
 import { TradeIntelligenceEngine } from '../analytics/tradeIntelligence';
@@ -1123,6 +1124,11 @@ export class PaperTrader {
     return this.getState();
   }
 
+  close(): void {
+    this.stop();
+    this.setupDatasetLogger.close();
+  }
+
   private sendTradeTelegramAlert(title: string, details: string): void {
     if (!this.notifier) return;
     const cfg = this.notifier.getPublicConfig();
@@ -1160,15 +1166,31 @@ export class PaperTrader {
     stopLoss?: number,
     takeProfit?: number,
     reason?: string,
-    meta?: { setupScore?: number; regime?: string; idempotencyKey?: string; convictionMultiplier?: number; timeframe?: string; instrument?: import('../connectors/exchange').InstrumentConstraints }
+    meta?: {
+      setupScore?: number;
+      regime?: string;
+      idempotencyKey?: string;
+      convictionMultiplier?: number;
+      timeframe?: string;
+      instrument?: import('../connectors/exchange').InstrumentConstraints;
+      candles?: Candle[];
+      orderFlow?: OrderFlowSnapshot | null;
+      macroNews?: MacroNewsSnapshot | null;
+      mlGateDecision?: MlEntryPrediction | null;
+    }
   ): boolean {
     if (this.state.paused) {
       this.appendLog('WARN', `Trading paused: blocked ${side} ${symbol}.`);
       return false;
     }
+    if (!(price > 0) || !Number.isFinite(price)) {
+      this.appendLog('WARN', `Invalid entry price (${price}) for ${side} ${symbol} — blocked.`);
+      return false;
+    }
 
+    const safeAtr = Number.isFinite(atr) && atr > 0 ? atr : price * 0.005;
     const rr = Math.max(this.riskManager.getConfig().minRiskRewardRatio, this.state.settings?.riskRewardRatio || 2.5);
-    const sl = stopLoss ?? (side === 'LONG' ? price - 2.0 * atr : price + 2.0 * atr);
+    const sl = stopLoss ?? (side === 'LONG' ? price - 2.0 * safeAtr : price + 2.0 * safeAtr);
     const stopDistance = Math.max(price * 0.002, Math.abs(price - sl));
     const tp = takeProfit ?? (side === 'LONG' ? price + stopDistance * rr : price - stopDistance * rr);
 
@@ -1258,34 +1280,43 @@ export class PaperTrader {
     }
 
     // Log point-in-time feature vector for Triple-Barrier Meta-Labeling & optional ML Entry Gate
-    const setupVec = extractSetupFeatures({
-      symbol,
-      timeframe: this.state.timeframe,
-      strategyId: this.state.strategyId,
-      candles: [{ timestamp: Date.now(), open: price, high: price + atr * 0.2, low: price - atr * 0.2, close: price, volume: 1000 }],
-      signal: { type: side === 'LONG' ? 'BUY' : 'SELL', price, timestamp: Date.now(), reason: reason || '', stopLoss: sl, takeProfit: tp },
-      executed: false
-    });
-    let mlGateDecision: ReturnType<typeof sharedMlEntryGate.getCachedDecision> | undefined;
-    if (setupVec && sharedMlEntryGate.isEnabled()) {
-      mlGateDecision = sharedMlEntryGate.getCachedDecision(symbol);
-      if (!mlGateDecision) {
-        void sharedMlEntryGate.predictEntry(setupVec);
-        const mlReason = 'ML Entry Gate warming up / offline — defaulting to NO_TRADE';
-        setupVec.skipReason = mlReason;
-        this.setupDatasetLogger.log(setupVec);
-        this.appendLog('RISK', `Blocked ${side} ${symbol}: ${mlReason}`);
-        return false;
+    const setupCandles = meta?.candles && meta.candles.length >= 20 ? meta.candles : [];
+    const setupVec = setupCandles.length >= 20
+      ? extractSetupFeatures({
+          symbol,
+          timeframe: meta?.timeframe || this.state.timeframe,
+          strategyId: this.state.strategyId,
+          candles: setupCandles,
+          signal: { type: side === 'LONG' ? 'BUY' : 'SELL', price, timestamp: Date.now(), reason: reason || '', stopLoss: sl, takeProfit: tp },
+          orderFlow: meta?.orderFlow,
+          macroNews: meta?.macroNews,
+          executed: false
+        })
+      : null;
+    let mlGateDecision: MlEntryPrediction | null | undefined = meta?.mlGateDecision ?? undefined;
+    if (sharedMlEntryGate.isEnabled()) {
+      if (!mlGateDecision && setupVec) {
+        mlGateDecision = sharedMlEntryGate.getCachedDecision(symbol);
+        if (!mlGateDecision) {
+          void sharedMlEntryGate.predictEntry(setupVec);
+          const mlReason = 'ML Entry Gate warming up / offline — defaulting to NO_TRADE';
+          setupVec.skipReason = mlReason;
+          this.setupDatasetLogger.log(setupVec);
+          this.appendLog('RISK', `Blocked ${side} ${symbol}: ${mlReason}`);
+          return false;
+        }
       }
-      if (!mlGateDecision.approve) {
+      if (mlGateDecision && !mlGateDecision.approve) {
         const mlReason = mlGateDecision.rejectionReason || `ML Gate Veto (prob=${mlGateDecision.winProbability}, regime=${mlGateDecision.regimeState})`;
-        setupVec.skipReason = mlReason;
-        this.setupDatasetLogger.log(setupVec);
+        if (setupVec) {
+          setupVec.skipReason = mlReason;
+          this.setupDatasetLogger.log(setupVec);
+        }
         this.appendLog('RISK', `Blocked ${side} ${symbol}: ${mlReason}`);
         this.recordRejection({
           timestamp: Date.now(),
           symbol,
-          timeframe: this.state.timeframe,
+          timeframe: meta?.timeframe || this.state.timeframe,
           strategyId: this.state.strategyId,
           side: side === 'LONG' ? 'BUY' : 'SELL',
           price,
@@ -1296,6 +1327,8 @@ export class PaperTrader {
         });
         return false;
       }
+      if (setupVec) setupVec.executed = true;
+    } else if (setupVec) {
       setupVec.executed = true;
     }
     if (setupVec) {
@@ -1325,7 +1358,7 @@ export class PaperTrader {
         rawPrice: price,
         quantity: sizing.quantity,
         availableCash: this.state.cashBalance,
-        atr,
+        atr: safeAtr,
         stopLoss: sl,
         takeProfit: tp,
         mlGateDecision: mlGateDecision ?? undefined,
@@ -1446,12 +1479,21 @@ export class PaperTrader {
       this.state.settings
     );
 
+    const combinedTradePnl = (pos.partialRealizedPnl || 0) + closeRes.trade.pnl;
     if (closeRes.remainingPosition) {
       this.state.positions[idx] = closeRes.remainingPosition;
+      this.syncPrimaryPosition();
+      this.recomputeEquity(exitPrice);
     } else {
       this.state.positions.splice(idx, 1);
+      this.syncPrimaryPosition();
+      const postClosePort = this.portfolioEngine.reconcile(
+        this.state.cashBalance,
+        this.state.positions,
+        this.state.priceBySymbol
+      );
+      this.riskManager.recordTradeClosed(combinedTradePnl, postClosePort.equity);
       this.recomputeEquity(exitPrice);
-      this.riskManager.recordTradeClosed(closeRes.trade.pnl, this.state.equity);
       const qCheck = sharedStrategyQuarantine.evaluateRollingExpectancy(
         closeRes.trade.strategyId || this.state.strategyId,
         this.state.trades,
@@ -1465,9 +1507,6 @@ export class PaperTrader {
         );
       }
     }
-
-    this.syncPrimaryPosition();
-    this.recomputeEquity(exitPrice);
 
     const pnl = closeRes.trade.pnl;
     const pnlPercent = closeRes.trade.pnlPercent;
@@ -1496,26 +1535,18 @@ export class PaperTrader {
   }
 
   private recomputeEquity(fallbackPrice?: number): void {
-    let totalLockedAndUnrealized = 0;
-    let totalUnrealized = 0;
-    let totalCostBasis = 0;
-
+    const marks: Record<string, number> = { ...this.state.priceBySymbol };
     for (const pos of this.state.positions) {
-      const mark = this.state.priceBySymbol[pos.symbol] ?? (pos.symbol === this.state.symbol ? fallbackPrice : undefined) ?? pos.entryPrice;
-      const side = pos.side || 'LONG';
-      const costBasis = pos.amount * pos.entryPrice;
-      const entryFee = pos.entryFeePaid || 0;
-      const unrealized = side === 'LONG'
-        ? (mark - pos.entryPrice) * pos.amount
-        : (pos.entryPrice - mark) * pos.amount;
-      totalCostBasis += costBasis;
-      totalUnrealized += unrealized;
-      totalLockedAndUnrealized += costBasis + entryFee + unrealized;
+      if (!(marks[pos.symbol] > 0)) {
+        marks[pos.symbol] = (pos.symbol === this.state.symbol && fallbackPrice && fallbackPrice > 0)
+          ? fallbackPrice
+          : pos.entryPrice;
+      }
     }
-
-    this.state.unrealizedPnl = totalUnrealized;
-    this.state.unrealizedPnlPercent = totalCostBasis > 0 ? (totalUnrealized / totalCostBasis) * 100 : 0;
-    this.state.equity = this.state.cashBalance + totalLockedAndUnrealized;
+    const portSnap = this.portfolioEngine.reconcile(this.state.cashBalance, this.state.positions, marks);
+    this.state.unrealizedPnl = portSnap.unrealizedPnl;
+    this.state.unrealizedPnlPercent = portSnap.unrealizedPnlPercent;
+    this.state.equity = portSnap.equity;
 
     const totalTrades = this.state.trades.length;
     const wins = this.state.trades.filter(t => t.pnl > 0).length;
@@ -1626,59 +1657,7 @@ export class PaperTrader {
         const guard = await this.dexRiskScorer.evaluateTradeGuard(payload.symbol);
         if (!guard.allowed) {
           this.appendLog('WARN', `DEX Risk Guard BLOCKED BUY on ${payload.symbol}: ${guard.reason}`);
-          const nowMs = Date.now();
-        if (nowMs - this.lastHourlyExperimentAt >= 3600_000) {
-          this.lastHourlyExperimentAt = nowMs;
-          const expSym = isIndianMarketSymbol(this.state.symbol) && !getMarketSessionStatus(this.state.symbol, nowMs).isOpen
-            ? 'BTC/USDT'
-            : this.state.symbol;
-          void this.exchange.fetchCandles(expSym, this.state.timeframe, 260).then(expCandles => {
-            if (expCandles.length < 180) return;
-            const audit = this.learningCoordinator.runHourlyFailureAuditAndExperiment(
-              expCandles,
-              expSym,
-              this.state.trades,
-              this.state.settings
-            );
-            this.appendLog('INFO', `🧪 [1H EXPERIMENT] ${audit.experiment.summary}`);
-            if (this.notifier) {
-              const failLines = audit.failingAgents.length > 0
-                ? audit.failingAgents.slice(0, 4).map(f => `• <b>${escapeTelegramHtml(f.agent)}</b>: ${f.accuracy}% in ${escapeTelegramHtml(f.worstRegime)} (${escapeTelegramHtml(f.topMistake)})`).join('\n')
-                : '• ✅ All tracked agents ≥ 52% accuracy';
-              this.trackTelegramDelivery(
-                '1H AI EXPERIMENT & FAILURE AUDIT',
-                this.notifier.notifyTradeEvent(
-                  '1H AI EXPERIMENT & FAILURE AUDIT',
-                  `🧪 <b>Symbol:</b> ${escapeTelegramHtml(expSym)} | <b>Failed Trades:</b> ${audit.failedTradesCount}\n` +
-                  `<b>Top Mistake:</b> ${escapeTelegramHtml(audit.topMistake)}\n` +
-                  `<b>Agent Failure Check:</b>\n${failLines}\n` +
-                  `📊 <i>${escapeTelegramHtml(audit.reason)}</i>`
-                )
-              );
-            }
-          }).catch(() => {});
-        }
-        const lastTelegramAt = Math.max(
-          this.bootedAt,
-          this.lastHeartbeatAt,
-          this.notifier?.getLastSentAt() ?? 0
-        );
-        if (this.notifier && nowMs - lastTelegramAt >= 4 * 3600_000) {
-          this.lastHeartbeatAt = nowMs;
-          const cbLabel = this.state.circuitBreakerTriggered ? '🛑 CIRCUIT BREAKER' : (this.state.paused ? '⏸️ PAUSED' : '✅ ACTIVE');
-          const dayPnl = this.state.riskState?.dailyPnl ?? 0;
-          const dayPct = this.state.riskState?.dailyPnlPercent ?? 0;
-          this.trackTelegramDelivery(
-            'WORKER HEARTBEAT',
-            this.notifier.notifyTradeEvent(
-              'WORKER HEARTBEAT',
-              `🤖 <b>Status:</b> ${cbLabel}\n` +
-              `💰 <b>Equity:</b> $${this.state.equity.toFixed(2)} | <b>Daily:</b> ${dayPnl >= 0 ? '+' : ''}$${dayPnl.toFixed(2)} (${dayPct >= 0 ? '+' : ''}${dayPct.toFixed(2)}%)\n` +
-              `📊 <b>Open Positions:</b> ${this.state.positions.length}/${this.state.maxConcurrentPositions}`
-            )
-          );
-        }
-        this.saveState(false);
+          this.saveState(false);
           return this.getState();
         }
         if (existingPos && existingPos.side === 'SHORT') {
@@ -1712,7 +1691,7 @@ export class PaperTrader {
             customSl,
             customTp,
             `${source} Alert (Quant: ${quantSignal.reason})`,
-            { setupScore: quantSignal.diagnostics?.score, regime: quantSignal.diagnostics?.regime }
+            { setupScore: quantSignal.diagnostics?.score, regime: quantSignal.diagnostics?.regime, timeframe, candles }
           );
         }
       } else if (action === 'CLOSE') {
@@ -1743,7 +1722,7 @@ export class PaperTrader {
             customSl,
             customTp,
             `${source} SHORT Alert`,
-            { setupScore: quantSignal.diagnostics?.score, regime: quantSignal.diagnostics?.regime }
+            { setupScore: quantSignal.diagnostics?.score, regime: quantSignal.diagnostics?.regime, timeframe, candles }
           );
         }
       } else {
@@ -1751,12 +1730,16 @@ export class PaperTrader {
         if (!existingPos && quantSignal.type === 'BUY') {
           this.openPosition(normalizedSymbol, 'LONG', livePrice, currentAtr, quantSignal.stopLoss, quantSignal.takeProfit, quantSignal.reason, {
             setupScore: quantSignal.diagnostics?.score,
-            regime: quantSignal.diagnostics?.regime
+            regime: quantSignal.diagnostics?.regime,
+            timeframe,
+            candles
           });
         } else if (!existingPos && quantSignal.type === 'SELL' && quantSignal.stopLoss) {
           this.openPosition(normalizedSymbol, 'SHORT', livePrice, currentAtr, quantSignal.stopLoss, quantSignal.takeProfit, quantSignal.reason, {
             setupScore: quantSignal.diagnostics?.score,
-            regime: quantSignal.diagnostics?.regime
+            regime: quantSignal.diagnostics?.regime,
+            timeframe,
+            candles
           });
         } else if (existingPos && ((existingPos.side === 'LONG' && quantSignal.type === 'SELL') || (existingPos.side === 'SHORT' && quantSignal.type === 'BUY'))) {
           this.closePositionBySymbol(normalizedSymbol, livePrice, quantSignal.reason, 1, currentAtr);
@@ -2000,6 +1983,32 @@ export class PaperTrader {
     const is80PlusEntry =
       evalRes.score >= 80 &&
       (evalRes.fused.action === 'BUY' || evalRes.fused.action === 'SELL' || evalRes.signal.type !== 'HOLD');
+
+    // Automatic unified Trade Indication alert to Telegram for actionable signals
+    if (evalRes.closedCandles && evalRes.closedCandles.length >= 30 && (is80PlusEntry || opened || evalRes.score >= 72)) {
+      try {
+        const riskSnap = this.getRiskSnapshot();
+        const indication = TradeIndicationEngine.build({
+          symbol: evalRes.sym,
+          timeframe: evalRes.timeframe || this.state.timeframe,
+          candles: evalRes.closedCandles,
+          mtf: evalRes.mtf ?? null,
+          accountEquity: this.state.equity || 10000,
+          dailyPnlPercent: riskSnap.dailyPnlPercent || 0,
+          consecutiveLosses: riskSnap.consecutiveLosses || 0,
+          openPositions: this.state.positions || [],
+          settings: this.state.settings
+        });
+        if (indication.indication !== 'WAIT') {
+          this.trackTelegramDelivery(
+            `INDICATION ${evalRes.sym} ${indication.indication}`,
+            this.notifier.notifyTradeIndication(indication, false)
+          );
+        }
+      } catch {
+        // Non-blocking indication alert
+      }
+    }
 
     if ((opened && d?.isGreatEntry) || is80PlusEntry) {
       this.trackTelegramDelivery(
@@ -2278,12 +2287,42 @@ export class PaperTrader {
       `[${new Date(closedBar.timestamp).toISOString()}] ${sym} (${timeframe}) | Regime: ${regime.regime} | Score: ${finalScore}/100 (T:${pillars.trendMacro} V:${pillars.valueVwap} L:${pillars.liquidityStructure} R:${pillars.volumeRvol} M:${pillars.mtfMomentum}) | Action: ${fused.action} | Reason: ${rejText}`
     );
 
+    let mlGateDecision: MlEntryPrediction | null = null;
+    if ((fused.action === 'BUY' || fused.action === 'SELL') && sharedMlEntryGate.isEnabled()) {
+      const side: 'LONG' | 'SHORT' = fused.action === 'BUY' ? 'LONG' : 'SHORT';
+      const candVec = extractSetupFeatures({
+        symbol: sym,
+        timeframe,
+        strategyId: this.state.strategyId,
+        candles: closedCandles,
+        signal: {
+          type: fused.action,
+          price: latest.close,
+          timestamp: closedBar.timestamp,
+          reason: fused.reason,
+          stopLoss: fused.stopLoss ?? (side === 'LONG' ? latest.close - 2 * currentAtr : latest.close + 2 * currentAtr),
+          takeProfit: fused.takeProfit ?? (side === 'LONG' ? latest.close + 4 * currentAtr : latest.close - 4 * currentAtr)
+        },
+        orderFlow: orderFlowSnap,
+        macroNews: macroSnap,
+        executed: false
+      });
+      if (candVec) {
+        mlGateDecision = await sharedMlEntryGate.predictEntry(candVec);
+      }
+    }
+
     return {
       sym,
       timeframe,
       candles,
+      closedCandles,
+      orderFlowSnap,
+      macroSnap,
+      mlGateDecision,
       latest,
       closedBar,
+      mtf,
       atr: currentAtr,
       regime,
       signal: combinedSignal,
@@ -2369,11 +2408,28 @@ export class PaperTrader {
         );
 
         for (const { pos, candles } of positionFeeds) {
-          if (!candles || candles.length < 30) continue;
+          if (!candles || candles.length < 30) {
+            const fallbackPx = await this.exchange.fetchFastPrice(pos.symbol).catch(() => null);
+            if (fallbackPx && fallbackPx > 0) {
+              this.state.priceBySymbol[pos.symbol] = fallbackPx;
+              if (pos.symbol === this.state.symbol) this.state.lastPrice = fallbackPx;
+              const estAtr = pos.initialRisk && pos.initialRisk > 0 ? pos.initialRisk : fallbackPx * 0.01;
+              this.evaluateOpenPositionBar(
+                pos,
+                { open: fallbackPx, high: fallbackPx, low: fallbackPx, close: fallbackPx },
+                estAtr,
+                { type: 'HOLD', price: fallbackPx, timestamp: Date.now(), reason: 'Tick SL/TP supervision' }
+              );
+            }
+            continue;
+          }
           const latest = candles[candles.length - 1];
           const atrValues = TechnicalIndicators.getATR(candles, 14);
           const currentAtr = atrValues.length > 0 ? atrValues[atrValues.length - 1] : latest.close * 0.02;
-          const sig = strategy.analyze(candles);
+          const posStrat = pos.strategyId && pos.strategyId !== this.state.strategyId
+            ? createStrategy(pos.strategyId, this.state.settings)
+            : strategy;
+          const sig = posStrat.analyze(candles);
           this.state.priceBySymbol[pos.symbol] = latest.close;
           if (pos.symbol === this.state.symbol) {
             this.state.lastPrice = latest.close;
@@ -2424,6 +2480,10 @@ export class PaperTrader {
                         regime: evalRes.regime.regime,
                         convictionMultiplier: evalRes.signal.diagnostics?.suggestedRiskMultiplier,
                         instrument: evalRes.instrument,
+                        candles: evalRes.closedCandles,
+                        orderFlow: evalRes.orderFlowSnap,
+                        macroNews: evalRes.macroSnap,
+                        mlGateDecision: evalRes.mlGateDecision,
                         idempotencyKey: `${this.state.symbol}:${side}:${evalRes.closedBar.timestamp}`
                       }
                     );
@@ -2451,7 +2511,7 @@ export class PaperTrader {
             const nowMs = Date.now();
             const disabledSet = new Set(this.state.disabledInstruments || []);
             const candidates = (this.state.watchlist || DEFAULT_WATCHLIST).filter(
-              s => !activeSet.has(s) && !disabledSet.has(s) && s !== 'XAU/USD' && s !== 'XRP/USDT' && !isIndianMarketSymbol(s)
+              s => !activeSet.has(s) && !disabledSet.has(s) && (!isIndianMarketSymbol(s) || getMarketSessionStatus(s, nowMs).isOpen)
             );
 
             // Multi-timeframe scan across 15m, 1h, 4h, 1d for every candidate symbol
@@ -2507,6 +2567,10 @@ export class PaperTrader {
                     convictionMultiplier: opp.signal.diagnostics?.suggestedRiskMultiplier,
                     timeframe: opp.timeframe,
                     instrument: opp.instrument,
+                    candles: opp.closedCandles,
+                    orderFlow: opp.orderFlowSnap,
+                    macroNews: opp.macroSnap,
+                    mlGateDecision: opp.mlGateDecision,
                     idempotencyKey: `${opp.sym}:${opp.timeframe}:${side}:${opp.closedBar.timestamp}`
                   }
                 );

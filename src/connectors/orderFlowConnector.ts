@@ -1,4 +1,5 @@
 import { Candle } from '../types';
+import { indianDataService } from '../india/dataService';
 import { getIndianMeta, IndianMarketConnector, isIndianMarketSymbol, resolveIndianSymbolAlias } from './indianMarket';
 import { BinanceWsStreamManager } from './wsStream';
 import {
@@ -376,11 +377,25 @@ export class OrderFlowConnector {
     return { restSymbol: upper.replace('/', ''), isFuture: false, isIndian: false };
   }
 
+  private binanceCooldownUntil = 0;
+
   private async fetchJson(url: string, timeoutMs = 2500): Promise<any | null> {
+    if (url.includes('binance.com') && Date.now() < this.binanceCooldownUntil) {
+      return null;
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, { signal: controller.signal });
+      if (res.status === 418 || res.status === 429) {
+        const bodyTxt = await res.text().catch(() => '');
+        const m = bodyTxt.match(/banned until (\d{10,15})/i);
+        const now = Date.now();
+        this.binanceCooldownUntil = m
+          ? Math.min(now + 15 * 60_000, Math.max(now + 60_000, Number(m[1])))
+          : now + 90_000;
+        return null;
+      }
       if (!res.ok) return null;
       return await res.json();
     } catch {
@@ -962,15 +977,23 @@ export class OrderFlowConnector {
   private async fetchBinanceCandles(restSymbol: string, isFuture: boolean, timeframe: string, limit: number): Promise<Candle[]> {
     const base = isFuture ? 'https://fapi.binance.com/fapi/v1/klines' : 'https://api.binance.com/api/v3/klines';
     const raw = await this.fetchJson(`${base}?symbol=${encodeURIComponent(restSymbol)}&interval=${encodeURIComponent(timeframe)}&limit=${limit}`, 4000);
-    if (!Array.isArray(raw)) return [];
-    return raw.map((r: any[]) => ({
-      timestamp: Number(r[0]),
-      open: Number(r[1]),
-      high: Number(r[2]),
-      low: Number(r[3]),
-      close: Number(r[4]),
-      volume: Number(r[5])
-    }));
+    if (Array.isArray(raw) && raw.length > 0) {
+      return raw.map((r: any[]) => ({
+        timestamp: Number(r[0]),
+        open: Number(r[1]),
+        high: Number(r[2]),
+        low: Number(r[3]),
+        close: Number(r[4]),
+        volume: Number(r[5])
+      }));
+    }
+    const ySym = restSymbol === 'XAUUSDT' ? 'GC=F'
+      : restSymbol.endsWith('USDT') ? `${restSymbol.replace(/USDT$/, '')}-USD` : null;
+    if (ySym) {
+      const yRes = await indianDataService.fetchCandles(ySym, timeframe, Math.min(limit, 500)).catch(() => null);
+      if (yRes?.candles && yRes.candles.length > 0) return yRes.candles;
+    }
+    return [];
   }
 
   private mergeAggTrades(

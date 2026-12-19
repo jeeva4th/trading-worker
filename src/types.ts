@@ -119,6 +119,7 @@ export interface CouncilAgentVote {
   weight: number;     // 0-1
   reason: string;
   veto?: boolean;
+  skillsUsed?: string[];
 }
 
 export interface SetupDiagnostics {

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=32" />
+  <link rel="stylesheet" href="/styles.css?v=33" />
   <link rel="stylesheet" href="/india.css?v=2" />
   <link rel="stylesheet" href="/css/brainVortex.css?v=2" />
   <script src="https://unpkg.com/lightweight-charts@5.0.7/dist/lightweight-charts.standalone.production.js"></script>
@@ -120,6 +120,21 @@
                 </div>
               </div>
             </div>
+            <!-- Unified All-In-One Trade Indication Strip -->
+            <div id="indication-strip" class="ind-strip">
+              <div class="ind-left">
+                <span id="ind-badge" class="ind-badge wait">SCANNING</span>
+                <span id="ind-grade" class="tag mono">—</span>
+                <span id="ind-headline" class="ind-headline mono">Analyzing council, patterns, MTF &amp; risk gate...</span>
+              </div>
+              <div class="ind-right">
+                <div id="ind-pillars" class="ind-pillars"></div>
+                <button id="btn-ind-telegram" class="btn-xs" title="Send this trade indication to Telegram">✈ TG</button>
+                <button id="btn-ind-details" class="btn-xs" title="Expand full indication reasoning & levels">Details</button>
+                <button id="btn-ind-refresh" class="btn-xs" title="Re-run unified indication">↻</button>
+              </div>
+            </div>
+            <div id="indication-drawer" class="ind-drawer" style="display:none;"></div>
             <div class="chart-stage">
               <div id="lw-chart-container"></div>
               <div id="tv-pro-container" style="display:none;"></div>
@@ -291,6 +306,27 @@
               <button id="btn-tick-once" class="btn">Run 1 Evaluation Tick</button>
               <button id="btn-close-all" class="btn btn-warn">Flatten All Positions</button>
               <button id="btn-reset-breaker" class="btn btn-primary" style="display:none;">Unlock Risk Breaker</button>
+
+              <!-- One-Click Entry Plan & Pre-Trade Discipline Gate -->
+              <div id="entry-plan-card" class="ep-card">
+                <div class="ep-head">
+                  <span class="kpi-label" style="margin:0;">Entry Plan &amp; Gate</span>
+                  <span id="entry-plan-verdict" class="tag">IDLE</span>
+                </div>
+                <div class="ep-controls">
+                  <button id="btn-entry-plan-buy" class="btn-xs ep-btn-bull" title="Run pre-trade discipline gate & sizing for LONG">Plan LONG</button>
+                  <button id="btn-entry-plan-sell" class="btn-xs ep-btn-bear" title="Run pre-trade discipline gate & sizing for SHORT">Plan SHORT</button>
+                  <select id="entry-plan-risk" class="pro-select" style="height:22px;width:54px;padding:0 4px;font-size:10px;" title="Risk % per trade">
+                    <option value="0.25">0.25%</option>
+                    <option value="0.5" selected>0.5%</option>
+                    <option value="1.0">1.0%</option>
+                    <option value="1.5">1.5%</option>
+                  </select>
+                  <button id="btn-entry-skills" class="btn-xs" title="Inspect installed trading skills">Skills</button>
+                </div>
+                <div id="entry-skills-drawer" class="ep-skills-drawer" style="display:none;"></div>
+                <div id="entry-plan-body" class="ep-body" style="display:none;"></div>
+              </div>
 
               <div id="hitl-box" style="display:none;border-top:1px solid var(--border);padding-top:6px;">
                 <div class="kpi-label warn">Pending HITL Approval</div>
@@ -615,6 +651,7 @@
   <script src="/orderflow.js?v=2"></script>
   <script src="/shell.js?v=3"></script>
   <script src="/learning.js?v=1"></script>
+  <script src="/entryPlan.js?v=3"></script>
   <script type="module" src="/js/terminalApp.js?v=10"></script>
 </body>
 </html>

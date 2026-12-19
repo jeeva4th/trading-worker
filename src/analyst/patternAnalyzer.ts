@@ -20,6 +20,13 @@ export interface DetectedPattern {
   status: 'CONFIRMED' | 'FORMING' | 'ACTIVE_ZONE';
   priceLevel?: number;
   description: string;
+  skillSource?: string;
+}
+
+export interface MarketHealthSignals {
+  maAlignment: 'BULLISH' | 'BEARISH' | 'MIXED';
+  distributionDays: number;
+  exhaustionWarning: boolean;
 }
 
 export interface PatternScanReport {
@@ -44,6 +51,9 @@ export interface PatternScanReport {
   emaMacro: number | null;
   swingSequence: Array<'HH' | 'HL' | 'LH' | 'LL'>;
   structureEvent: string;
+  candlestickCompositeScore?: number;
+  marketHealthSignals?: MarketHealthSignals;
+  appliedSkills?: string[];
 }
 
 function linearSlope(points: SwingPivot[]): number {
@@ -150,7 +160,8 @@ export class PatternAnalyzer {
           confidence: confirmed ? 84 : 66,
           status: confirmed ? 'CONFIRMED' : 'FORMING',
           priceLevel: Number(neckline.toFixed(4)),
-          description: `Twin swing peaks near ${h1.price.toFixed(2)} & ${h2.price.toFixed(2)} with neckline at ${neckline.toFixed(2)}${confirmed ? ' (neckline broken)' : ''}.`
+          description: `Twin swing peaks near ${h1.price.toFixed(2)} & ${h2.price.toFixed(2)} with neckline at ${neckline.toFixed(2)}${confirmed ? ' (neckline broken)' : ''}.`,
+          skillSource: 'double-top-bottom'
         });
       }
     }
@@ -169,7 +180,8 @@ export class PatternAnalyzer {
           confidence: confirmed ? 84 : 66,
           status: confirmed ? 'CONFIRMED' : 'FORMING',
           priceLevel: Number(neckline.toFixed(4)),
-          description: `Twin swing troughs near ${l1.price.toFixed(2)} & ${l2.price.toFixed(2)} with neckline at ${neckline.toFixed(2)}${confirmed ? ' (neckline broken)' : ''}.`
+          description: `Twin swing troughs near ${l1.price.toFixed(2)} & ${l2.price.toFixed(2)} with neckline at ${neckline.toFixed(2)}${confirmed ? ' (neckline broken)' : ''}.`,
+          skillSource: 'double-top-bottom'
         });
       }
     }
@@ -188,7 +200,8 @@ export class PatternAnalyzer {
           confidence: confirmed ? 86 : 68,
           status: confirmed ? 'CONFIRMED' : 'FORMING',
           priceLevel: Number(neckline.toFixed(4)),
-          description: `Left shoulder ${ls.price.toFixed(2)}, Head ${hd.price.toFixed(2)}, Right shoulder ${rs.price.toFixed(2)}, neckline ${neckline.toFixed(2)}.`
+          description: `Left shoulder ${ls.price.toFixed(2)}, Head ${hd.price.toFixed(2)}, Right shoulder ${rs.price.toFixed(2)}, neckline ${neckline.toFixed(2)}.`,
+          skillSource: 'head-and-shoulders'
         });
       }
     }
@@ -206,7 +219,8 @@ export class PatternAnalyzer {
           confidence: confirmed ? 86 : 68,
           status: confirmed ? 'CONFIRMED' : 'FORMING',
           priceLevel: Number(neckline.toFixed(4)),
-          description: `Left shoulder ${ls.price.toFixed(2)}, Head ${hd.price.toFixed(2)}, Right shoulder ${rs.price.toFixed(2)}, neckline ${neckline.toFixed(2)}.`
+          description: `Left shoulder ${ls.price.toFixed(2)}, Head ${hd.price.toFixed(2)}, Right shoulder ${rs.price.toFixed(2)}, neckline ${neckline.toFixed(2)}.`,
+          skillSource: 'head-and-shoulders'
         });
       }
     }
@@ -225,7 +239,8 @@ export class PatternAnalyzer {
           confidence: 72,
           status: cur.close > highs[highs.length - 1].price ? 'CONFIRMED' : 'FORMING',
           priceLevel: Number(highs[highs.length - 1].price.toFixed(4)),
-          description: `Flat resistance near ${highs[highs.length - 1].price.toFixed(2)} with rising higher lows pressing upward.`
+          description: `Flat resistance near ${highs[highs.length - 1].price.toFixed(2)} with rising higher lows pressing upward.`,
+          skillSource: 'triangle-patterns'
         });
       } else if (Math.abs(lSlope) <= flatThresh && hSlope < -flatThresh) {
         patterns.push({
@@ -235,7 +250,8 @@ export class PatternAnalyzer {
           confidence: 72,
           status: cur.close < lows[lows.length - 1].price ? 'CONFIRMED' : 'FORMING',
           priceLevel: Number(lows[lows.length - 1].price.toFixed(4)),
-          description: `Flat support near ${lows[lows.length - 1].price.toFixed(2)} with lower highs compressing downward.`
+          description: `Flat support near ${lows[lows.length - 1].price.toFixed(2)} with lower highs compressing downward.`,
+          skillSource: 'triangle-patterns'
         });
       } else if (hSlope < -flatThresh && lSlope > flatThresh) {
         patterns.push({
@@ -244,7 +260,152 @@ export class PatternAnalyzer {
           bias: 'NEUTRAL',
           confidence: 65,
           status: 'FORMING',
-          description: 'Converging lower highs and higher lows building breakout energy.'
+          description: 'Converging lower highs and higher lows building breakout energy.',
+          skillSource: 'triangle-patterns'
+        });
+      } else if (hSlope > flatThresh && lSlope > flatThresh) {
+        // Parallel ascending channel vs rising wedge (converging)
+        const slopeDiff = Math.abs(hSlope - lSlope) / Math.max(Math.abs(hSlope), Math.abs(lSlope), 1e-8);
+        if (lSlope > hSlope * 1.25) {
+          const brokeDown = cur.close < lows[lows.length - 1].price;
+          patterns.push({
+            name: 'Rising Wedge (Bearish Reversal)',
+            category: 'CHART_PATTERN',
+            bias: 'BEARISH',
+            confidence: brokeDown ? 81 : 69,
+            status: brokeDown ? 'CONFIRMED' : 'FORMING',
+            priceLevel: Number(lows[lows.length - 1].price.toFixed(4)),
+            description: `Converging upward trendlines (support steeper than resistance); ${brokeDown ? 'lower boundary broken' : 'watch breakdown below support'}.`,
+            skillSource: 'wedge-patterns'
+          });
+        } else if (slopeDiff <= 0.35) {
+          const brokeDown = cur.close < lows[lows.length - 1].price;
+          patterns.push({
+            name: 'Ascending Channel',
+            category: 'CHART_PATTERN',
+            bias: brokeDown ? 'BEARISH' : 'BULLISH',
+            confidence: brokeDown ? 78 : 71,
+            status: brokeDown ? 'CONFIRMED' : 'ACTIVE_ZONE',
+            priceLevel: Number(lows[lows.length - 1].price.toFixed(4)),
+            description: `Parallel rising channel with 4+ swing touches (${brokeDown ? 'breakdown below lower rail' : 'riding upward boundary'}).`,
+            skillSource: 'channel-trading'
+          });
+        }
+      } else if (hSlope < -flatThresh && lSlope < -flatThresh) {
+        // Parallel descending channel vs falling wedge (converging)
+        const slopeDiff = Math.abs(hSlope - lSlope) / Math.max(Math.abs(hSlope), Math.abs(lSlope), 1e-8);
+        if (Math.abs(hSlope) > Math.abs(lSlope) * 1.25) {
+          const brokeUp = cur.close > highs[highs.length - 1].price;
+          patterns.push({
+            name: 'Falling Wedge (Bullish Reversal)',
+            category: 'CHART_PATTERN',
+            bias: 'BULLISH',
+            confidence: brokeUp ? 81 : 69,
+            status: brokeUp ? 'CONFIRMED' : 'FORMING',
+            priceLevel: Number(highs[highs.length - 1].price.toFixed(4)),
+            description: `Converging downward trendlines (resistance falling faster than support); ${brokeUp ? 'upper boundary broken' : 'watch breakout above resistance'}.`,
+            skillSource: 'wedge-patterns'
+          });
+        } else if (slopeDiff <= 0.35) {
+          const brokeUp = cur.close > highs[highs.length - 1].price;
+          patterns.push({
+            name: 'Descending Channel',
+            category: 'CHART_PATTERN',
+            bias: brokeUp ? 'BULLISH' : 'BEARISH',
+            confidence: brokeUp ? 78 : 71,
+            status: brokeUp ? 'CONFIRMED' : 'ACTIVE_ZONE',
+            priceLevel: Number(highs[highs.length - 1].price.toFixed(4)),
+            description: `Parallel descending channel with 4+ swing touches (${brokeUp ? 'upside breakout above upper rail' : 'respecting bearish boundary'}).`,
+            skillSource: 'channel-trading'
+          });
+        }
+      } else if (Math.abs(hSlope) <= flatThresh && Math.abs(lSlope) <= flatThresh) {
+        const topRail = highs[highs.length - 1].price;
+        const botRail = lows[lows.length - 1].price;
+        if (topRail > botRail + atr * 0.8) {
+          const brokeUp = cur.close > topRail;
+          const brokeDown = cur.close < botRail;
+          patterns.push({
+            name: 'Horizontal Channel (Range)',
+            category: 'CHART_PATTERN',
+            bias: brokeUp ? 'BULLISH' : brokeDown ? 'BEARISH' : 'NEUTRAL',
+            confidence: brokeUp || brokeDown ? 77 : 66,
+            status: brokeUp || brokeDown ? 'CONFIRMED' : 'ACTIVE_ZONE',
+            priceLevel: Number((brokeUp ? topRail : botRail).toFixed(4)),
+            description: `Horizontal range [${botRail.toFixed(2)} – ${topRail.toFixed(2)}]${brokeUp ? ' (upside breakout)' : brokeDown ? ' (downside breakdown)' : ' (range bound)'}.`,
+            skillSource: 'channel-trading'
+          });
+        }
+      }
+    }
+
+    // Bull/Bear Flag Continuation (flag-pennant skill)
+    if (evalCandles.length >= 25 && atr > 0) {
+      const poleWindow = evalCandles.slice(-20, -7);
+      const flagWindow = evalCandles.slice(-7);
+      if (poleWindow.length >= 8 && flagWindow.length >= 5) {
+        const poleMove = poleWindow[poleWindow.length - 1].close - poleWindow[0].open;
+        const flagHigh = Math.max(...flagWindow.map(c => c.high));
+        const flagLow = Math.min(...flagWindow.map(c => c.low));
+        const flagRange = flagHigh - flagLow;
+        const flagDrift = flagWindow[flagWindow.length - 1].close - flagWindow[0].open;
+        if (poleMove >= atr * 2.4 && flagRange <= Math.abs(poleMove) * 0.55 && flagDrift <= atr * 0.25) {
+          const brokeOut = cur.close >= flagHigh - atr * 0.15;
+          patterns.push({
+            name: 'Bull Flag Continuation',
+            category: 'CHART_PATTERN',
+            bias: 'BULLISH',
+            confidence: brokeOut ? 80 : 70,
+            status: brokeOut ? 'CONFIRMED' : 'FORMING',
+            priceLevel: Number(flagHigh.toFixed(4)),
+            description: `Strong bullish impulse (+${(poleMove / atr).toFixed(1)} ATR) followed by tight pullback consolidation; breakout trigger ${flagHigh.toFixed(2)}.`,
+            skillSource: 'flag-pennant'
+          });
+        } else if (poleMove <= -atr * 2.4 && flagRange <= Math.abs(poleMove) * 0.55 && flagDrift >= -atr * 0.25) {
+          const brokeDown = cur.close <= flagLow + atr * 0.15;
+          patterns.push({
+            name: 'Bear Flag Continuation',
+            category: 'CHART_PATTERN',
+            bias: 'BEARISH',
+            confidence: brokeDown ? 80 : 70,
+            status: brokeDown ? 'CONFIRMED' : 'FORMING',
+            priceLevel: Number(flagLow.toFixed(4)),
+            description: `Sharp bearish impulse (${(poleMove / atr).toFixed(1)} ATR) followed by tight counter-rally flag; breakdown trigger ${flagLow.toFixed(2)}.`,
+            skillSource: 'flag-pennant'
+          });
+        }
+      }
+    }
+
+    // Cup & Handle (cup-and-handle skill)
+    if (evalCandles.length >= 45 && atr > 0) {
+      const cupSlice = evalCandles.slice(-45, -6);
+      const handleSlice = evalCandles.slice(-6);
+      const third = Math.floor(cupSlice.length / 3);
+      const leftRim = Math.max(...cupSlice.slice(0, third).map(c => c.high));
+      const cupBottom = Math.min(...cupSlice.slice(third, third * 2).map(c => c.low));
+      const rightRim = Math.max(...cupSlice.slice(third * 2).map(c => c.high));
+      const rimAvg = (leftRim + rightRim) / 2;
+      const cupDepth = rimAvg - cupBottom;
+      const handleLow = Math.min(...handleSlice.map(c => c.low));
+      const handleDepth = rightRim - handleLow;
+      if (
+        cupDepth >= atr * 2.2 &&
+        Math.abs(leftRim - rightRim) <= Math.max(tol * 1.4, cupDepth * 0.18) &&
+        handleDepth > 0 &&
+        handleDepth <= cupDepth * 0.48 &&
+        cur.close >= handleLow
+      ) {
+        const confirmed = cur.close > rightRim;
+        patterns.push({
+          name: 'Cup & Handle',
+          category: 'CHART_PATTERN',
+          bias: 'BULLISH',
+          confidence: confirmed ? 83 : 71,
+          status: confirmed ? 'CONFIRMED' : 'FORMING',
+          priceLevel: Number(rightRim.toFixed(4)),
+          description: `Rounded base (rim ~${rimAvg.toFixed(2)}, bottom ${cupBottom.toFixed(2)}) with shallow handle pullback to ${handleLow.toFixed(2)}${confirmed ? ' — rim breakout confirmed' : ''}.`,
+          skillSource: 'cup-and-handle'
         });
       }
     }
@@ -487,6 +648,155 @@ export class PatternAnalyzer {
       }
     }
 
+    // 5. 13-Pattern Composite Candlestick Engine (candlestick skill — HKUDS/Vibe-Trading)
+    let candlestickCompositeScore = 0;
+    const prevBody = Math.abs(prev.close - prev.open);
+    const prevRange = Math.max(1e-8, prev.high - prev.low);
+    const upperShadow = cur.high - Math.max(cur.open, cur.close);
+    const lowerShadow = Math.min(cur.open, cur.close) - cur.low;
+    const safeBody = Math.max(curBody, curRange * 0.05);
+
+    // Single-candle: Hammer (+1), Inverted Hammer (+1), Shooting Star (-1)
+    if (lowerShadow >= safeBody * 2 && upperShadow <= safeBody * 0.5 && cur.close < emaSlow) {
+      candlestickCompositeScore += 1;
+    }
+    if (upperShadow >= safeBody * 2 && lowerShadow <= safeBody * 0.5) {
+      if (cur.close > emaSlow) candlestickCompositeScore -= 1; // Shooting Star
+      else candlestickCompositeScore += 1; // Inverted Hammer
+    }
+    // Double-candle: Engulfing, Harami, Piercing / Dark Cloud
+    const bullEngulf = prev.close < prev.open && cur.close > cur.open && cur.open <= prev.close && cur.close >= prev.open;
+    const bearEngulf = prev.close > prev.open && cur.close < cur.open && cur.open >= prev.close && cur.close <= prev.open;
+    if (bullEngulf) candlestickCompositeScore += 1;
+    if (bearEngulf) candlestickCompositeScore -= 1;
+    const bullHarami = prev.close < prev.open && cur.close > cur.open && curBody < prevBody * 0.6 && cur.open > prev.close && cur.close < prev.open;
+    const bearHarami = prev.close > prev.open && cur.close < cur.open && curBody < prevBody * 0.6 && cur.open < prev.close && cur.close > prev.open;
+    if (bullHarami) {
+      candlestickCompositeScore += 1;
+      patterns.push({
+        name: 'Bullish Harami',
+        category: 'CANDLESTICK',
+        bias: 'BULLISH',
+        confidence: 68,
+        status: 'CONFIRMED',
+        priceLevel: Number(cur.close.toFixed(4)),
+        description: 'Compact bullish body nested inside prior bearish bar (candlestick skill).',
+        skillSource: 'candlestick'
+      });
+    } else if (bearHarami) {
+      candlestickCompositeScore -= 1;
+      patterns.push({
+        name: 'Bearish Harami',
+        category: 'CANDLESTICK',
+        bias: 'BEARISH',
+        confidence: 68,
+        status: 'CONFIRMED',
+        priceLevel: Number(cur.close.toFixed(4)),
+        description: 'Compact bearish body nested inside prior bullish bar (candlestick skill).',
+        skillSource: 'candlestick'
+      });
+    }
+    if (prev.close < prev.open && cur.close > cur.open && cur.open < prev.low && cur.close > (prev.open + prev.close) / 2 && cur.close < prev.open) {
+      candlestickCompositeScore += 1;
+      patterns.push({
+        name: 'Piercing Line',
+        category: 'CANDLESTICK',
+        bias: 'BULLISH',
+        confidence: 70,
+        status: 'CONFIRMED',
+        priceLevel: Number(cur.close.toFixed(4)),
+        description: 'Bullish bar gapped below prior low and closed above prior midpoint.',
+        skillSource: 'candlestick'
+      });
+    } else if (prev.close > prev.open && cur.close < cur.open && cur.open > prev.high && cur.close < (prev.open + prev.close) / 2 && cur.close > prev.open) {
+      candlestickCompositeScore -= 1;
+      patterns.push({
+        name: 'Dark Cloud Cover',
+        category: 'CANDLESTICK',
+        bias: 'BEARISH',
+        confidence: 70,
+        status: 'CONFIRMED',
+        priceLevel: Number(cur.close.toFixed(4)),
+        description: 'Bearish bar gapped above prior high and closed below prior midpoint.',
+        skillSource: 'candlestick'
+      });
+    }
+    // Triple-candle: Three White Soldiers / Three Black Crows
+    if (
+      prev2.close > prev2.open && prev.close > prev.open && cur.close > cur.open &&
+      prev.close > prev2.close && cur.close > prev.close &&
+      curBody / curRange >= 0.55 && prevBody / prevRange >= 0.55
+    ) {
+      candlestickCompositeScore += 1;
+      patterns.push({
+        name: 'Three White Soldiers',
+        category: 'CANDLESTICK',
+        bias: 'BULLISH',
+        confidence: 78,
+        status: 'CONFIRMED',
+        priceLevel: Number(cur.close.toFixed(4)),
+        description: 'Three consecutive strong bullish candles with progressive higher closes.',
+        skillSource: 'candlestick'
+      });
+    } else if (
+      prev2.close < prev2.open && prev.close < prev.open && cur.close < cur.open &&
+      prev.close < prev2.close && cur.close < prev.close &&
+      curBody / curRange >= 0.55 && prevBody / prevRange >= 0.55
+    ) {
+      candlestickCompositeScore -= 1;
+      patterns.push({
+        name: 'Three Black Crows',
+        category: 'CANDLESTICK',
+        bias: 'BEARISH',
+        confidence: 78,
+        status: 'CONFIRMED',
+        priceLevel: Number(cur.close.toFixed(4)),
+        description: 'Three consecutive strong bearish candles with progressive lower closes.',
+        skillSource: 'candlestick'
+      });
+    }
+    if (candlePat.bias === 'BULLISH' && candlestickCompositeScore === 0) candlestickCompositeScore += 1;
+    if (candlePat.bias === 'BEARISH' && candlestickCompositeScore === 0) candlestickCompositeScore -= 1;
+
+    // 6. Market Health & Distribution-Day Check (technical-analyst & market-top-detector skills)
+    const recent25 = evalCandles.slice(-25);
+    let distributionDays = 0;
+    for (let i = 1; i < recent25.length; i++) {
+      const bar = recent25[i];
+      const prior = recent25[i - 1];
+      const dropPct = prior.close > 0 ? ((bar.close - prior.close) / prior.close) * 100 : 0;
+      if (dropPct <= -0.2 && bar.volume > prior.volume && bar.volume > 0) {
+        distributionDays += 1;
+      }
+    }
+    const maAlignment: MarketHealthSignals['maAlignment'] =
+      emaFast > emaSlow && (emaMacro === null || emaSlow >= emaMacro)
+        ? 'BULLISH'
+        : emaFast < emaSlow && (emaMacro === null || emaSlow <= emaMacro)
+          ? 'BEARISH'
+          : 'MIXED';
+    const exhaustionWarning = distributionDays >= 5;
+    if (exhaustionWarning) {
+      patterns.push({
+        name: `Distribution Cluster (${distributionDays} High-Vol Down Bars)`,
+        category: 'INDICATOR_STRUCTURE',
+        bias: 'BEARISH',
+        confidence: Math.min(82, 64 + distributionDays * 3),
+        status: 'ACTIVE_ZONE',
+        description: `${distributionDays} institutional distribution bars in last 25 sessions (market-top-detector skill).`,
+        skillSource: 'market-top-detector'
+      });
+    }
+
+    const appliedSkills = Array.from(
+      new Set([
+        'technical-analyst',
+        'candlestick',
+        'smc',
+        ...patterns.map(p => p.skillSource).filter((s): s is string => Boolean(s))
+      ])
+    );
+
     // Sort by confidence descending
     patterns.sort((a, b) => b.confidence - a.confidence);
 
@@ -516,7 +826,14 @@ export class PatternAnalyzer {
       emaSlow: Number(emaSlow.toFixed(4)),
       emaMacro: emaMacro !== null ? Number(emaMacro.toFixed(4)) : null,
       swingSequence: structure.swingSequence,
-      structureEvent: structure.event
+      structureEvent: structure.event,
+      candlestickCompositeScore,
+      marketHealthSignals: {
+        maAlignment,
+        distributionDays,
+        exhaustionWarning
+      },
+      appliedSkills
     };
   }
 }

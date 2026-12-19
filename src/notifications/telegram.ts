@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { TradeIndication } from '../intelligence/tradeIndicationEngine';
 import { PerformanceAnalyticsEngine, PerformanceReport } from '../analytics/performanceEngine';
 import { RiskConfig } from '../engine/riskManager';
 import { Position, RiskStateSnapshot, SetupDiagnostics, TelegramConfig, TradeRecord } from '../types';
@@ -855,6 +856,94 @@ export class TelegramNotifier {
     if (result.ok) {
       this.lastAlertByKey.set(dedupKey, Date.now());
       return { sent: true, reason: 'Telegram message delivered', preview };
+    }
+    return { sent: false, reason: result.error || 'Telegram delivery failed', preview };
+  }
+
+  formatTradeIndicationMessage(ind: TradeIndication): string {
+    const fmt = (n: number) => (Math.abs(n) < 10 ? n.toFixed(4) : n.toFixed(2));
+    const icon =
+      ind.indication === 'STRONG_BUY' || ind.indication === 'BUY'
+        ? '🟢'
+        : ind.indication === 'STRONG_SELL' || ind.indication === 'SELL'
+          ? '🔴'
+          : '🟡';
+    const pillarLine = ind.pillars
+      .map(p => {
+        const dot = p.state === 'BULLISH' ? '🟢' : p.state === 'BEARISH' || p.state === 'BLOCKED' ? '🔴' : '⚪';
+        return `${dot} ${escapeTelegramHtml(p.name.split(' ')[0])}`;
+      })
+      .join('  ');
+
+    const lines: string[] = [
+      `${icon} <b>AETHERQUANT INDICATION — ${escapeTelegramHtml(ind.indication.replace('_', ' '))}</b>`,
+      `<b>${escapeTelegramHtml(ind.symbol)}</b> (${escapeTelegramHtml(ind.timeframe)}) · Spot <code>${fmt(ind.price)}</code>`,
+      `Grade: <b>${escapeTelegramHtml(ind.edgeGrade)}</b> · Confidence: <b>${ind.confidence}%</b> · Regime: <code>${escapeTelegramHtml(ind.regime)}</code>`,
+      ``,
+      `<b>5-Pillar Check:</b> ${pillarLine}`
+    ];
+
+    if (ind.actionPlan) {
+      const p = ind.actionPlan;
+      lines.push(
+        ``,
+        `🎯 <b>Trade Plan (${escapeTelegramHtml(p.side)})</b>`,
+        `• Entry: <code>${fmt(p.entry)}</code> (Fib Pullback: <code>${fmt(p.pullbackZone.low)}–${fmt(p.pullbackZone.high)}</code>)`,
+        `• Stop-Loss: <code>${fmt(p.stopLoss)}</code>`,
+        `• Targets: TP1 <code>${fmt(p.tp1)}</code> · TP2 <code>${fmt(p.tp2)}</code> · TP3 <code>${fmt(p.tp3)}</code>`,
+        `• Break-Even: <code>${fmt(p.breakEven)}</code>`,
+        `• Size: <code>${p.recommendedUnits} u</code> (Risk <code>$${p.riskUsd.toFixed(2)}</code> · Net R:R <code>1:${p.netRiskReward}</code> · EV <code>${p.expectedValueR >= 0 ? '+' : ''}${p.expectedValueR}R</code>)`
+      );
+    }
+
+    if (ind.reasonsFor.length > 0) {
+      lines.push(``, `<b>Why:</b>`);
+      for (const r of ind.reasonsFor.slice(0, 4)) {
+        lines.push(`✓ ${escapeTelegramHtml(r)}`);
+      }
+    }
+
+    if (ind.risksAndBlockers.length > 0) {
+      lines.push(``, `<b>Risks &amp; Guardrails:</b>`);
+      for (const w of ind.risksAndBlockers.slice(0, 3)) {
+        lines.push(`⚠️ ${escapeTelegramHtml(w)}`);
+      }
+    }
+
+    lines.push(``, `🧠 <i>${ind.activeSkillsCount} active skills · ${escapeTelegramHtml(ind.headline)}</i>`);
+    return lines.join('\n');
+  }
+
+  async notifyTradeIndication(
+    ind: TradeIndication,
+    force = false
+  ): Promise<{ sent: boolean; reason: string; preview: string }> {
+    const preview = this.formatTradeIndicationMessage(ind);
+
+    if (!force && !this.config.enabled) {
+      return { sent: false, reason: 'Telegram alerts disabled', preview };
+    }
+    if (!this.config.botToken || !this.config.chatId) {
+      return { sent: false, reason: 'Telegram credentials missing (configure bot token & chat ID in System/Telegram settings)', preview };
+    }
+    if (!force && ind.indication === 'WAIT') {
+      return { sent: false, reason: 'Skipping auto-alert for WAIT indication', preview };
+    }
+    if (!force && ind.confidence < this.config.minScore) {
+      return { sent: false, reason: `Confidence ${ind.confidence}% below threshold ${this.config.minScore}%`, preview };
+    }
+
+    const dedupKey = `IND:${ind.symbol}:${ind.timeframe}:${ind.indication}`;
+    const lastSent = this.lastAlertByKey.get(dedupKey);
+    const cooldownMs = this.config.cooldownMinutes * 60 * 1000;
+    if (!force && lastSent && Date.now() - lastSent < cooldownMs) {
+      return { sent: false, reason: 'Cooldown active for this indication', preview };
+    }
+
+    const result = await this.sendRawMessage(preview);
+    if (result.ok) {
+      this.lastAlertByKey.set(dedupKey, Date.now());
+      return { sent: true, reason: 'Trade indication sent to Telegram', preview };
     }
     return { sent: false, reason: result.error || 'Telegram delivery failed', preview };
   }

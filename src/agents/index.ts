@@ -8,3 +8,5 @@ export { FundamentalAnalysisAgent, FundamentalAgentSignal, FundamentalAgentConfi
 export { RiskManagementAgent, RiskManagementResult, RiskManagementConfig } from './RiskManagementAgent';
 export { TradeExecutionAgent, ExecutionResult, ExecutionConfig } from './TradeExecutionAgent';
 export { ChiefTradingAgent, ChiefTradingDecision, ChiefAgentSignal, ChiefTradingAgentConfig } from './ChiefTradingAgent';
+export { AgentSkillRegistry, AgentSkill, AgentSkillBinding, SkillCategory } from './skillRegistry';
+export { TradeEntryToolkit, TradeEntryInput, TradeEntryPlan } from '../engine/tradeEntryToolkit';

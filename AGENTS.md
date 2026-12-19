@@ -22,6 +22,21 @@
 - `head-and-shoulders` — Head-and-shoulders and inverse pattern testing (`SKE-Labs/agent-trading-skills`)
 - `triangle-patterns` — Ascending, descending, and symmetrical triangle breakouts (`SKE-Labs/agent-trading-skills`)
 - `wedge-patterns` — Rising and falling wedge boundary resolutions (`SKE-Labs/agent-trading-skills`)
+- `technical-analyst` — Systematic trend, S/R, MA, volume, chart patterns & probabilistic scenario framework (`tradermonty/claude-trading-skills`)
+- `market-breadth-analyzer` — 6-component market breadth health & participation scoring (`tradermonty/claude-trading-skills`)
+- `uptrend-analyzer` — Uptrend participation ratios, sector rotation & exposure guidance (`tradermonty/claude-trading-skills`)
+- `market-top-detector` — O'Neil Distribution Days, leading stock deterioration & defensive rotation risk (`tradermonty/claude-trading-skills`)
+- `breadth-chart-analyst` — S&P 500 200-DMA breadth & uptrend stock ratio chart interpretation (`tradermonty/claude-trading-skills`)
+- `candlestick` — 13-pattern directional candlestick composite signal engine (`HKUDS/Vibe-Trading`)
+- `smc` — Smart Money Concepts (BOS, CHoCH, FVG, Order Blocks, Liquidity) signal framework (`HKUDS/Vibe-Trading`)
+- `pre-trade-discipline-gate` — Offline pre-entry checklist blocking planless, extended, or revenge trades (`tradermonty/claude-trading-skills`)
+- `position-sizer` — Fixed Fractional, ATR-based, and Quarter-Kelly position sizing calculator (`tradermonty/claude-trading-skills`)
+- `drawdown-circuit-breaker` — Daily/weekly loss lockout & new-entry risk gating (`tradermonty/claude-trading-skills`)
+- `exposure-coach` — Net exposure posture (`FULL_ENTRY` / `REDUCED_EXPOSURE` / `CASH_PRIORITY`) (`tradermonty/claude-trading-skills`)
+- `vcp-screener` — Volatility Contraction Pattern (VCP) breakout entry screening (`tradermonty/claude-trading-skills`)
+- `stop-loss-strategies`, `trailing-stops`, `risk-reward-ratio`, `position-sizing`, `fibonacci-trading`, `multi-timeframe-analysis`, `rsi-divergence`, `nse-trading-toolkit`, `technical-analysis` (`Bhala-Srinivash/nse-trading-skills`)
+
+> Runtime integration: `src/agents/skillRegistry.ts` dynamically loads `.agents/skills/*/SKILL.md` and binds market, pattern, and trade-entry skills to `MultiAgentTradingCouncil`, `PatternAnalyzer`, `TradeEntryToolkit` (`src/engine/tradeEntryToolkit.ts`), `QuantChatAgent`, `GET /api/skills`, and `GET/POST /api/trade/entry-plan`.
 
 ## Development Commands
 - Install: `npm install`

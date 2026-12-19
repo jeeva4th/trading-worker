@@ -687,3 +687,206 @@ html, body {
 .ofs-scroll-box { flex: 1; overflow: auto; max-height: 220px; padding: 4px 6px; font-family: var(--font-mono); font-size: 10px; }
 .ofs-dom-row, .ofs-tape-row { display: flex; justify-content: space-between; padding: 2px 4px; border-bottom: 1px solid rgba(30,37,48,0.5); }
 .ofs-tooltip { position: fixed; z-index: 9500; display: none; pointer-events: none; background: #11151C; border: 1px solid #2962FF; padding: 6px 8px; border-radius: 3px; font-family: var(--font-mono); font-size: 10px; color: #E6EDF3; max-width: 280px; }
+
+/* One-Click Entry Plan & Discipline Gate Card */
+.ep-card {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ep-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ep-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.ep-btn-bull {
+  border-color: rgba(14, 203, 129, 0.45) !important;
+  color: var(--bull) !important;
+}
+.ep-btn-bear {
+  border-color: rgba(246, 70, 93, 0.45) !important;
+  color: var(--bear) !important;
+}
+.ep-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 6px 7px;
+  font-size: 10.5px;
+}
+.ep-meta-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+}
+.ep-alert {
+  font-size: 10px;
+  line-height: 1.35;
+  padding: 4px 6px;
+  border-radius: 2px;
+  background: rgba(246, 70, 93, 0.08);
+  border-left: 2px solid var(--bear);
+}
+.ep-alert.warn {
+  background: rgba(240, 185, 11, 0.08);
+  border-left-color: var(--warn);
+}
+.ep-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ep-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+}
+.ep-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+.ep-sizing-note {
+  font-size: 9.5px;
+  text-align: center;
+  padding-top: 2px;
+}
+.ep-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ep-check-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+}
+.ep-skills-drawer {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.ep-skill-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 2px;
+}
+.ep-skill-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+/* Unified All-In-One Trade Indication Strip */
+.ind-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  min-height: 30px;
+}
+.ind-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.ind-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.ind-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 2px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.ind-badge.bull {
+  background: rgba(14, 203, 129, 0.18);
+  color: var(--bull);
+  border: 1px solid rgba(14, 203, 129, 0.5);
+}
+.ind-badge.bear {
+  background: rgba(246, 70, 93, 0.18);
+  color: var(--bear);
+  border: 1px solid rgba(246, 70, 93, 0.5);
+}
+.ind-badge.wait {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+.ind-headline {
+  font-size: 11px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ind-pillars {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.ind-pillar-chip {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+}
+.ind-drawer {
+  padding: 8px 10px;
+  background: var(--bg-canvas);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+.ind-drawer-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.ind-plan-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 10.5px;
+  padding-top: 4px;
+}

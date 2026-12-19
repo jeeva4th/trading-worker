@@ -207,7 +207,15 @@ export class SetupDatasetLogger {
     fs.mkdirSync(dataDir, { recursive: true });
     this.jsonlPath = path.join(dataDir, 'setup_events.jsonl');
     this.dbPath = path.join(dataDir, 'setup_events.db');
-    this.initSqlite();
+  }
+
+  close(): void {
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {}
+      this.db = null;
+    }
   }
 
   private initSqlite(): void {
@@ -259,6 +267,9 @@ export class SetupDatasetLogger {
       fs.appendFileSync(this.jsonlPath, `${JSON.stringify(vec)}\n`, 'utf8');
     } catch {}
 
+    if (!this.db) {
+      this.initSqlite();
+    }
     if (this.db) {
       try {
         const stmt = this.db.prepare(`
@@ -283,7 +294,9 @@ export class SetupDatasetLogger {
           vec.absorptionFlag, vec.spreadBps, vec.atrPercentile100, vec.realizedVolRatio,
           vec.kaufmanEfficiencyRatio, vec.sessionCode, vec.minutesToHighImpactNews
         );
-      } catch {}
+      } catch {} finally {
+        this.close();
+      }
     }
   }
 }

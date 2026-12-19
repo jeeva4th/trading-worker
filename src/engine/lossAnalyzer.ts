@@ -99,8 +99,8 @@ function computeRMultiple(t: TradeRecord): number {
 function classifyLossCause(t: TradeRecord, rMult: number): { cause: LossCauseCategory; diagnosis: string } {
   const gross = typeof t.grossPnl === 'number' ? t.grossPnl : t.pnl + (t.feesPaid ?? 0) + (t.slippageCost ?? 0) + (t.spreadCost ?? 0);
   const totalCost = (t.feesPaid ?? 0) + (t.slippageCost ?? 0) + (t.spreadCost ?? 0);
-  const mfe = Math.max(0, t.mfePercent ?? 0);
-  const mae = Math.max(0, t.maePercent ?? Math.abs(Math.min(0, t.pnlPercent ?? 0)));
+  const mfe = t.mfePercent != null ? Math.max(0, t.mfePercent) : 0;
+  const mae = t.maePercent != null ? Math.abs(t.maePercent) : Math.abs(Math.min(0, t.pnlPercent ?? 0));
   const regime = (t.regime || 'UNKNOWN').toUpperCase();
   const reason = (t.exitReason || '').toUpperCase();
 
@@ -228,7 +228,7 @@ export class LossAnalyzer {
       const gross = typeof t.grossPnl === 'number' ? t.grossPnl : t.pnl + fees + slip + spread;
       const rMult = computeRMultiple(t);
       const mfe = Math.max(0, t.mfePercent ?? (t.pnlPercent > 0 ? t.pnlPercent : 0));
-      const mae = Math.max(0, t.maePercent ?? (t.pnlPercent < 0 ? Math.abs(t.pnlPercent) : 0));
+      const mae = t.maePercent != null ? Math.abs(t.maePercent) : (t.pnlPercent < 0 ? Math.abs(t.pnlPercent) : 0);
       const session = detectMarketSession(symbol, t.entryTime || t.exitTime || Date.now());
       const regime = t.regime || 'UNKNOWN';
       return {

@@ -1,6 +1,7 @@
 import { ExchangeConnector } from '../connectors/exchange';
 import { PaperTrader } from '../engine/paperTrader';
 import { EconomicNewsEngine } from '../news';
+import { AgentSkillRegistry } from '../agents/skillRegistry';
 import { AiConfigStore } from './aiConfig';
 import { AutonomousResearchToolbox, ChatResearchContext, ChatToolTrace } from './chatTools';
 import { ConversationMemoryManager, ParsedUserIntent, parseUserIntent } from './nluMemory';
@@ -618,13 +619,16 @@ export class QuantChatAgent {
       c ? `6_AGENTS: ${c.votes.map(v => `${v.agent}=${v.veto ? 'VETO' : v.vote}(${v.confidence}%):${v.reason}`).join(' | ')}` : '',
       ctx ? `TECH: VWAP=${fmt(ctx.vwap)} EMA9=${fmt(ctx.ema9)} EMA20=${fmt(ctx.ema20)} EMA50=${fmt(ctx.ema50)} EMA200=${fmt(ctx.ema200)} RSI=${ctx.rsi.toFixed(1)} ADX=${ctx.adx.toFixed(1)} RVOL=${ctx.rvol.toFixed(2)}x SSL=${fmt(ctx.sweeps.sellSideLiquidity)} BSL=${fmt(ctx.sweeps.buySideLiquidity)}` : '',
       `BOT_PERF: Trades=${perf.totalTrades} WR=${perf.winRate}% PF=${perf.profitFactor} Exp=$${perf.expectancy}`,
+      r.primary.patterns?.appliedSkills?.length ? `APPLIED_SKILLS: ${r.primary.patterns.appliedSkills.join(', ')}` : '',
       intent.askedFno ? 'NOTE: Live Options Chain / OI / PCR / IV feeds are NOT connected.' : ''
     ].filter(Boolean).join('\n');
 
+    const activeSkillContext = AgentSkillRegistry.buildSkillPromptContext(userMessage, 1600);
     const systemPrompt = [
       'You are AetherQuant, a senior financial market researcher and quantitative trading assistant.',
       'Strictly base all prices, indicators, agent votes, and system metrics ONLY on the VERIFIED BRIEFING below. Never invent prices, news, or unavailable options data.',
-      'If DataAvailable is false, state clearly that data is unavailable. WAIT is a valid conclusion.'
+      'If DataAvailable is false, state clearly that data is unavailable. WAIT is a valid conclusion.',
+      activeSkillContext ? `\n\nINSTALLED ANALYTICAL SKILLS (follow these frameworks when relevant):\n${activeSkillContext}` : ''
     ].join(' ');
 
     const userPayload = `VERIFIED BRIEFING:\n${briefing}\n\nUSER QUESTION: ${userMessage}`;

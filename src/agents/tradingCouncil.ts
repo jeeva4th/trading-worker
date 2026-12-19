@@ -20,7 +20,10 @@ import {
   HyperliquidMarketCoin,
   SuperBrainDecisionPayload
 } from '../intelligence/superBrainBridge';
+import { PatternAnalyzer, PatternScanReport } from '../analyst/patternAnalyzer';
+import { TradeEntryPlan, TradeEntryToolkit } from '../engine/tradeEntryToolkit';
 import { NineAgentAssessment, NineAgentIntelligenceCouncil } from './intelligenceCouncil9';
+import { AgentSkillRegistry } from './skillRegistry';
 import { evaluateSpecializedAgents7To15 } from './specializedAgents';
 import {
   Candle,
@@ -75,6 +78,9 @@ export interface CouncilDecision {
     correlationBreakdowns: string[];
     nineAgentSummary: NineAgentAssessment;
   };
+  activeSkills?: string[];
+  patternReport?: PatternScanReport;
+  entryPlan?: TradeEntryPlan;
   signal: TradeSignal;
   summary: string;
 }
@@ -344,6 +350,11 @@ export class MultiAgentTradingCouncil {
     const vpBear = Boolean(volumeProfile && current.close <= volumeProfile.vah && current.close <= volumeProfile.poc * 1.002);
     const volOk = !hasVolFeed || rvol >= 0.75;
 
+    // Execute installed pattern & market analysis skills on live OHLCV bars
+    const patternReport = PatternAnalyzer.analyze(ctx.evalCandles, symbol);
+    const topChartPat = patternReport.patterns.find(p => p.category === 'CHART_PATTERN' && p.confidence >= 68);
+    const distWarning = Boolean(patternReport.marketHealthSignals?.exhaustionWarning);
+
     let techBullPts = 0;
     let techBearPts = 0;
     if (emaStackBull) techBullPts += 28;
@@ -358,24 +369,29 @@ export class MultiAgentTradingCouncil {
       if (current.close >= current.open) techBullPts += 16;
       else techBearPts += 16;
     }
+    if (topChartPat?.bias === 'BULLISH') techBullPts += topChartPat.status === 'CONFIRMED' ? 10 : 6;
+    if (topChartPat?.bias === 'BEARISH') techBearPts += topChartPat.status === 'CONFIRMED' ? 10 : 6;
+    if (distWarning) techBearPts += 6;
 
     let techVote: SignalType = 'HOLD';
     let techConf = 48;
     let techReason = `Technicals neutral (RSI ${rsi.toFixed(1)}, RVOL ${rvol.toFixed(2)}x, VWAP ${vwap.toFixed(2)})`;
+    const patNote = topChartPat ? ` · ${topChartPat.name}` : '';
+    const distNote = distWarning ? ` · DistDays(${patternReport.marketHealthSignals?.distributionDays})` : '';
 
     if (techBullPts >= 58 && techBullPts - techBearPts >= 20 && volOk) {
       techVote = 'BUY';
       techConf = Math.min(94, techBullPts);
-      techReason = `Bullish Confluence (${techBullPts}pts): ${emaStackBull ? 'EMA9>20>50 ' : ''}${vwapBull ? 'VWAP+ ' : ''}${activeBullFvg ? 'FVG ' : ''}RSI ${rsi.toFixed(0)} RVOL ${rvol.toFixed(2)}x`;
+      techReason = `Bullish Confluence (${techBullPts}pts): ${emaStackBull ? 'EMA9>20>50 ' : ''}${vwapBull ? 'VWAP+ ' : ''}${activeBullFvg ? 'FVG ' : ''}RSI ${rsi.toFixed(0)} RVOL ${rvol.toFixed(2)}x${patNote}`;
     } else if (techBearPts >= 58 && techBearPts - techBullPts >= 20 && volOk) {
       techVote = 'SELL';
       techConf = Math.min(94, techBearPts);
-      techReason = `Bearish Confluence (${techBearPts}pts): ${emaStackBear ? 'EMA9<20<50 ' : ''}${vwapBear ? 'VWAP- ' : ''}${activeBearFvg ? 'FVG ' : ''}RSI ${rsi.toFixed(0)} RVOL ${rvol.toFixed(2)}x`;
+      techReason = `Bearish Confluence (${techBearPts}pts): ${emaStackBear ? 'EMA9<20<50 ' : ''}${vwapBear ? 'VWAP- ' : ''}${activeBearFvg ? 'FVG ' : ''}RSI ${rsi.toFixed(0)} RVOL ${rvol.toFixed(2)}x${patNote}${distNote}`;
     }
 
     const agent3: CouncilAgentVote = {
       agent: 'Technical Analyst',
-      role: 'VWAP · EMAs · FVG · Volume Profile',
+      role: 'VWAP · EMAs · FVG · Volume Profile · Chart Patterns',
       vote: techVote,
       confidence: techConf,
       weight: 0.22,
@@ -398,14 +414,18 @@ export class MultiAgentTradingCouncil {
       sr.resistanceLevels.some(lvl => current.high >= lvl * 0.997 && current.close < lvl) ||
       (prev.close < ema20 && current.high >= ema20 * 0.998 && current.close < ema20 && isBearCandle);
 
+    const candleSkillScore = patternReport.candlestickCompositeScore ?? 0;
+    const confirmedReversalPat = patternReport.patterns.find(
+      p => p.category === 'CHART_PATTERN' && p.status === 'CONFIRMED' && (p.skillSource === 'double-top-bottom' || p.skillSource === 'head-and-shoulders')
+    );
     const bullReaction =
       notChasing &&
       !sweeps.falseBreakoutUp &&
-      (candlestick.bias === 'BULLISH' || sweeps.bullishReactionConfirmed || (bullBreakoutRetest && isBullCandle));
+      (candlestick.bias === 'BULLISH' || candleSkillScore > 0 || confirmedReversalPat?.bias === 'BULLISH' || sweeps.bullishReactionConfirmed || (bullBreakoutRetest && isBullCandle));
     const bearReaction =
       notChasing &&
       !sweeps.falseBreakoutDown &&
-      (candlestick.bias === 'BEARISH' || sweeps.bearishReactionConfirmed || (bearBreakoutRetest && isBearCandle));
+      (candlestick.bias === 'BEARISH' || candleSkillScore < 0 || confirmedReversalPat?.bias === 'BEARISH' || sweeps.bearishReactionConfirmed || (bearBreakoutRetest && isBearCandle));
 
     let paVote: SignalType = 'HOLD';
     let paConf = 45;
@@ -415,12 +435,12 @@ export class MultiAgentTradingCouncil {
 
     if (bullReaction && !bearReaction) {
       paVote = 'BUY';
-      paConf = candlestick.bias === 'BULLISH' || sweeps.bullishReactionConfirmed ? 84 : 74;
-      paReason = `Bullish PA (${candlestick.pattern !== 'NONE' ? candlestick.pattern : bullBreakoutRetest ? 'Support/EMA Retest' : 'Sweep Reclaim'})`;
+      paConf = candlestick.bias === 'BULLISH' || sweeps.bullishReactionConfirmed || candleSkillScore >= 2 ? 84 : 74;
+      paReason = `Bullish PA (${candlestick.pattern !== 'NONE' ? candlestick.pattern : confirmedReversalPat?.name || (candleSkillScore > 0 ? `Candlestick Score +${candleSkillScore}` : bullBreakoutRetest ? 'Support/EMA Retest' : 'Sweep Reclaim')})`;
     } else if (bearReaction && !bullReaction) {
       paVote = 'SELL';
-      paConf = candlestick.bias === 'BEARISH' || sweeps.bearishReactionConfirmed ? 84 : 74;
-      paReason = `Bearish PA (${candlestick.pattern !== 'NONE' ? candlestick.pattern : bearBreakoutRetest ? 'Resistance/EMA Retest' : 'Sweep Rejection'})`;
+      paConf = candlestick.bias === 'BEARISH' || sweeps.bearishReactionConfirmed || candleSkillScore <= -2 ? 84 : 74;
+      paReason = `Bearish PA (${candlestick.pattern !== 'NONE' ? candlestick.pattern : confirmedReversalPat?.name || (candleSkillScore < 0 ? `Candlestick Score ${candleSkillScore}` : bearBreakoutRetest ? 'Resistance/EMA Retest' : 'Sweep Rejection')})`;
     } else if (sweeps.falseBreakoutUp || sweeps.falseBreakoutDown) {
       paConf = 30;
       paReason = sweeps.falseBreakoutUp ? 'False upside breakout detected — rejecting long' : 'False downside breakout detected — rejecting short';
@@ -857,7 +877,17 @@ export class MultiAgentTradingCouncil {
       reason: directorReason
     };
 
-    const votes = [agent1, agent2, agent3, agent4, agent5, agent6, ...ext.votes];
+    const rawVotes = [agent1, agent2, agent3, agent4, agent5, agent6, ...ext.votes];
+    const votes: CouncilAgentVote[] = rawVotes.map(v => {
+      const bound = AgentSkillRegistry.getSkillNamesForAgent(v.agent);
+      return bound.length > 0 ? { ...v, skillsUsed: bound } : v;
+    });
+    const activeSkills = Array.from(
+      new Set([
+        ...(patternReport.appliedSkills || []),
+        ...votes.flatMap(v => v.skillsUsed || [])
+      ])
+    ).sort();
     const supportingAgents = votes.filter(v => finalAction !== 'HOLD' && v.vote === finalAction).map(v => v.agent);
     const opposingAgents = votes.filter(v => (finalAction !== 'HOLD' && v.vote !== 'HOLD' && v.vote !== finalAction) || v.veto).map(v => v.agent);
     const mtfAlignedOrNeutral =
@@ -1003,6 +1033,21 @@ export class MultiAgentTradingCouncil {
       kalmanFairPrice: Number(kalman.fairPrice.toFixed(4)),
       suggestedPositionSize,
       sharedIntelligence,
+      activeSkills,
+      patternReport,
+      entryPlan: candidateSide === 'BUY' || candidateSide === 'SELL'
+        ? TradeEntryToolkit.evaluate({
+            symbol,
+            side: candidateSide,
+            candles: ctx.evalCandles,
+            accountEquity: riskContext?.equity ?? 10000,
+            openPositions: riskContext?.openPositions || [],
+            consensusScore,
+            customEntryPrice: current.close,
+            customStopLoss: sl,
+            customTakeProfit: tp
+          })
+        : undefined,
       signal,
       summary
     };
