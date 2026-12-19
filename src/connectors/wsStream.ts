@@ -11,6 +11,31 @@ interface WsKlineEntry {
   updatedAt: number;
 }
 
+export interface WsAggTradeItem {
+  id: number;
+  price: number;
+  qty: number;
+  usd: number;
+  side: 'BUY' | 'SELL';
+  time: number;
+  isMakerBuyer: boolean;
+}
+
+export interface WsDepthEntry {
+  bids: Array<[number, number]>;
+  asks: Array<[number, number]>;
+  updatedAt: number;
+}
+
+export interface WsLiquidationItem {
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  price: number;
+  qty: number;
+  usd: number;
+  time: number;
+}
+
 interface ActiveStream {
   key: string;
   url: string;
@@ -29,6 +54,9 @@ interface ActiveStream {
 export class BinanceWsStreamManager {
   private prices = new Map<string, WsPriceEntry>();
   private klines = new Map<string, WsKlineEntry>();
+  private aggTrades = new Map<string, WsAggTradeItem[]>();
+  private depths = new Map<string, WsDepthEntry>();
+  private liquidations = new Map<string, WsLiquidationItem[]>();
   private streams = new Map<string, ActiveStream>();
   private gcTimer: NodeJS.Timeout | null = null;
 
@@ -110,6 +138,162 @@ export class BinanceWsStreamManager {
       return entry.candle;
     }
     return null;
+  }
+
+  /**
+   * Opens live Order Flow streams (@aggTrade + @depth20@100ms, plus @forceOrder on futures,
+   * and companion perp/spot @aggTrade for Spot-vs-Perp CVD accuracy).
+   */
+  ensureOrderFlowStreams(symbol: string): void {
+    if (typeof WebSocket !== 'function') return;
+    const { restSymbol, isFuture } = this.toRestKey(symbol);
+    if (!restSymbol || !restSymbol.endsWith('USDT')) return;
+
+    this.ensureAggTradeChannel(restSymbol, isFuture);
+    this.ensureDepthChannel(restSymbol, isFuture);
+
+    // Companion market @aggTrade for real Spot vs Perp CVD comparison
+    if (!isFuture) {
+      this.ensureAggTradeChannel(restSymbol, true);
+      this.ensureForceOrderChannel(restSymbol);
+    } else {
+      this.ensureForceOrderChannel(restSymbol);
+      if (restSymbol !== 'XAUUSDT') {
+        this.ensureAggTradeChannel(restSymbol, false);
+      }
+    }
+  }
+
+  private ensureAggTradeChannel(restSymbol: string, isFuture: boolean): void {
+    const market = isFuture ? 'fut' : 'spot';
+    const key = `aggTrade:${market}:${restSymbol}`;
+    const existing = this.streams.get(key);
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return;
+    }
+    const base = isFuture ? 'wss://fstream.binance.com/ws' : 'wss://stream.binance.com:9443/ws';
+    const url = `${base}/${restSymbol.toLowerCase()}@aggTrade`;
+    this.openStream(key, url, data => {
+      const p = Number(data?.p);
+      const q = Number(data?.q);
+      if (!Number.isFinite(p) || !Number.isFinite(q) || p <= 0 || q <= 0) return;
+      const isMakerBuyer = Boolean(data?.m); // m=true -> seller is aggressor
+      const item: WsAggTradeItem = {
+        id: Number(data?.a ?? 0),
+        price: p,
+        qty: q,
+        usd: p * q,
+        side: isMakerBuyer ? 'SELL' : 'BUY',
+        time: Number(data?.T ?? data?.E ?? Date.now()),
+        isMakerBuyer
+      };
+      const bufKey = `${market}:${restSymbol}`;
+      let list = this.aggTrades.get(bufKey);
+      if (!list) {
+        list = [];
+        this.aggTrades.set(bufKey, list);
+      }
+      list.push(item);
+      if (list.length > 3000) list.splice(0, list.length - 3000);
+      this.prices.set(bufKey, { price: p, updatedAt: Date.now() });
+    });
+  }
+
+  private ensureDepthChannel(restSymbol: string, isFuture: boolean): void {
+    const market = isFuture ? 'fut' : 'spot';
+    const key = `depth20:${market}:${restSymbol}`;
+    const existing = this.streams.get(key);
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return;
+    }
+    const base = isFuture ? 'wss://fstream.binance.com/ws' : 'wss://stream.binance.com:9443/ws';
+    const url = `${base}/${restSymbol.toLowerCase()}@depth20@100ms`;
+    this.openStream(key, url, data => {
+      const rawBids = data?.b ?? data?.bids;
+      const rawAsks = data?.a ?? data?.asks;
+      if (!Array.isArray(rawBids) || !Array.isArray(rawAsks)) return;
+      const bids: Array<[number, number]> = [];
+      const asks: Array<[number, number]> = [];
+      for (const [ps, qs] of rawBids) {
+        const p = Number(ps);
+        const q = Number(qs);
+        if (Number.isFinite(p) && Number.isFinite(q) && q > 0) bids.push([p, q]);
+      }
+      for (const [ps, qs] of rawAsks) {
+        const p = Number(ps);
+        const q = Number(qs);
+        if (Number.isFinite(p) && Number.isFinite(q) && q > 0) asks.push([p, q]);
+      }
+      if (bids.length && asks.length) {
+        this.depths.set(`${market}:${restSymbol}`, {
+          bids,
+          asks,
+          updatedAt: Date.now()
+        });
+      }
+    });
+  }
+
+  private ensureForceOrderChannel(restSymbol: string): void {
+    const key = `forceOrder:fut:${restSymbol}`;
+    const existing = this.streams.get(key);
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return;
+    }
+    const url = `wss://fstream.binance.com/ws/${restSymbol.toLowerCase()}@forceOrder`;
+    this.openStream(key, url, data => {
+      const o = data?.o;
+      if (!o) return;
+      const p = Number(o.ap || o.p);
+      const q = Number(o.z || o.q);
+      if (!Number.isFinite(p) || !Number.isFinite(q) || p <= 0 || q <= 0) return;
+      // Binance forceOrder: S === 'SELL' means a LONG position was forced to sell (long liquidation)
+      const liqSide: 'LONG' | 'SHORT' = String(o.S).toUpperCase() === 'SELL' ? 'LONG' : 'SHORT';
+      const item: WsLiquidationItem = {
+        symbol: String(o.s || restSymbol),
+        side: liqSide,
+        price: p,
+        qty: q,
+        usd: p * q,
+        time: Number(o.T ?? data?.E ?? Date.now())
+      };
+      let list = this.liquidations.get(restSymbol);
+      if (!list) {
+        list = [];
+        this.liquidations.set(restSymbol, list);
+      }
+      list.push(item);
+      if (list.length > 200) list.splice(0, list.length - 200);
+    });
+  }
+
+  getRecentAggTrades(symbol: string, market?: 'spot' | 'fut', maxAgeMs = 15 * 60_000): WsAggTradeItem[] {
+    const { restSymbol, isFuture } = this.toRestKey(symbol);
+    const m = market ?? (isFuture ? 'fut' : 'spot');
+    const list = this.aggTrades.get(`${m}:${restSymbol}`);
+    if (!list || list.length === 0) return [];
+    const cutoff = Date.now() - maxAgeMs;
+    return list.filter(t => t.time >= cutoff);
+  }
+
+  getFreshDepth(symbol: string, maxAgeMs = 2500): WsDepthEntry | null {
+    const { restSymbol, isFuture } = this.toRestKey(symbol);
+    const entry = this.depths.get(`${isFuture ? 'fut' : 'spot'}:${restSymbol}`);
+    if (entry && Date.now() - entry.updatedAt <= maxAgeMs) {
+      return entry;
+    }
+    return null;
+  }
+
+  getRecentLiquidations(symbol: string, maxAgeMs = 30 * 60_000): WsLiquidationItem[] {
+    const { restSymbol } = this.toRestKey(symbol);
+    const list = this.liquidations.get(restSymbol);
+    if (!list || list.length === 0) return [];
+    const cutoff = Date.now() - maxAgeMs;
+    return list.filter(l => l.time >= cutoff);
   }
 
   private openStream(key: string, url: string, onMessage: (data: any) => void): void {

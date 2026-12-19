@@ -449,11 +449,11 @@
           detail: `Score: ${qs.momentum.score} · Accel: ${qs.momentum.acceleration}% · ADX: ${qs.momentum.trendStrength} · Div: ${qs.momentum.divergence}`
         },
         {
-          tag: 'FLOW', label: 'ORDER FLOW',
+          tag: 'FLOW', label: qs.orderFlow.liveVenuesCount ? `FLOW (${qs.orderFlow.liveVenuesCount}V)` : 'ORDER FLOW',
           val: `${qs.orderFlow.buySellImbalancePct >= 0 ? '+' : ''}${qs.orderFlow.buySellImbalancePct}%`,
           col: qs.orderFlow.aggressiveFlow === 'BUYING' ? '#10b981' : qs.orderFlow.aggressiveFlow === 'SELLING' ? '#f43f5e' : '#38bdf8',
-          active: qs.orderFlow.aggressiveFlow !== 'BALANCED' || qs.orderFlow.volumeSpikeRatio >= 1.5,
-          detail: `Imbalance: ${qs.orderFlow.buySellImbalancePct}% (${qs.orderFlow.aggressiveFlow}) · RVOL: ${qs.orderFlow.volumeSpikeRatio}x · CumDelta: ${qs.orderFlow.cumulativeDelta}`
+          active: qs.orderFlow.aggressiveFlow !== 'BALANCED' || qs.orderFlow.volumeSpikeRatio >= 1.5 || (qs.orderFlow.absorptionBias && qs.orderFlow.absorptionBias !== 'NONE'),
+          detail: `Src: ${qs.orderFlow.source || 'OHLCV'} · Book: ${qs.orderFlow.bookImbalancePct ?? 0}% · Imbal: ${qs.orderFlow.buySellImbalancePct}% (${qs.orderFlow.aggressiveFlow}) · Abs: ${qs.orderFlow.absorptionBias || 'NONE'} · Ice: ${qs.orderFlow.icebergBias || 'NONE'} · ${qs.orderFlow.microstructureSignal || ''}`
         },
         {
           tag: 'VWAP', label: 'VWAP INTEL',
@@ -1832,12 +1832,22 @@
 
     const probEl = document.getElementById('brain-prob-strip');
     const ss = q.scoreSystem || {};
+    const ofSig = q.signals?.orderFlow || {};
     if (probEl) {
       const permCol = ss.executionPermission === 'GRANTED' ? '#10b981' : ss.executionPermission === 'BLOCKED_VETO' ? '#ef4444' : '#fbbf24';
+      const ofCol = ofSig.flowBias === 'BULLISH' ? '#10b981' : ofSig.flowBias === 'BEARISH' ? '#f43f5e' : '#38bdf8';
+      const ofLabel = ofSig.source === 'MCP_MULTI_VENUE'
+        ? `MCP ${ofSig.liveVenuesCount || 0}V`
+        : ofSig.source === 'INDIA_OPTION_FLOW'
+          ? `NSE PCR ${ofSig.pcrOi ?? '—'}`
+          : ofSig.source === 'LIVE_L2_TAPE'
+            ? 'LIVE L2'
+            : 'OHLCV';
       probEl.innerHTML = [
         { k: 'BULL PROB', v: `${ss.bullishProbability ?? 50}%`, c: '#10b981' },
         { k: 'BEAR PROB', v: `${ss.bearishProbability ?? 50}%`, c: '#f43f5e' },
         { k: 'AGREEMENT', v: `${ss.agentAgreementPct ?? 0}%`, c: '#38bdf8' },
+        { k: `FLOW (${ofLabel})`, v: `${ofSig.flowBias || 'NEUTRAL'} ${ofSig.flowConfidence ?? 50}%`, c: ofCol },
         { k: 'VOL SCORE', v: `${ss.marketVolatilityScore ?? 0}/100`, c: '#a855f7' },
         { k: 'RISK SCORE', v: `${ss.riskScore ?? 0}/100`, c: ss.riskScore >= 70 ? '#f43f5e' : '#38bdf8' },
         { k: 'PERMISSION', v: ss.executionPermission || 'WAIT', c: permCol }
@@ -2028,7 +2038,10 @@
         ? [`<div class="qo-log-row"><span class="qo-log-tag score">NEWS</span><span>${council.newsReport.summary}</span></div>`]
         : [];
       const scoreLine = [`<div class="qo-log-row"><span class="qo-log-tag score">SCORE</span><span>${vp.score ?? 50} · ${vp.verdict || 'RISKY'} · Kalman z=${council.kalmanZScore ?? 0}</span></div>`];
-      councilEl.innerHTML = [...agentLines, ...oppLine, ...newsLine, ...scoreLine].join('') || '<div class="muted">Warming up 15-agent intelligence...</div>';
+      const flowLine = data.orderFlow
+        ? [`<div class="qo-log-row"><span class="qo-log-tag ${data.orderFlow.flowBias === 'BULLISH' ? 'buy' : data.orderFlow.flowBias === 'BEARISH' ? 'sell' : ''}">FLOW · ${data.orderFlow.source}</span><span>${data.orderFlow.flowBias} (${data.orderFlow.flowConfidence}%) · ${data.orderFlow.summary} · ${data.orderFlow.microstructureSignal}</span></div>`]
+        : [];
+      councilEl.innerHTML = [...agentLines, ...flowLine, ...oppLine, ...newsLine, ...scoreLine].join('') || '<div class="muted">Warming up 15-agent intelligence...</div>';
     }
 
     const traceEl = document.getElementById('brain-decision-trace');
@@ -2147,7 +2160,10 @@
     renderKalman(data.kalmanSeries);
   }
 
+  let brainRefreshInflight = false;
   async function refreshBrain(tickBoost = false) {
+    if (brainRefreshInflight) return;
+    brainRefreshInflight = true;
     try {
       const sym = window.state?.symbol || '';
       const tf = window.state?.timeframe || '';
@@ -2161,6 +2177,8 @@
       renderBrainData(data, tickBoost);
     } catch {
       // Non-fatal
+    } finally {
+      brainRefreshInflight = false;
     }
   }
 
@@ -2176,7 +2194,7 @@
         if (viewEl && viewEl.classList.contains('active') && !document.hidden) {
           void refreshBrain(true);
         }
-      }, 3000);
+      }, 1800);
     }
   }
 

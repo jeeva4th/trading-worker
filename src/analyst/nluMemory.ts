@@ -39,6 +39,14 @@ export interface ParsedUserIntent {
   askedWhyLosing: boolean;
   askedStrategyExpectancy: boolean;
   askedPortfolio: boolean;
+  askedOpenPositions: boolean;
+  askedPendingOrders: boolean;
+  askedRiskExposure: boolean;
+  askedDailyReport: boolean;
+  askedDataHealth: boolean;
+  askedBestAgent: boolean;
+  askedRecentLosses: boolean;
+  askedSupportedAssets: boolean;
   askedLiquidity: boolean;
   askedLevels: boolean;
   askedPatterns: boolean;
@@ -261,21 +269,29 @@ export function parseUserIntent(
   const isFnoQuery = /\b(option|options|call|put|strike|expiry|open\s*interest|oi|pcr|put[- ]call|implied\s*vol|iv|futures|chain|greek|delta|theta)\b/i.test(lower);
 
   const isGreeting = /^(hi|hello|hey|yo|sup|good\s*(morning|afternoon|evening)|how\s*are\s*you)\b[!.?\s]*$/i.test(lower);
-  const askedBestAsset = /\b(best\s*(asset|coin|stock|market|setup|trade)|which\s*(asset|one|market)|top\s*pick|scan\s*(market|watchlist)|opportunities)\b/i.test(lower);
+  const askedBestAsset = /\b(best\s*(asset|coin|stock|market|setup|trade)|which\s*(asset|one|market)|top\s*pick|scan\s*(market|markets|watchlist)?|opportunities|strongest\s*market|other\s*(?:assets|markets|coins)|others\s*too|all\s*(?:assets|markets|coins)|what\s+else|talk\s+about\s+others)\b/i.test(lower);
   const askedCompare = /\b(compare|vs|versus|better\s+than)\b/i.test(lower) && foundSymbols.length >= 2;
-  const askedAgentsStatus = /\b(six\s*agents|6\s*agents|all\s*agents|what\s+are\s+(?:the\s+)?agents\s+doing|agent\s+votes|council|agent\s*\d)\b/i.test(lower);
-  const askedWhyDecision = /\b(why\s+(?:did\s+)?(?:the\s+)?(?:bot|agent|system|council)?\s*(?:buy|sell|enter|exit|reject|wait|hold)|reject|rejected|last\s+trade|decision)\b/i.test(lower);
+  const askedBestAgent = /\b(which\s+agent\s+(?:performed|is|was)\s+best|best\s+agent|top\s+agent|agent\s+ranking)\b/i.test(lower);
+  const askedAgentsStatus = /\b(six\s*agents|6\s*agents|all\s*agents|what\s+are\s+(?:the\s+)?agents\s+doing|agent\s+votes|council|agent\s*\d)\b/i.test(lower) || askedBestAgent;
+  const askedWhyDecision = /\b(why\s+(?:did|is|are)\s+(?:my\s+|the\s+)?(?:\w+\s+)?(?:bot|agent|system|council|strategy)?\s*(?:buy|sell|enter|exit|reject|wait|waiting|hold|trigger|stop)|reject|rejected|last\s+(?:sell|buy)\s+signal|last\s+trade|decision)\b/i.test(lower);
   const askedLearningHistory = /\b(learn|learned|learning|fine[- ]?tun|challenger|champion|experiment|performing\s+poorly|worst\s+agent|agent\s+accuracy)\b/i.test(lower);
-  const askedWhyLosing = /\b(losing\s+money|why\s+(?:are\s+)?we\s+losing|drawdown|bad\s+performance|win\s+rate|profit\s+factor)\b/i.test(lower);
+  const askedRecentLosses = /\b(last\s+(?:two|three|four|five|\d+)\s+(?:trades|losses)|lose\s+its\s+last|recent\s+loss(?:es)?)\b/i.test(lower);
+  const askedSupportedAssets = /\b((?:what|which)\s+(?:are\s+)?(?:the\s+)?(?:assets|markets|symbols|coins|stocks|pairs|watchlist)\b|supported\s+(?:assets|markets|symbols)|watchlist)\b/i.test(lower) || (hasFuzzyTerm(tokens, ['asset', 'assets', 'market', 'markets', 'symbol', 'symbols', 'watchlist'], 1) && hasFuzzyTerm(tokens, ['what', 'which', 'list', 'available', 'support', 'supported', 'analyze', 'analyse', 'amaylse'], 2));
+  const askedWhyLosing = /\b(losing\s+money|why\s+(?:are\s+)?we\s+losing|drawdown|bad\s+performance|win\s+rate|profit\s+factor)\b/i.test(lower) || askedRecentLosses;
   const askedStrategyExpectancy = /\b(expectancy|which\s+strategy|best\s+strategy|arena|backtest)\b/i.test(lower);
-  const askedPortfolio = /\b(portfolio|exposure|position|positions|equity|balance|cash|heat|risk\s*status|drawdown)\b/i.test(lower);
+  const askedOpenPositions = /\b(open\s*positions?|current(?:ly)?\s*open|what\s+(?:are\s+)?(?:the\s+)?positions?|active\s+positions?|my\s+positions?)\b/i.test(lower) || hasFuzzyTerm(tokens, ['position', 'positions'], 1);
+  const askedPendingOrders = /\b(pending\s*orders?|open\s*orders?|limit\s*orders?|unfilled\s*orders?)\b/i.test(lower) || (hasFuzzyTerm(tokens, ['order', 'orders'], 1) && !askedWhyDecision);
+  const askedRiskExposure = /\b(how\s+much\s+(?:money\s+)?(?:am\s+i|are\s+we)\s+(?:currently\s+)?risking|portfolio\s+exposure|risk\s+exposure|portfolio\s+heat|current\s+risk)\b/i.test(lower);
+  const askedDailyReport = /\b(today(?:'s)?\s*(?:trading|session|trades|report|pnl|summary)|what\s+happened\s+(?:in\s+)?today)\b/i.test(lower);
+  const askedDataHealth = /\b((?:market\s+)?data\s*(?:feeds?)?\s*(?:live|stale|delayed|working|fresh)|feeds?\s+live|is\s+(?:my\s+)?data\s+delayed)\b/i.test(lower);
+  const askedPortfolio = /\b(portfolio|exposure|position|positions|equity|balance|cash|heat|risk\s*status|drawdown)\b/i.test(lower) || hasFuzzyTerm(tokens, ['portfolio', 'exposure', 'equity', 'balance', 'drawdown'], 1) || askedOpenPositions || askedPendingOrders || askedRiskExposure;
   const askedLiquidity = hasFuzzyTerm(tokens, ['liquidity', 'sweep', 'sweeps', 'ssl', 'bsl', 'pdh', 'pdl', 'stophunt'], 1);
   const askedLevels = hasFuzzyTerm(tokens, ['level', 'levels', 'support', 'resistance', 'target', 'sl', 'tp', 'stop', 'entry', 'vwap', 'poc', 'vah', 'val'], 1);
   const askedPatterns = hasFuzzyTerm(tokens, ['pattern', 'patterns', 'fvg', 'imbalance', 'orderblock', 'bos', 'choch', 'candle', 'candlestick', 'divergence', 'chart'], 1);
-  const askedMtf = /\b(mtf|multi[- ]?timeframe|higher\s*timeframe|htf|4h|1h|1d)\b/i.test(lower);
+  const askedMtf = /\b(mtf|multi[- ]?timeframe|higher\s*timeframe|htf|4h|1h|1d|trends?\s+aligned|aligned)\b/i.test(lower);
   const askedNews = hasFuzzyTerm(tokens, ['news', 'macro', 'fed', 'cpi', 'inflation', 'rbi', 'rate', 'gdp', 'earnings', 'fundamental', 'fomc'], 1);
-  const askedPriceAction = /\b(falling|dropping|dumping|pumping|rising|rally|crash|moving|why\s+\w+\s+(?:falling|down|up|rising)|price\s*action|momentum)\b/i.test(lower);
-  const askedFullAnalysis = /\b(analy[sz]e|analysis|research|overview|outlook|report|view\s+on|how\s+is|check)\b/i.test(lower) || (askedPriceAction && !askedWhyDecision);
+  const askedPriceAction = /\b(falling|dropping|dumping|pumping|rising|rally|crash|moving|why\s+\w+\s+(?:falling|down|up|rising)|price\s*action|momentum)\b/i.test(lower) && !askedDailyReport;
+  const askedFullAnalysis = /\b(analy[sz]e|analysis|research|overview|outlook|report|view\s+on|how\s+is|check)\b/i.test(lower) && !askedDailyReport && !askedOpenPositions && !askedPendingOrders && !askedDataHealth || (askedPriceAction && !askedWhyDecision);
   const isSimpleMode = /\b(simple|short|brief|tldr|quick|eli5|beginner)\b/i.test(lower);
 
   const riskMatch = lower.match(/(\d+(?:\.\d+)?)\s*%\s*(?:risk|per\s*trade)?/);
@@ -303,6 +319,14 @@ export function parseUserIntent(
     askedWhyLosing,
     askedStrategyExpectancy,
     askedPortfolio,
+    askedOpenPositions,
+    askedPendingOrders,
+    askedRiskExposure,
+    askedDailyReport,
+    askedDataHealth,
+    askedBestAgent,
+    askedRecentLosses,
+    askedSupportedAssets,
     askedLiquidity,
     askedLevels,
     askedPatterns,

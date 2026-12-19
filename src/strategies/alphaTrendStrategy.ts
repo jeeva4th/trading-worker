@@ -17,7 +17,24 @@ import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/cost
  * 3. VWAP + SSL/BSL Liquidity Reaction + FVG + Volume Profile + BOS/CHoCH + RVOL confirmation
  * 4. Bidirectional LONG & SHORT entries with asymmetric 1:2.5+ Risk/Reward
  */
-export class AlphaQuantStrategy implements Strategy {
+
+export interface Signal {
+  conviction: number; // [-1, +1] belief strength
+  thesis: string; // Human-readable rationale
+  side: 'LONG' | 'SHORT' | 'NEUTRAL'
+  entryPrice: number
+  stopLoss?: number
+  takeProfit?: number
+  regime?: string
+}
+
+export interface AlphaModel {
+  name: string;
+  predict(ticker: string, date: string, dataClient: any): Signal;
+  analyze(candles: Candle[]): TradeSignal;
+}
+
+export class AlphaQuantStrategy implements Strategy, AlphaModel {
   name = 'Alpha Quant Pro (Long/Short + Supertrend + RVOL)';
   private settings: StrategySettings;
 
@@ -25,7 +42,14 @@ export class AlphaQuantStrategy implements Strategy {
     this.settings = { ...DEFAULT_STRATEGY_SETTINGS, ...settings };
   }
 
+  /**
+   * Technical analysis + signal generation for the Alpha Quant strategy.
+   * Returns a TradeSignal for execution engine compatibility.
+   */
   analyze(candles: Candle[]): TradeSignal {
+    if (!candles || candles.length === 0) {
+      return { type: 'HOLD', price: 0, timestamp: Date.now(), reason: 'No candle data available' };
+    }
     // Evaluate on closed candle when requireClosedCandle is enabled and enough bars exist
     const evalCandles = this.settings.requireClosedCandle && candles.length > 1
       ? candles.slice(0, -1)
@@ -354,6 +378,68 @@ export class AlphaQuantStrategy implements Strategy {
       timestamp: current.timestamp,
       reason: `Alpha HOLD (${st.trend} ST, ADX ${adx.toFixed(1)}, RSI ${rsi.toFixed(1)}, RVOL ${rvol.toFixed(2)}x)`,
       diagnostics
+    };
+  }
+
+  /**
+   * AlphaModel implementation: generate a conviction-based Signal from market data.
+   * Returns a Signal with conviction in [-1, +1], thesis, side, and price levels.
+   */
+  predict(ticker: string, date: string, dataClient: any): Signal {
+    // Fetch candles from data client
+    let candles: Candle[];
+    try {
+      candles = dataClient.fetchCandles(ticker, date, 200) || [];
+    } catch {
+      candles = [];
+    }
+
+    if (candles.length < 45) {
+      return {
+        conviction: 0,
+        thesis: 'Insufficient data for Alpha Quant prediction',
+        side: 'NEUTRAL',
+        entryPrice: 0
+      };
+    }
+
+    const result = this.analyze(candles);
+
+    // Convert TradeSignal to Signal format
+    let conviction = 0;
+    let side: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
+    let thesis = result.reason || 'No thesis generated';
+    let entryPrice = result.price || 0;
+    let stopLoss: number | undefined;
+    let takeProfit: number | undefined;
+    let regime: string | undefined;
+
+    if (result.type === 'BUY') {
+      conviction = Math.min(1, (result.diagnostics?.score ?? 0) / 100);
+      side = 'LONG';
+      thesis = result.reason || 'No thesis generated';
+      entryPrice = result.price || 0;
+      stopLoss = result.stopLoss;
+      takeProfit = result.takeProfit;
+      regime = result.diagnostics?.regime;
+    } else if (result.type === 'SELL') {
+      conviction = -Math.min(1, Math.abs(result.diagnostics?.score ?? 0) / 100);
+      side = 'SHORT';
+      thesis = result.reason || 'No thesis generated';
+      entryPrice = result.price || 0;
+      stopLoss = result.stopLoss;
+      takeProfit = result.takeProfit;
+      regime = result.diagnostics?.regime;
+    }
+
+    return {
+      conviction,
+      thesis,
+      side,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      regime
     };
   }
 }

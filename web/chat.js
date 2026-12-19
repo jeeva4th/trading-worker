@@ -284,8 +284,45 @@
         })
       });
 
-      if (!res.ok || !res.body) {
-        // Fallback to non-streaming /api/chat/ask
+      let streamCompleted = false;
+      if (res.ok && res.body) {
+        try {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const parts = buf.split('\n\n');
+            buf = parts.pop() || '';
+            for (const p of parts) {
+              const line = p.trim();
+              if (!line.startsWith('data:')) continue;
+              let ev;
+              try { ev = JSON.parse(line.slice(5).trim()); } catch { continue; }
+              if (ev.type === 'tools') {
+                streamMsg.meta = { toolsUsed: ev.toolsUsed, thinkingSteps: ev.thinkingSteps, quickMetrics: ev.quickMetrics };
+                syncAllViews();
+              } else if (ev.type === 'chunk') {
+                streamMsg.content += ev.text;
+                syncAllViews();
+              } else if (ev.type === 'done') {
+                chatState.lastResponse = ev.response;
+                streamMsg.content = ev.response.reply;
+                streamMsg.meta = ev.response;
+                streamCompleted = true;
+              } else if (ev.type === 'error') {
+                throw new Error(ev.error);
+              }
+            }
+          }
+        } catch {
+          // Fall back to /api/chat/ask below if stream aborted or failed
+        }
+      }
+
+      if (!streamCompleted && !streamMsg.content) {
         const fallbackRes = await fetch('/api/chat/ask', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -302,35 +339,6 @@
         chatState.lastResponse = data;
         streamMsg.content = data.reply || 'No response received.';
         streamMsg.meta = data;
-      } else {
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const parts = buf.split('\n\n');
-          buf = parts.pop() || '';
-          for (const p of parts) {
-            const line = p.trim();
-            if (!line.startsWith('data:')) continue;
-            const ev = JSON.parse(line.slice(5).trim());
-            if (ev.type === 'tools') {
-              streamMsg.meta = { toolsUsed: ev.toolsUsed, thinkingSteps: ev.thinkingSteps, quickMetrics: ev.quickMetrics };
-              syncAllViews();
-            } else if (ev.type === 'chunk') {
-              streamMsg.content += ev.text;
-              syncAllViews();
-            } else if (ev.type === 'done') {
-              chatState.lastResponse = ev.response;
-              streamMsg.content = ev.response.reply;
-              streamMsg.meta = ev.response;
-            } else if (ev.type === 'error') {
-              throw new Error(ev.error);
-            }
-          }
-        }
       }
     } catch (err) {
       streamMsg.content = `Error analyzing market: ${err.message}`;
@@ -410,20 +418,7 @@
     clearBtn?.addEventListener('click', () => {
       chatState.messages = [];
       chatState.lastResponse = null;
-      document.addEventListener('click', (e) => {
-      const btn = e.target && e.target.closest ? e.target.closest('.chat-copy-btn') : null;
-      if (!btn) return;
-      const idx = Number(btn.getAttribute('data-msg-idx'));
-      const msg = chatState.messages[idx];
-      if (msg && navigator.clipboard) {
-        navigator.clipboard.writeText(msg.content || '').then(() => {
-          btn.textContent = '✓ Copied';
-          setTimeout(() => { btn.textContent = '📋 Copy'; }, 1500);
-        }).catch(() => {});
-      }
-    });
-
-    syncAllViews();
+      syncAllViews();
     });
 
     brainToggleBtn?.addEventListener('click', () => {

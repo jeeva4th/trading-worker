@@ -1,13 +1,18 @@
+import fs from 'fs';
+import path from 'path';
+import { spawnSync } from 'child_process';
 import Table from 'cli-table3';
 import { ExchangeConnector } from './connectors/exchange';
 import { createStrategy, STRATEGY_CATALOG } from './strategies';
 import { BacktestEngine } from './engine/backtester';
 import { PaperTrader } from './engine/paperTrader';
+import { extractSetupFeatures, SetupFeatureVector } from './engine/setupDatasetLogger';
 import { startServer } from './server';
 import { StrategyId } from './types';
 import { parseTradingViewInput } from './utils/tradingviewParser';
 import { DexRiskScorer } from './dex';
 import { EconomicNewsEngine } from './news';
+import { runPythonQuantBridge } from './engine/pythonQuantBridge';
 
 async function main() {
   const args = process.argv.slice(2);
@@ -90,6 +95,49 @@ async function main() {
     return;
   }
 
+  if (command === 'superbrain') {
+    console.log(`🧠 Running 5-Repo SuperBrain Ensemble (OpenBB + Qlib + TradingAgents + AI-Hedge-Fund + Freqtrade)...\n`);
+    const candles = await exchange.fetchCandles(symbol, timeframe, 220).catch(() => []);
+    const res = await runPythonQuantBridge('superbrain_eval', { symbol, timeframe, candles, offline: false, disableLlm: true }, 45000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (command === 'hyperliquid') {
+    const limit = Number(args[1] || 15);
+    const res = await runPythonQuantBridge('hyperliquid_markets', { limit }, 20000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (command === 'edgar') {
+    const ticker = (args[1] || 'AAPL').toUpperCase();
+    const limit = Number(args[2] || 8);
+    const res = await runPythonQuantBridge('edgar_filings', { ticker, limit }, 25000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (command === 'backtest-py') {
+    const candles = await exchange.fetchCandles(symbol, timeframe, 300).catch(() => []);
+    const res = await runPythonQuantBridge('backtest_py', { symbol, candles }, 30000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (command === 'alphalens') {
+    const candles = await exchange.fetchCandles(symbol, timeframe, 300).catch(() => []);
+    const res = await runPythonQuantBridge('alphalens_ic', { symbol, candles }, 30000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (command === 'repos') {
+    const res = await runPythonQuantBridge('repo_status', {}, 15000);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
   if (command === 'paper') {
     console.log(`🤖 Starting Live Paper Trading Worker (${strategyArg})...`);
     const trader = new PaperTrader('binance');
@@ -101,6 +149,83 @@ async function main() {
         `[${new Date().toLocaleTimeString()}] Equity: $${state.equity.toFixed(2)} | Price: $${state.lastPrice.toFixed(2)} | ${latestLog?.message || ''}`
       );
     }, 15000);
+    return;
+  }
+
+  if (command === 'train-meta') {
+    const trainStratId = (args[3] || 'ema_vwap_liquidity') as StrategyId;
+    const limit = Number(args[4] || 1000);
+    console.log(`🧠 Building Triple-Barrier dataset & training LightGBM + Conformal + HMM Meta-Model (${symbol} ${timeframe}, ${trainStratId})...`);
+    const candles = await exchange.fetchCandles(symbol, timeframe, limit);
+    if (candles.length < 150) {
+      throw new Error(`Insufficient candles (${candles.length}) for train-meta.`);
+    }
+
+    const strat = createStrategy(trainStratId);
+    const events: SetupFeatureVector[] = [];
+    for (let i = 60; i < candles.length - 16; i++) {
+      const slice = candles.slice(Math.max(0, i - 220), i + 1);
+      const sig = strat.analyze(slice);
+      if (sig.type === 'BUY' || sig.type === 'SELL') {
+        const vec = extractSetupFeatures({
+          symbol,
+          timeframe,
+          strategyId: trainStratId,
+          candles: slice,
+          signal: sig,
+          executed: false
+        });
+        if (vec) events.push(vec);
+      }
+    }
+
+    const dataDir = path.join(process.cwd(), 'data');
+    fs.mkdirSync(dataDir, { recursive: true });
+    const candlesPath = path.join(dataDir, 'train_meta_candles.json');
+    const eventsPath = path.join(dataDir, 'train_meta_events.jsonl');
+    fs.writeFileSync(candlesPath, JSON.stringify(candles), 'utf8');
+    fs.writeFileSync(eventsPath, events.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    console.log(`Logged ${events.length} point-in-time candidate setup events. Running quant-ml/train_meta_model.py...`);
+    const pyScript = path.join(process.cwd(), 'quant-ml', 'train_meta_model.py');
+    const pyRes = spawnSync('python', [
+      pyScript,
+      '--candles', candlesPath,
+      '--events', eventsPath,
+      '--symbol', symbol,
+      '--timeframe', timeframe
+    ], { encoding: 'utf8' });
+
+    if (pyRes.status !== 0) {
+      throw new Error(`Python trainer failed: ${pyRes.stderr || pyRes.stdout}`);
+    }
+
+    const summary = JSON.parse((pyRes.stdout || '').trim().split('\n').pop() || '{}');
+    const cmpTable = new Table({
+      head: ['OOS Evaluation', 'Trade Count', 'Win Rate %', 'Profit Factor', 'Max DD %', 'Expectancy (R)'],
+      colWidths: [24, 14, 13, 15, 12, 16]
+    });
+    cmpTable.push(
+      [
+        'Baseline (Unfiltered)',
+        String(summary.baseline?.trades ?? 0),
+        `${summary.baseline?.winRate ?? 0}%`,
+        String(summary.baseline?.profitFactor ?? 0),
+        `${summary.baseline?.maxDrawdownPct ?? 0}%`,
+        `${summary.baseline?.expectancyR ?? 0}R`
+      ],
+      [
+        'Meta-Labeled + Conformal',
+        String(summary.metaFiltered?.trades ?? 0),
+        `${summary.metaFiltered?.winRate ?? 0}%`,
+        String(summary.metaFiltered?.profitFactor ?? 0),
+        `${summary.metaFiltered?.maxDrawdownPct ?? 0}%`,
+        `${summary.metaFiltered?.expectancyR ?? 0}R`
+      ]
+    );
+    console.log('\n' + cmpTable.toString());
+    console.log(`\nOOS Precision: ${summary.oosPrecision} | Recall: ${summary.oosRecall} | Model: ${summary.modelPath}`);
+    console.log('Top SHAP Drivers:', (summary.shapTop10 || []).slice(0, 5).map((d: any) => `${d.feature}(${d.importance})`).join(', '));
     return;
   }
 

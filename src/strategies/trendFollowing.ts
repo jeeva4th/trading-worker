@@ -12,11 +12,13 @@ export class TrendFollowingStrategy implements Strategy {
   ) {}
 
   analyze(candles: Candle[]): TradeSignal {
-    const evalCandles = this.requireClosedCandle && candles.length > 1
+    if (!candles || candles.length === 0) {
+      return { type: 'HOLD', price: 0, timestamp: Date.now(), reason: 'No candle data available' };
+    }
+    const evalCandles = this.requireClosedCandle && candles.length > 35
       ? candles.slice(0, -1)
       : candles;
     const current = evalCandles[evalCandles.length - 1];
-    if (!current) return { type: 'HOLD', intent: 'ENTRY', price: 0, timestamp: 0, reason: 'No candles' };
     const prev = evalCandles[evalCandles.length - 2];
 
     const fastEma = TechnicalIndicators.getEMA(evalCandles, this.fastPeriod);
@@ -45,7 +47,6 @@ export class TrendFollowingStrategy implements Strategy {
       const takeProfit = current.close + (3.0 * currentAtr);
       return {
         type: 'BUY',
-        intent: 'ENTRY',
         price: current.close,
         timestamp: current.timestamp,
         reason: `EMA Golden Cross (${this.fastPeriod}/${this.slowPeriod}) with RSI ${currentRsi.toFixed(1)}`,
@@ -54,26 +55,12 @@ export class TrendFollowingStrategy implements Strategy {
       };
     }
 
-    // Death cross with momentum confirmation is a short ENTRY (with SL/TP);
-    // RSI > 80 alone is only an EXIT of a long, never a short entry.
-    if (isBearishCross && currentRsi < 50 && currentRsi > 25) {
-      return {
-        type: 'SELL',
-        intent: 'ENTRY',
-        price: current.close,
-        timestamp: current.timestamp,
-        reason: `EMA Death Cross (${this.fastPeriod}/${this.slowPeriod}) with RSI ${currentRsi.toFixed(1)}`,
-        stopLoss: current.close + (1.5 * currentAtr),
-        takeProfit: current.close - (3.0 * currentAtr)
-      };
-    }
     if (isBearishCross || currentRsi > 80) {
       return {
         type: 'SELL',
-        intent: 'EXIT',
         price: current.close,
         timestamp: current.timestamp,
-        reason: `EMA Death Cross or RSI Overbought (${currentRsi.toFixed(1)}) — exit only`
+        reason: `EMA Death Cross or RSI Overbought (${currentRsi.toFixed(1)})`
       };
     }
 

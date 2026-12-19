@@ -118,17 +118,30 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
     : 'No volume feed — order flow neutral';
 
   if (orderFlow) {
-    if (orderFlow.flowBias === 'BULLISH' || ((buyingPressure || absorptionBull) && orderFlow.bookImbalance >= -0.05)) {
+    const microNote = orderFlow.microstructureSignal && orderFlow.microstructureSignal !== 'Balanced Tape'
+      ? ` · ${orderFlow.microstructureSignal}`
+      : '';
+    const depthSkewNote = typeof orderFlow.depthSkew10bp === 'number'
+      ? ` · ±10bp ${(orderFlow.depthSkew10bp * 100).toFixed(0)}%`
+      : '';
+    const takerNote = orderFlow.takerBuySellRatio != null
+      ? ` · Taker ${orderFlow.takerBuySellRatio.toFixed(2)}x`
+      : '';
+
+    const absorbBull = orderFlow.absorptionBias === 'BULLISH' || ((buyingPressure || absorptionBull) && orderFlow.bookImbalance >= -0.05);
+    const absorbBear = orderFlow.absorptionBias === 'BEARISH' || ((sellingPressure || absorptionBear) && orderFlow.bookImbalance <= 0.05);
+
+    if (orderFlow.flowBias === 'BULLISH' || (orderFlow.flowBias !== 'BEARISH' && absorbBull)) {
       flowVote = 'BUY';
-      flowConf = Math.max(orderFlow.flowConfidence, buyingPressure || absorptionBull ? 74 : 64);
-      flowReason = `${orderFlow.summary} | RVOL ${rvol.toFixed(2)}x`;
-    } else if (orderFlow.flowBias === 'BEARISH' || ((sellingPressure || absorptionBear) && orderFlow.bookImbalance <= 0.05)) {
+      flowConf = Math.min(95, Math.max(orderFlow.flowConfidence, absorbBull ? 76 : 66));
+      flowReason = `${orderFlow.summary}${microNote}${depthSkewNote}${takerNote} | RVOL ${rvol.toFixed(2)}x`;
+    } else if (orderFlow.flowBias === 'BEARISH' || absorbBear) {
       flowVote = 'SELL';
-      flowConf = Math.max(orderFlow.flowConfidence, sellingPressure || absorptionBear ? 74 : 64);
-      flowReason = `${orderFlow.summary} | RVOL ${rvol.toFixed(2)}x`;
+      flowConf = Math.min(95, Math.max(orderFlow.flowConfidence, absorbBear ? 76 : 66));
+      flowReason = `${orderFlow.summary}${microNote}${depthSkewNote}${takerNote} | RVOL ${rvol.toFixed(2)}x`;
     } else {
       flowConf = orderFlow.flowConfidence;
-      flowReason = `${orderFlow.summary} (balanced)`;
+      flowReason = `${orderFlow.summary}${microNote}${depthSkewNote} (balanced)`;
     }
   } else if (buyingPressure || absorptionBull) {
     flowVote = 'BUY';
@@ -229,6 +242,24 @@ export function evaluateSpecializedAgents7To15(input: ExtendedAgentsInput): Exte
         recommendedBreakEvenR: 1.15,
         reason: 'Non-trending/reversal regime: 1.5R partial TP & 1.8x ATR trail to lock gains'
       };
+
+  // Enhance exit directive with order flow data if available
+  if (input.orderFlow) {
+    const { flowBias, flowConfidence, microstructureSignal, cvdUsd, perpCvdUsd, spotCvdUsd, stackedBuyImbalances, stackedSellImbalances } = input.orderFlow;
+    const isStrongTrend = regime.detailedRegime === 'STRONG_BULL_TREND' || regime.detailedRegime === 'STRONG_BEAR_TREND';
+    const flowSupportsTrend = (flowBias === 'BULLISH' && isStrongTrend) || (flowBias === 'BEARISH' && !isStrongTrend);
+
+    exitDirective.recommendedTrailingMult = isStrongTrend
+      ? flowSupportsTrend ? 2.7 : 2.3
+      : flowSupportsTrend ? 2.1 : 1.8;
+    exitDirective.recommendedPartialTpR = isStrongTrend
+      ? flowSupportsTrend ? 2.3 : 1.9
+      : flowSupportsTrend ? 1.7 : 1.5;
+    exitDirective.recommendedBreakEvenR = isStrongTrend
+      ? flowSupportsTrend ? 1.5 : 1.35
+      : flowSupportsTrend ? 1.3 : 1.15;
+    exitDirective.reason += flowSupportsTrend ? ' · Flow confirms trend' : '';
+  }
   const agent14: CouncilAgentVote = {
     agent: 'Trade Exit Specialist',
     role: 'Trailing · Partial TP · Break-Even',

@@ -1,288 +1,334 @@
-/*
- * ChartEngine — Lightweight Charts v5.4.0 terminal chart layer.
- *
- * Perf contract:
- * - History is loaded ONCE via setData (capped at MAX_HISTORY_BARS).
- * - Live ticks NEVER call setData; they go through the rAF TickCoalescer
- *   (buffered in a Map, flushed at most once per animation frame) and are
- *   applied with series.update() only.
- * - Oscillator (RSI/ADX/MACD) is a native v5 pane of the main chart
- *   (addPane), not a separate synced chart instance.
- * - FVG zones render as a canvas Series Primitive (zero DOM nodes);
- *   BSL/SSL/entry/SL/TP are PriceLines.
- * - One debounced ResizeObserver; render loop pauses when the document is
- *   hidden or the Trade workspace is inactive.
+/**
+ * AetherQuant 60 FPS Chart Engine (TradingView Lightweight Charts v5)
+ * - Uses native v5 addSeries(CandlestickSeries, ...) & multi-pane HistogramSeries
+ * - Never calls setData() on live ticks: buffers ticks in a Map and flushes via requestAnimationFrame -> series.update()
+ * - Offloads EMA/VWAP calculation to /js/indicatorWorker.js
+ * - Pauses rendering when tab/workspace is hidden
  */
-(function () {
-  'use strict';
-  var MAX_HISTORY_BARS = 1500;
-  var TOKENS = {
-    canvas: '#0B0E11', panel: '#11151C', hover: '#181E29', border: '#1E2530',
-    text: '#E6EDF3', secondary: '#848E9C', muted: '#5E6673',
-    bull: '#0ECB81', bear: '#F6465D', accent: '#2962FF', warning: '#F0B90B'
-  };
+export class ProChartEngine {
+  constructor(containerEl, options = {}) {
+    this.container = containerEl;
+    this.onNeedMoreHistory = options.onNeedMoreHistory || null;
+    this.onCrosshairMove = options.onCrosshairMove || null;
+    this.chart = null;
+    this.candleSeries = null;
+    this.volumeSeries = null;
+    this.ema9Series = null;
+    this.ema20Series = null;
+    this.vwapSeries = null;
+    this.priceLines = [];
+    this.pendingTicks = new Map();
+    this.rafId = null;
+    this.paused = false;
+    this.precision = 2;
+    this.tickSize = 0.01;
+    this.lastLoadedCount = 0;
+    this.historyRequested = false;
+    this.worker = null;
+    this.workerSeq = 0;
+    this.resizeObserver = null;
+    this.resizeTimer = null;
+    this.bars = [];
 
-  function baseOptions() {
-    return {
+    this.initChart();
+    this.initWorker();
+    this.bindLifecycle();
+  }
+
+  initChart() {
+    if (!this.container || typeof window.LightweightCharts === 'undefined') return;
+    const LW = window.LightweightCharts;
+    const rect = this.container.getBoundingClientRect();
+
+    this.chart = LW.createChart(this.container, {
+      width: Math.max(300, Math.floor(rect.width || 800)),
+      height: Math.max(260, Math.floor(rect.height || 520)),
       layout: {
-        background: { type: 'solid', color: TOKENS.canvas },
-        textColor: TOKENS.secondary,
+        background: { type: LW.ColorType.Solid, color: '#0B0E11' },
+        textColor: '#848E9C',
         fontFamily: "'JetBrains Mono', monospace",
-        fontSize: 11,
-        panes: { separatorColor: TOKENS.border, separatorHoverColor: TOKENS.hover }
+        fontSize: 11
       },
       grid: {
-        vertLines: { color: 'rgba(30,37,48,0.55)' },
-        horzLines: { color: 'rgba(30,37,48,0.55)' }
+        vertLines: { color: '#161B22' },
+        horzLines: { color: '#161B22' }
       },
-      rightPriceScale: { borderColor: TOKENS.border },
-      timeScale: { borderColor: TOKENS.border, timeVisible: true, secondsVisible: false, barSpacing: 9, minBarSpacing: 2, rightOffset: 4 },
       crosshair: {
-        mode: LightweightCharts.CrosshairMode.MagnetOHLC,
-        vertLine: { color: TOKENS.muted, labelBackgroundColor: TOKENS.hover },
-        horzLine: { color: TOKENS.muted, labelBackgroundColor: TOKENS.hover }
+        mode: LW.CrosshairMode.MagnetOHLC ?? LW.CrosshairMode.Normal,
+        vertLine: { color: '#2962FF', width: 1, style: 2, labelBackgroundColor: '#2962FF' },
+        horzLine: { color: '#2962FF', width: 1, style: 2, labelBackgroundColor: '#2962FF' }
+      },
+      rightPriceScale: {
+        borderColor: '#1E2530',
+        scaleMargins: { top: 0.08, bottom: 0.12 }
+      },
+      timeScale: {
+        borderColor: '#1E2530',
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: 6
       }
+    });
+
+    // LW v5 unified addSeries API
+    this.candleSeries = this.chart.addSeries(LW.CandlestickSeries, {
+      upColor: '#0ECB81',
+      downColor: '#F6465D',
+      borderVisible: false,
+      wickUpColor: '#0ECB81',
+      wickDownColor: '#F6465D',
+      priceFormat: { type: 'price', precision: this.precision, minMove: this.tickSize }
+    });
+
+    this.ema9Series = this.chart.addSeries(LW.LineSeries, {
+      color: '#2962FF',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false
+    });
+
+    this.ema20Series = this.chart.addSeries(LW.LineSeries, {
+      color: '#F0B90B',
+      lineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false
+    });
+
+    this.vwapSeries = this.chart.addSeries(LW.LineSeries, {
+      color: '#848E9C',
+      lineWidth: 1,
+      lineStyle: 2,
+      priceLineVisible: false,
+      lastValueVisible: true
+    });
+
+    // Native multi-pane (Pane 1 = Volume)
+    const volPaneIndex = typeof this.chart.addPane === 'function' ? 1 : 0;
+    this.volumeSeries = this.chart.addSeries(
+      LW.HistogramSeries,
+      {
+        priceFormat: { type: 'volume' },
+        priceScaleId: volPaneIndex === 1 ? 'right' : 'vol_overlay'
+      },
+      volPaneIndex
+    );
+
+    if (volPaneIndex === 1 && typeof this.chart.panes === 'function') {
+      const panes = this.chart.panes();
+      if (panes[1] && typeof panes[1].setHeight === 'function') {
+        panes[1].setHeight(90);
+      }
+    }
+
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+      if (!range || this.historyRequested || !this.onNeedMoreHistory) return;
+      if (range.from < 10 && this.bars.length > 0) {
+        this.historyRequested = true;
+        Promise.resolve(this.onNeedMoreHistory(this.bars[0].time)).finally(() => {
+          setTimeout(() => { this.historyRequested = false; }, 1500);
+        });
+      }
+    });
+
+    if (this.onCrosshairMove) {
+      this.chart.subscribeCrosshairMove(param => {
+        if (!param || !param.time) return;
+        const bar = param.seriesData?.get(this.candleSeries);
+        if (bar) this.onCrosshairMove(bar);
+      });
+    }
+  }
+
+  initWorker() {
+    try {
+      this.worker = new Worker('/js/indicatorWorker.js');
+      this.worker.onmessage = e => {
+        const { id, ema9, ema20, vwap } = e.data || {};
+        if (id !== this.workerSeq || !this.chart) return;
+        if (this.ema9Series) this.ema9Series.setData(ema9 || []);
+        if (this.ema20Series) this.ema20Series.setData(ema20 || []);
+        if (this.vwapSeries) this.vwapSeries.setData(vwap || []);
+      };
+    } catch {
+      this.worker = null;
+    }
+  }
+
+  bindLifecycle() {
+    if (typeof ResizeObserver !== 'undefined' && this.container) {
+      this.resizeObserver = new ResizeObserver(entries => {
+        if (!this.chart || this.paused) return;
+        const entry = entries[0];
+        if (!entry) return;
+        const w = Math.floor(entry.contentRect.width);
+        const h = Math.floor(entry.contentRect.height);
+        if (w <= 0 || h <= 0) return;
+        clearTimeout(this.resizeTimer);
+        this.resizeTimer = setTimeout(() => {
+          this.chart?.applyOptions({ width: w, height: h });
+        }, 40);
+      });
+      this.resizeObserver.observe(this.container);
+    }
+
+    this._onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        this.setPaused(true);
+      } else {
+        this.setPaused(false);
+      }
+    };
+    document.addEventListener('visibilitychange', this._onVisibility);
+  }
+
+  setPaused(paused) {
+    this.paused = Boolean(paused);
+    if (!this.paused && this.pendingTicks.size > 0) {
+      this.scheduleFlush();
+    }
+  }
+
+  setPrecision(precision = 2, tickSize = 0.01) {
+    this.precision = Math.max(0, Math.min(8, Number(precision) || 2));
+    this.tickSize = tickSize > 0 ? tickSize : Math.pow(10, -this.precision);
+    this.candleSeries?.applyOptions({
+      priceFormat: { type: 'price', precision: this.precision, minMove: this.tickSize }
+    });
+  }
+
+  normalizeBar(raw) {
+    const rawT = raw.timeSec ?? raw.time ?? raw.timestamp ?? 0;
+    const time = rawT > 10_000_000_000 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+    return {
+      time,
+      open: Number(raw.open),
+      high: Number(raw.high),
+      low: Number(raw.low),
+      close: Number(raw.close),
+      volume: Number(raw.volume || 0)
     };
   }
 
-  /* ---------------- rAF tick coalescer ---------------- */
-  function TickCoalescer(isActive) {
-    this.pending = new Map(); // key -> {value, apply}
-    this.rafId = null;
-    this.isActive = isActive || function () { return !document.hidden; };
-    this.flushed = 0;
-    this.coalesced = 0;
+  /**
+   * Loads initial historical candles (capped at 1,500 bars). Never called on live ticks.
+   */
+  setHistoricalCandles(rawCandles, instrument) {
+    if (!this.candleSeries || !Array.isArray(rawCandles)) return;
+    if (instrument) {
+      this.setPrecision(instrument.pricePrecision, instrument.tickSize);
+    }
+    const capped = rawCandles.slice(-1500).map(c => this.normalizeBar(c)).filter(b => b.time > 0 && Number.isFinite(b.close));
+    capped.sort((a, b) => a.time - b.time);
+
+    // Deduplicate monotonic bars
+    const dedup = [];
+    for (const b of capped) {
+      if (dedup.length > 0 && dedup[dedup.length - 1].time === b.time) {
+        dedup[dedup.length - 1] = b;
+      } else {
+        dedup.push(b);
+      }
+    }
+    this.pendingTicks.clear();
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.bars = dedup;
+    this.candleSeries.setData(dedup);
+    this.volumeSeries?.setData(
+      dedup.map(b => ({
+        time: b.time,
+        value: b.volume,
+        color: b.close >= b.open ? 'rgba(14, 203, 129, 0.35)' : 'rgba(246, 70, 93, 0.35)'
+      }))
+    );
+
+    this.workerSeq += 1;
+    if (this.worker) {
+      this.worker.postMessage({ id: this.workerSeq, candles: dedup });
+    }
   }
-  TickCoalescer.prototype.push = function (key, value, apply) {
-    if (this.pending.has(key)) this.coalesced += 1;
-    this.pending.set(key, { value: value, apply: apply });
-    this.schedule();
-  };
-  TickCoalescer.prototype.schedule = function () {
+
+  /**
+   * Buffers incoming WebSocket/SSE bar updates and flushes at <= 60 FPS via rAF using series.update().
+   */
+  queueTickUpdate(rawBar) {
+    if (!rawBar || !this.candleSeries) return;
+    const bar = this.normalizeBar(rawBar);
+    if (!(bar.time > 0) || !Number.isFinite(bar.close)) return;
+    this.pendingTicks.set(bar.time, bar);
+    if (!this.paused) {
+      this.scheduleFlush();
+    }
+  }
+
+  scheduleFlush() {
     if (this.rafId !== null) return;
-    var self = this;
-    this.rafId = requestAnimationFrame(function () {
-      self.rafId = null;
-      self.flush();
-    });
-  };
-  TickCoalescer.prototype.flush = function () {
-    if (!this.isActive()) {
-      // Paused (hidden tab / inactive workspace): keep only the latest tick
-      // per key and retry next frame — no canvas redraws while hidden.
-      if (this.pending.size) this.schedule();
-      return;
-    }
-    var items = Array.from(this.pending.values());
-    this.pending.clear();
-    for (var i = 0; i < items.length; i++) {
-      try { items[i].apply(items[i].value); this.flushed += 1; } catch (e) { /* tick apply is best-effort */ }
-    }
-  };
-  TickCoalescer.prototype.destroy = function () {
-    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
-    this.rafId = null;
-    this.pending.clear();
-  };
-
-  /* ---------------- markers (v5 primitive) ---------------- */
-  var markerPrimitives = new WeakMap();
-  function setMarkers(series, markers) {
-    if (!series) return;
-    var existing = markerPrimitives.get(series);
-    if (existing) {
-      existing.setMarkers(markers);
-    } else if (typeof LightweightCharts.createSeriesMarkers === 'function') {
-      markerPrimitives.set(series, LightweightCharts.createSeriesMarkers(series, markers));
-    }
-  }
-
-  /* ---------------- FVG zone primitive (canvas, zero DOM) ---------------- */
-  function FvgZonePrimitive() {
-    this._chart = null;
-    this._series = null;
-    this._zone = null; // {top, bottom, bullish}
-    this._requestUpdate = null;
-  }
-  FvgZonePrimitive.prototype.attached = function (params) {
-    this._chart = params.chart;
-    this._series = params.series;
-    this._requestUpdate = params.requestUpdate;
-  };
-  FvgZonePrimitive.prototype.detached = function () {
-    this._chart = null; this._series = null; this._requestUpdate = null;
-  };
-  FvgZonePrimitive.prototype.setZone = function (zone) {
-    this._zone = zone;
-    if (this._requestUpdate) this._requestUpdate();
-  };
-  FvgZonePrimitive.prototype.paneViews = function () {
-    var self = this;
-    return [{
-      zOrder: function () { return 'bottom'; },
-      renderer: function () {
-        return {
-          draw: function (target) {
-            if (!self._zone || !self._series) return;
-            var yTop = self._series.priceToCoordinate(self._zone.top);
-            var yBottom = self._series.priceToCoordinate(self._zone.bottom);
-            if (yTop === null || yBottom === null) return;
-            target.useBitmapCoordinateSpace(function (scope) {
-              var ctx = scope.context;
-              var y1 = Math.min(yTop, yBottom) * scope.verticalPixelRatio;
-              var y2 = Math.max(yTop, yBottom) * scope.verticalPixelRatio;
-              ctx.fillStyle = self._zone.bullish ? 'rgba(14,203,129,0.10)' : 'rgba(246,70,93,0.10)';
-              ctx.fillRect(0, y1, scope.bitmapSize.width, Math.max(1, y2 - y1));
-              ctx.strokeStyle = self._zone.bullish ? 'rgba(14,203,129,0.45)' : 'rgba(246,70,93,0.45)';
-              ctx.lineWidth = 1;
-              ctx.beginPath();
-              ctx.moveTo(0, y1); ctx.lineTo(scope.bitmapSize.width, y1);
-              ctx.moveTo(0, y2); ctx.lineTo(scope.bitmapSize.width, y2);
-              ctx.stroke();
-            });
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      if (this.paused || this.pendingTicks.size === 0 || !this.candleSeries) return;
+      const entries = Array.from(this.pendingTicks.values()).sort((a, b) => a.time - b.time);
+      this.pendingTicks.clear();
+      for (const bar of entries) {
+        const lastBarTime = this.bars.length > 0 ? this.bars[this.bars.length - 1].time : 0;
+        if (bar.time < lastBarTime) continue;
+        try {
+          this.candleSeries.update(bar);
+          this.volumeSeries?.update({
+            time: bar.time,
+            value: bar.volume,
+            color: bar.close >= bar.open ? 'rgba(14, 203, 129, 0.35)' : 'rgba(246, 70, 93, 0.35)'
+          });
+          if (this.bars.length > 0 && this.bars[this.bars.length - 1].time === bar.time) {
+            this.bars[this.bars.length - 1] = bar;
+          } else {
+            this.bars.push(bar);
           }
-        };
+        } catch {
+          // Guard against out-of-order cross-symbol ticks during rapid switching
+        }
       }
-    }];
-  };
-
-  /* ---------------- main terminal chart (candles + volume + oscillator pane) ---------------- */
-  function createMainChart(el, opts) {
-    opts = opts || {};
-    var chart = LightweightCharts.createChart(el, Object.assign(baseOptions(), opts.chartOptions || {}));
-    var noAutoscale = function () { return null; };
-    var S = LightweightCharts;
-
-    var candles = chart.addSeries(S.CandlestickSeries, {
-      upColor: TOKENS.bull, downColor: TOKENS.bear,
-      borderVisible: false, wickUpColor: TOKENS.bull, wickDownColor: TOKENS.bear
-    }, 0);
-    var volume = chart.addSeries(S.HistogramSeries, {
-      priceFormat: { type: 'volume' }, priceScaleId: '',
-      scaleMargins: { top: 0.86, bottom: 0 }
-    }, 0);
-    function line(color, width, style) {
-      return chart.addSeries(S.LineSeries, {
-        color: color, lineWidth: width || 1,
-        lineStyle: style !== undefined ? style : S.LineStyle.Solid,
-        priceLineVisible: false, lastValueVisible: false,
-        autoscaleInfoProvider: noAutoscale, crosshairMarkerVisible: false
-      }, 0);
-    }
-    var series = {
-      candles: candles,
-      volume: volume,
-      emaFast: line(TOKENS.accent, 1),
-      emaSlow: line(TOKENS.warning, 1),
-      emaMacro: line(TOKENS.secondary, 2),
-      vwap: line(TOKENS.warning, 2),
-      vwapUpper: line('rgba(240,185,11,0.38)', 1, S.LineStyle.Dotted),
-      vwapLower: line('rgba(240,185,11,0.38)', 1, S.LineStyle.Dotted),
-      bbUpper: line('rgba(132,142,156,0.55)', 1, S.LineStyle.Dashed),
-      bbMiddle: line('rgba(132,142,156,0.35)', 1),
-      bbLower: line('rgba(132,142,156,0.55)', 1, S.LineStyle.Dashed),
-      supertrend: line(TOKENS.bull, 2)
-    };
-
-    // Oscillator as native pane 1 — one chart, one time scale, no sync code.
-    if (typeof chart.addPane === 'function') chart.addPane();
-    var oscPane = 1;
-    series.rsi = chart.addSeries(S.LineSeries, { color: TOKENS.accent, lineWidth: 1, priceLineVisible: false }, oscPane);
-    series.adx = chart.addSeries(S.LineSeries, { color: TOKENS.warning, lineWidth: 1, priceLineVisible: false }, oscPane);
-    series.macdLine = chart.addSeries(S.LineSeries, { color: TOKENS.accent, lineWidth: 1, visible: false, priceLineVisible: false }, oscPane);
-    series.macdSignal = chart.addSeries(S.LineSeries, { color: TOKENS.warning, lineWidth: 1, visible: false, priceLineVisible: false }, oscPane);
-    series.macdHist = chart.addSeries(S.HistogramSeries, { color: 'rgba(14,203,129,0.55)', visible: false, priceLineVisible: false }, oscPane);
-    series.rsi.createPriceLine({ price: 70, color: 'rgba(246,70,93,0.35)', lineWidth: 1, lineStyle: S.LineStyle.Dashed });
-    series.rsi.createPriceLine({ price: 30, color: 'rgba(14,203,129,0.35)', lineWidth: 1, lineStyle: S.LineStyle.Dashed });
-    series.adx.createPriceLine({ price: 22, color: 'rgba(240,185,11,0.35)', lineWidth: 1, lineStyle: S.LineStyle.Dotted });
-    try {
-      var panes = chart.panes();
-      if (panes && panes[0] && panes[1] && panes[0].setStretchFactor) {
-        panes[0].setStretchFactor(3.2);
-        panes[1].setStretchFactor(1);
-      }
-    } catch (e) { /* stretch factors are cosmetic */ }
-
-    var fvg = new FvgZonePrimitive();
-    try { candles.attachPrimitive(fvg); } catch (e) { fvg = null; }
-
-    return { chart: chart, series: series, fvgZone: fvg };
-  }
-
-  /* ---------------- equity + drawdown (Quant workspace) ---------------- */
-  function createEquityChart(el) {
-    var chart = LightweightCharts.createChart(el, baseOptions());
-    var S = LightweightCharts;
-    var equity = chart.addSeries(S.AreaSeries, {
-      topColor: 'rgba(41,98,255,0.28)', bottomColor: 'rgba(41,98,255,0.02)',
-      lineColor: TOKENS.accent, lineWidth: 2
-    }, 0);
-    if (typeof chart.addPane === 'function') chart.addPane();
-    var drawdown = chart.addSeries(S.HistogramSeries, {
-      color: 'rgba(246,70,93,0.5)', priceFormat: { type: 'percent' }
-    }, 1);
-    try {
-      var panes = chart.panes();
-      if (panes && panes[0] && panes[1] && panes[0].setStretchFactor) {
-        panes[0].setStretchFactor(2.4);
-        panes[1].setStretchFactor(1);
-      }
-    } catch (e) { /* cosmetic */ }
-    return { chart: chart, equity: equity, drawdown: drawdown };
-  }
-
-  /* ---------------- history / live data discipline ---------------- */
-  function setHistory(series, bars) {
-    if (!series || !bars) return 0;
-    var capped = bars.length > MAX_HISTORY_BARS ? bars.slice(bars.length - MAX_HISTORY_BARS) : bars;
-    series.setData(capped); // history load only — never on the tick path
-    return capped.length;
-  }
-  function updateLive(series, bar) {
-    if (!series || !bar || bar.time === undefined) return;
-    try { series.update(bar); } catch (e) { /* out-of-order edge tick */ }
-  }
-
-  /* ---------------- single debounced ResizeObserver ---------------- */
-  function observeResize(entries) {
-    // entries: [{el, chart, fallbackHeight}]
-    var timer = null;
-    function applyAll() {
-      entries.forEach(function (en) {
-        if (!en.el || !en.chart) return;
-        var w = en.el.clientWidth;
-        var h = en.el.clientHeight || en.fallbackHeight || 400;
-        if (w > 0) en.chart.applyOptions({ width: w, height: h });
-      });
-    }
-    var ro = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(function () {
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(applyAll, 50);
-      });
-      entries.forEach(function (en) { if (en.el) ro.observe(en.el); });
-    }
-    window.addEventListener('resize', function () {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(applyAll, 50);
     });
-    return { applyAll: applyAll, destroy: function () { if (ro) ro.disconnect(); if (timer) clearTimeout(timer); } };
   }
 
-  window.ChartEngine = {
-    TOKENS: TOKENS,
-    MAX_HISTORY_BARS: MAX_HISTORY_BARS,
-    TickCoalescer: TickCoalescer,
-    createMainChart: createMainChart,
-    createEquityChart: createEquityChart,
-    setHistory: setHistory,
-    updateLive: updateLive,
-    setMarkers: setMarkers,
-    observeResize: observeResize,
-    version: function () {
-      return typeof LightweightCharts !== 'undefined' && LightweightCharts.version
-        ? LightweightCharts.version() : 'unavailable';
+  resize() {
+    if (!this.chart || !this.container) return;
+    const rect = this.container.getBoundingClientRect();
+    const w = Math.floor(rect.width);
+    const h = Math.floor(rect.height);
+    if (w > 0 && h > 0) {
+      this.chart.applyOptions({ width: w, height: h });
     }
-  };
-})();
+  }
+
+  setStructurePriceLines(levels = []) {
+    if (!this.candleSeries) return;
+    for (const line of this.priceLines) {
+      try { this.candleSeries.removePriceLine(line); } catch {}
+    }
+    this.priceLines = [];
+    for (const lv of levels) {
+      if (!lv || !Number.isFinite(lv.price) || lv.price <= 0) continue;
+      const line = this.candleSeries.createPriceLine({
+        price: lv.price,
+        color: lv.color || '#848E9C',
+        lineWidth: lv.lineWidth || 1,
+        lineStyle: lv.lineStyle ?? 2,
+        axisLabelVisible: true,
+        title: lv.title || ''
+      });
+      this.priceLines.push(line);
+    }
+  }
+
+  destroy() {
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    clearTimeout(this.resizeTimer);
+    this.resizeObserver?.disconnect();
+    document.removeEventListener('visibilitychange', this._onVisibility);
+    this.worker?.terminate();
+    this.chart?.remove();
+    this.chart = null;
+  }
+}

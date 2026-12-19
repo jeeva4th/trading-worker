@@ -6,7 +6,7 @@ primary_region = "sin"
 
 [env]
   NODE_ENV = "production"
-  PORT = "5555"
+  PORT = "5556"
   HOST = "0.0.0.0"
   AUTO_START_BOT = "true"
   DATA_DIR = "/data"
@@ -17,7 +17,7 @@ primary_region = "sin"
   destination = "/data"
 
 [http_service]
-  internal_port = 5555
+  internal_port = 5556
   force_https = true
   auto_stop_machines = "off"
   auto_start_machines = true

@@ -46,12 +46,7 @@ export interface StrategySettings {
   partialTpR?: number;
   breakEvenR?: number;
   requireClosedCandle?: boolean;
-  // A+ setup grading (2026-12-19): only A+/A open, B/C shadow-only.
-  gradeMode?: 'a-and-aplus' | 'aplus-only' | 'off';
-  maxGradeTradesPerDay?: number; // top-tier daily cap for graded entries
-  useRetestEntries?: boolean;    // limit-at-retest instead of market chase
-  retestExpiryBars?: number;
-  timeStopBars?: number;         // exit if < +0.5R after this many bars
+  gradeMode?: 'aplus-only' | 'a-and-aplus' | 'off';
 }
 
 export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
@@ -63,7 +58,7 @@ export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   riskPerTradePercent: 0.5, // Conservative default: 0.5% equity risk per trade
   riskRewardRatio: 2.2,
   useTrailingStop: true,
-  trailingStopAtrMult: 2.0,
+  trailingStopAtrMult: 2.3,
   tpPercent: 0,
   slPercent: 0,
   rsiPeriod: 14,
@@ -78,23 +73,18 @@ export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
   spreadBps: 1, // 0.01% simulated bid-ask spread
   maxDailyLossPercent: 2.0,
   maxDailyTrades: 12,
-  maxConsecutiveLosses: 3,
+  maxConsecutiveLosses: 2,
   dailyProfitTargetPercent: 6.0,
   maxOpenPositions: 1,
   lossCooldownMinutes: 30,
-  minRiskRewardRatio: 2.0,
-  minSetupConfidence: 65,
+  minRiskRewardRatio: 2.2,
+  minSetupConfidence: 72,
   maxPortfolioHeatPercent: 2.0,
   partialTpEnabled: true,
-  partialTpRatio: 0.4,
-  partialTpR: 1.6,
-  breakEvenR: 1.2,
-  requireClosedCandle: true,
-  gradeMode: 'a-and-aplus',
-  maxGradeTradesPerDay: 3,
-  useRetestEntries: true,
-  retestExpiryBars: 6,
-  timeStopBars: 16
+  partialTpRatio: 0.5,
+  partialTpR: 1.5,
+  breakEvenR: 1.0,
+  requireClosedCandle: true
 };
 
 export interface TelegramConfig {
@@ -104,10 +94,6 @@ export interface TelegramConfig {
   minScore: number;
   cooldownMinutes: number;
   pollingEnabled?: boolean;
-  /** Extra authorized chat IDs (in addition to chatId). */
-  allowedChatIds?: string[];
-  /** Authorized Telegram user IDs; when set, sender must match. */
-  allowedUserIds?: string[];
 }
 
 export interface FvgZone {
@@ -176,11 +162,6 @@ export interface SetupDiagnostics {
   };
   councilVotes?: CouncilAgentVote[];
   suggestedRiskMultiplier?: number;
-  grade?: 'A+' | 'A' | 'B' | 'C';
-  gradePillars?: Array<{ name: string; pass: boolean; reasons: string[] }>;
-  gradeSizeMultiplier?: number;
-  setupFamily?: string;
-  sessionLabel?: string;
   suggestedEntry: number;
   suggestedStopLoss: number;
   suggestedTakeProfit: number;
@@ -188,12 +169,7 @@ export interface SetupDiagnostics {
 
 export interface TradeSignal {
   type: SignalType;
-  /**
-   * ENTRY signals may open a position and must carry stopLoss+takeProfit.
-   * EXIT signals only close/reduce an existing position and must never be
-   * treated as an opposite-side entry. Undefined = legacy ENTRY.
-   */
-  intent?: 'ENTRY' | 'EXIT';
+  intent?: string;
   price: number;
   timestamp: number;
   reason: string;
@@ -229,18 +205,11 @@ export interface Position {
   orderId?: string;
   maePrice?: number;
   mfePrice?: number;
-  grade?: 'A+' | 'A' | 'B' | 'C';
-  setupFamily?: string;
-  sessionLabel?: string;
-  pillarsPassed?: string[];
-  mfeR?: number;
-  maeR?: number;
-  barsHeld?: number;
-  lastBarTimestamp?: number;
 }
 
 export interface TradeRecord {
   id?: string;
+  positionId?: string;
   entryTime: number;
   exitTime: number;
   symbol?: string;
@@ -264,16 +233,8 @@ export interface TradeRecord {
   initialRisk?: number;
   rMultiple?: number;
   partialExit?: boolean;
-  positionId?: string;
   maePercent?: number;
   mfePercent?: number;
-  grade?: 'A+' | 'A' | 'B' | 'C';
-  setupFamily?: string;
-  sessionLabel?: string;
-  pillarsPassed?: string[];
-  mfeR?: number;
-  maeR?: number;
-  captureRatio?: number | null;
 }
 
 export type OrderStatus = 'CREATED' | 'PENDING' | 'PARTIAL' | 'FILLED' | 'REJECTED' | 'CANCELLED';
@@ -313,17 +274,19 @@ export interface RejectedSetupRecord {
 
 export interface RiskStateSnapshot {
   dayKey: string;
+  weekKey?: string;
   dailyStartEquity: number;
+  weeklyStartEquity?: number;
+  peakEquity?: number;
   dailyPnl: number;
   dailyPnlPercent: number;
   dailyTradesCount: number;
+  dailyTradesBySymbol?: Record<string, number>;
   consecutiveLosses: number;
   lastLossAt: number | null;
   cooldownUntil: number | null;
   dailyProfitTargetHit: boolean;
   dailyLossLimitHit: boolean;
-  weekKey?: string;
-  weeklyStartEquity?: number;
   weeklyLossLimitHit?: boolean;
   emergencyShutdown: boolean;
   killSwitchReason: string | null;
@@ -360,13 +323,6 @@ export interface BacktestResult {
   bySession?: Record<string, { trades: number; wins: number; winRate: number; netPnl: number }>;
   totalFeesPaid: number;
   totalSlippageCost: number;
-  shadowSetups?: number;
-  autopsy?: {
-    avgMfeRWinners: number | null;
-    avgMfeRLosers: number | null;
-    avgMaeR: number | null;
-    avgCaptureRatioWinners: number | null;
-  };
   trades: TradeRecord[];
   equityCurve: EquityPoint[];
 }
@@ -377,9 +333,20 @@ export interface Strategy {
 }
 
 export type StrategyId =
+  | 'sniper_orderflow_smc'
   | 'multi_agent_council'
+  | 'orderflow_footprint'
   | 'alpha_quant'
   | 'ema_vwap_liquidity'
+  | 'ifvg_inversion'
+  | 'orderblock_bos'
+  | 'orb_vwap'
+  | 'smc_confluence'
+  | 'turtle_donchian'
+  | 'dual_momentum'
+  | 'connors_rsi2'
+  | 'keltner_squeeze'
+  | 'dual_thrust'
   | 'ensemble'
   | 'adaptive'
   | 'trend'

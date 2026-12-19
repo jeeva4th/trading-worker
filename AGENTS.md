@@ -15,11 +15,18 @@
 - `systematic-debugging` — Root-cause debugging workflow (`obra/superpowers`)
 - `verification-before-completion` — Mandatory verification before claiming completion (`obra/superpowers`)
 - `frontend-design` — Modern frontend UI craftsmanship (`anthropics/skills`)
+- `channel-trading` — Ascending, descending, and horizontal channel trading (`SKE-Labs/agent-trading-skills`)
+- `cup-and-handle` — Cup-and-handle breakout geometry and measured-move testing (`SKE-Labs/agent-trading-skills`)
+- `double-top-bottom` — Double and triple top/bottom reversal patterns (`SKE-Labs/agent-trading-skills`)
+- `flag-pennant` — Flag and pennant continuation shapes (`SKE-Labs/agent-trading-skills`)
+- `head-and-shoulders` — Head-and-shoulders and inverse pattern testing (`SKE-Labs/agent-trading-skills`)
+- `triangle-patterns` — Ascending, descending, and symmetrical triangle breakouts (`SKE-Labs/agent-trading-skills`)
+- `wedge-patterns` — Rising and falling wedge boundary resolutions (`SKE-Labs/agent-trading-skills`)
 
 ## Development Commands
 - Install: `npm install`
 - Build: `npm run build`
-- Live Dashboard: `npm run web` (`http://localhost:5555`)
+- Live Dashboard: `npm run web` (`http://localhost:5556`)
 - Backtest: `npm run backtest XAU/USD 1h`
 - Analyze URL/Ticker: `npm run analyze "OANDA:XAUUSD" 1h`
 - Test: `npm test`

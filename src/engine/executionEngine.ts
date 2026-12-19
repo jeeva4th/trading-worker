@@ -1,5 +1,25 @@
 import { Candle, OrderRecord, Position, StrategySettings, TradeRecord, TradeSignal } from '../types';
+import type { InstrumentConstraints } from '../connectors/exchange';
 import { computeRoundTripCostFrac, ExecutionCostModel, resolveSymbolCostRates } from './costModel';
+import { MlEntryGate, MlEntryPrediction, sharedMlEntryGate } from '../intelligence/mlEntryGate';
+import { SetupFeatureVector } from './setupDatasetLogger';
+import { sharedBrainTelemetry } from '../intelligence/brainTelemetry';
+
+/**
+ * Quantizes a numeric value to an exchange step/tick size without floating-point drift.
+ */
+export function quantizeToStep(value: number, step: number, mode: 'floor' | 'round' | 'ceil' = 'floor'): number {
+  if (!(step > 0) || !Number.isFinite(value)) return value;
+  const inv = 1 / step;
+  const scaled = value * inv;
+  const snapped = mode === 'ceil'
+    ? Math.ceil(scaled - 1e-12)
+    : mode === 'round'
+      ? Math.round(scaled)
+      : Math.floor(scaled + 1e-12);
+  const decimals = Math.max(0, Math.min(10, Math.ceil(-Math.log10(step))));
+  return Number((snapped / inv).toFixed(decimals));
+}
 
 export interface ExecutionOpenRequest {
   symbol: string;
@@ -17,6 +37,9 @@ export interface ExecutionOpenRequest {
   setupScore?: number;
   regime?: string;
   now?: number;
+  instrument?: Partial<InstrumentConstraints>;
+  dryRun?: boolean;
+  mlGateDecision?: MlEntryPrediction;
 }
 
 export interface ExecutionOpenResult {
@@ -63,7 +86,11 @@ export class ExecutionEngine {
   private recentOrderKeys = new Map<string, number>();
   private orderSeq = 0;
 
-  constructor(private dedupWindowMs = 60_000) {}
+  constructor(private dedupWindowMs = 60_000, private mlGate: MlEntryGate = sharedMlEntryGate) {}
+
+  async evaluateMlGate(features: SetupFeatureVector): Promise<MlEntryPrediction> {
+    return this.mlGate.predictEntry(features);
+  }
 
   private nextId(prefix: string, now: number): string {
     this.orderSeq = (this.orderSeq + 1) % 100000;
@@ -102,6 +129,26 @@ export class ExecutionEngine {
       reason: req.reason
     };
 
+    if (req.mlGateDecision && !req.mlGateDecision.approve) {
+      order.status = 'REJECTED';
+      order.rejectionReason = `ML Entry Gate Veto: ${req.mlGateDecision.rejectionReason || `prob=${req.mlGateDecision.winProbability}, regime=${req.mlGateDecision.regimeState}`}`;
+      order.updatedAt = Date.now();
+      try {
+        sharedBrainTelemetry.emitPulse({
+          cycleId: sharedBrainTelemetry.nextCycleId(req.symbol),
+          sourceNode: 'ML_GATE',
+          targetNode: 'RISK_SHIELD',
+          signalType: 'RISK_VETO',
+          weight: 1,
+          confidence: Math.round((req.mlGateDecision.winProbability || 0) * 100),
+          latencyMs: req.mlGateDecision.latencyMs || 1,
+          symbol: req.symbol,
+          reason: order.rejectionReason
+        });
+      } catch {}
+      return { executed: false, order, cashDelta: 0 };
+    }
+
     if (this.isDuplicateKey(idempotencyKey, now)) {
       order.status = 'REJECTED';
       order.rejectionReason = `Duplicate order prevented (${idempotencyKey})`;
@@ -121,25 +168,48 @@ export class ExecutionEngine {
       return { executed: false, order, cashDelta: 0 };
     }
 
+    const tickSize = req.instrument?.tickSize ?? 0;
+    const stepSize = req.instrument?.stepSize ?? 0;
+    const minQty = req.instrument?.minQty ?? 0;
+    const minNotional = req.instrument?.minNotional ?? 10;
+
+    const quantizedPrice = tickSize > 0 ? quantizeToStep(req.rawPrice, tickSize, 'round') : req.rawPrice;
+    const quantizedQty = stepSize > 0 ? quantizeToStep(req.quantity, stepSize, 'floor') : req.quantity;
+    if (!(quantizedQty > 0) || (minQty > 0 && quantizedQty < minQty)) {
+      order.status = 'REJECTED';
+      order.rejectionReason = `Quantized quantity ${quantizedQty} below instrument minQty ${minQty || stepSize}`;
+      order.updatedAt = Date.now();
+      return { executed: false, order, cashDelta: 0 };
+    }
+    if (quantizedQty * quantizedPrice < minNotional) {
+      order.status = 'REJECTED';
+      order.rejectionReason = `Order notional $${(quantizedQty * quantizedPrice).toFixed(2)} below minNotional $${minNotional.toFixed(2)}`;
+      order.updatedAt = Date.now();
+      return { executed: false, order, cashDelta: 0 };
+    }
+
+    order.requestedPrice = quantizedPrice;
+    order.requestedQty = quantizedQty;
     order.status = 'PENDING';
     const rates = resolveSymbolCostRates(req.symbol, settings);
     const costModel = new ExecutionCostModel(rates);
 
     const fillSide = req.side === 'LONG' ? 'BUY' : 'SELL';
-    const fill = costModel.applyFill(fillSide, req.rawPrice, req.quantity, req.atr);
-    const totalOutlay = (fill.effectivePrice * req.quantity) + fill.feeAmount;
+    const fill = costModel.applyFill(fillSide, quantizedPrice, quantizedQty, req.atr);
+    const totalOutlay = (fill.effectivePrice * quantizedQty) + fill.feeAmount;
 
     if (totalOutlay > req.availableCash) {
-      // Scale quantity cleanly to affordable limit if within 99% of budget, else reject
+      // Scale quantity cleanly to affordable limit and re-quantize to stepSize
       const unitOutlay = fill.effectivePrice * (1 + rates.feeBps / 10000);
-      const affordableQty = unitOutlay > 0 ? (req.availableCash * 0.98) / unitOutlay : 0;
-      if (!(affordableQty > 0) || affordableQty * fill.effectivePrice < 10) {
+      const rawAffordable = unitOutlay > 0 ? (req.availableCash * 0.98) / unitOutlay : 0;
+      const affordableQty = stepSize > 0 ? quantizeToStep(rawAffordable, stepSize, 'floor') : rawAffordable;
+      if (!(affordableQty > 0) || (minQty > 0 && affordableQty < minQty) || affordableQty * fill.effectivePrice < minNotional) {
         order.status = 'REJECTED';
-        order.rejectionReason = `Insufficient cash ($${req.availableCash.toFixed(2)} < $${totalOutlay.toFixed(2)})`;
+        order.rejectionReason = `Insufficient cash ($${req.availableCash.toFixed(2)} < $${totalOutlay.toFixed(2)}) or below minNotional $${minNotional.toFixed(2)}`;
         order.updatedAt = Date.now();
         return { executed: false, order, cashDelta: 0 };
       }
-      const scaledFill = costModel.applyFill(fillSide, req.rawPrice, affordableQty, req.atr);
+      const scaledFill = costModel.applyFill(fillSide, quantizedPrice, affordableQty, req.atr);
       const scaledOutlay = (scaledFill.effectivePrice * affordableQty) + scaledFill.feeAmount;
       if (scaledOutlay > req.availableCash) {
         order.status = 'REJECTED';
@@ -150,7 +220,7 @@ export class ExecutionEngine {
       return this.finalizeOpen(order, req, affordableQty, scaledFill, scaledOutlay, now);
     }
 
-    return this.finalizeOpen(order, req, req.quantity, fill, totalOutlay, now);
+    return this.finalizeOpen(order, req, quantizedQty, fill, totalOutlay, now);
   }
 
   private finalizeOpen(
@@ -162,6 +232,19 @@ export class ExecutionEngine {
     now: number
   ): ExecutionOpenResult {
     this.recentOrderKeys.set(order.idempotencyKey, now);
+    try {
+      sharedBrainTelemetry.emitPulse({
+        cycleId: sharedBrainTelemetry.nextCycleId(req.symbol),
+        sourceNode: 'RISK_SHIELD',
+        targetNode: 'EXECUTION_CORE',
+        signalType: 'ORDER_FIRED',
+        weight: 1,
+        confidence: req.setupScore ?? 85,
+        latencyMs: 0.5,
+        symbol: req.symbol,
+        reason: `${req.side} ${filledQty} @ ${fill.effectivePrice.toFixed(2)}`
+      });
+    } catch {}
     order.status = 'FILLED';
     order.effectivePrice = fill.effectivePrice;
     order.filledQty = filledQty;
@@ -170,9 +253,13 @@ export class ExecutionEngine {
     order.spreadCost = Number(fill.spreadCost.toFixed(4));
     order.updatedAt = now;
 
+    const tickSize = req.instrument?.tickSize ?? 0;
+    const quantizedSl = tickSize > 0 ? quantizeToStep(req.stopLoss, tickSize, req.side === 'LONG' ? 'floor' : 'ceil') : req.stopLoss;
+    const quantizedTp = tickSize > 0 ? quantizeToStep(req.takeProfit, tickSize, req.side === 'LONG' ? 'ceil' : 'floor') : req.takeProfit;
+
     const initialRisk = Math.max(
       req.rawPrice * 0.001,
-      Math.abs(fill.effectivePrice - req.stopLoss)
+      Math.abs(fill.effectivePrice - quantizedSl)
     );
 
     const position: Position = {
@@ -184,8 +271,8 @@ export class ExecutionEngine {
       amount: filledQty,
       initialAmount: filledQty,
       entryTime: now,
-      stopLoss: req.stopLoss,
-      takeProfit: req.takeProfit,
+      stopLoss: quantizedSl,
+      takeProfit: quantizedTp,
       initialRisk,
       highestSinceEntry: fill.effectivePrice,
       lowestSinceEntry: fill.effectivePrice,

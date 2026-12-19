@@ -7,6 +7,13 @@ export interface ScoredNewsItem {
   title: string;
   source: string;
   publishedAt: number;
+  eventTimestamp?: number;
+  affectedStocks?: string[];
+  affectedSectors?: string[];
+  affectedIndices?: string[];
+  classification?: 'POSITIVE' | 'NEGATIVE' | 'NEUTRAL';
+  potentialMarketImpact?: string;
+  expectedImpactDuration?: 'INTRADAY' | 'MULTI_DAY' | 'STRUCTURAL';
   credibilityScore: number; // 0-1
   freshnessScore: number;   // 0-1
   relevanceScore: number;   // 0-1
@@ -14,6 +21,7 @@ export interface ScoredNewsItem {
   impactScore: number;      // 0-100
   bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   verified: boolean;
+  verificationStatus?: 'CONFIRMED' | 'UNVERIFIED';
 }
 
 export interface NewsIntelligenceReport {
@@ -25,6 +33,8 @@ export interface NewsIntelligenceReport {
   confirmedByPriceAction: boolean;
   topStories: ScoredNewsItem[];
   duplicateCountFiltered: number;
+  conflictingReportsDetected?: boolean;
+  conflictSummary?: string;
   summary: string;
 }
 
@@ -34,7 +44,14 @@ const SOURCE_CREDIBILITY: Record<string, number> = {
   'financial times': 0.92,
   cnbc: 0.88,
   wsj: 0.92,
+  rbi: 0.98,
+  sebi: 0.98,
+  nse: 0.97,
+  bse: 0.97,
+  'federal reserve': 0.98,
   'economic times': 0.85,
+  'business standard': 0.85,
+  'financial express': 0.84,
   livemint: 0.85,
   moneycontrol: 0.82,
   coindesk: 0.84,
@@ -43,6 +60,76 @@ const SOURCE_CREDIBILITY: Record<string, number> = {
   investing: 0.80,
   yahoo: 0.82
 };
+
+function extractNewsEntities(title: string): {
+  stocks: string[];
+  sectors: string[];
+  indices: string[];
+  duration: 'INTRADAY' | 'MULTI_DAY' | 'STRUCTURAL';
+  eventType: string;
+} {
+  const upper = title.toUpperCase();
+  const stocks: string[] = [];
+  const stockMatchers: Array<[RegExp, string]> = [
+    [/HDFC\s*BANK|HDFCBANK/, 'HDFCBANK'],
+    [/ICICI\s*BANK|ICICIBANK/, 'ICICIBANK'],
+    [/SBI|STATE BANK/, 'SBIN'],
+    [/RELIANCE/, 'RELIANCE'],
+    [/TCS/, 'TCS'],
+    [/INFY|INFOSYS/, 'INFY'],
+    [/AXIS\s*BANK/, 'AXISBANK'],
+    [/KOTAK/, 'KOTAKBANK'],
+    [/ITC\b/, 'ITC'],
+    [/LT\b|LARSEN/, 'LT'],
+    [/NVIDIA|NVDA/, 'NVDA'],
+    [/APPLE|AAPL/, 'AAPL']
+  ];
+  for (const [rx, sym] of stockMatchers) {
+    if (rx.test(upper)) stocks.push(sym);
+  }
+
+  const sectors: string[] = [];
+  if (/BANK|LENDER|RBI|CREDIT|NBFC|NIM/.test(upper)) sectors.push('Banking & Financials');
+  if (/IT\b|SOFTWARE|TECH|AI\b|SEMICONDUCTOR|NASDAQ/.test(upper)) sectors.push('Information Technology');
+  if (/OIL|CRUDE|BRENT|WTI|ONGC|REFINERY|ENERGY|GAS/.test(upper)) sectors.push('Energy & Oil');
+  if (/AUTO|EV\b|VEHICLE|CAR/.test(upper)) sectors.push('Auto');
+  if (/PHARMA|DRUG|FDA|HEALTH/.test(upper)) sectors.push('Pharma');
+  if (/METAL|STEEL|COPPER|ALUMIN|GOLD|SILVER/.test(upper)) sectors.push('Metals & Commodities');
+  if (/DEFENCE|WAR|SANCTION|TARIFF|GEOPOLIT|ELECTION/.test(upper)) sectors.push('Macro & Geopolitics');
+
+  const indices: string[] = [];
+  if (/NIFTY|INDIA|RBI|SEBI|NSE/.test(upper)) indices.push('NIFTY 50');
+  if (/BANK\s*NIFTY|BANKNIFTY|RBI|BANK/.test(upper)) indices.push('BANK NIFTY');
+  if (/SENSEX|BSE/.test(upper)) indices.push('SENSEX');
+  if (/S&P|SPX|FED|US\b|CPI|GDP|TREASURY/.test(upper)) indices.push('S&P 500');
+  if (/NASDAQ|TECH|AI\b/.test(upper)) indices.push('NASDAQ');
+  if (/GOLD|XAU/.test(upper)) indices.push('XAU/USD');
+  if (/BITCOIN|BTC|CRYPTO/.test(upper)) indices.push('BTC/USDT');
+
+  const isStructural = /RATE|RBI|FED|FOMC|TARIFF|WAR|SANCTION|BUDGET|GDP|ELECTION|SEBI|MERGER|ACQUISITION/.test(upper);
+  const isMultiDay = /CPI|INFLATION|JOBS|PAYROLL|EARNINGS|Q[1-4]|CRUDE|YIELDS/.test(upper);
+  const duration: 'INTRADAY' | 'MULTI_DAY' | 'STRUCTURAL' = isStructural
+    ? 'STRUCTURAL'
+    : isMultiDay
+      ? 'MULTI_DAY'
+      : 'INTRADAY';
+
+  const eventType = /WAR|CONFLICT|MISSILE|SANCTION|GEOPOLIT/.test(upper)
+    ? 'Geopolitical Risk'
+    : /TARIFF|TRADE/.test(upper)
+      ? 'Trade & Tariffs'
+      : /RATE|FED|RBI|MPC|FOMC/.test(upper)
+        ? 'Central Bank Policy'
+        : /CPI|INFLATION|GDP|PAYROLL|JOBS|UNEMPLOYMENT/.test(upper)
+          ? 'Macro Economic Release'
+          : /EARNINGS|PROFIT|REVENUE|MERGER|ACQUISITION/.test(upper)
+            ? 'Corporate / M&A'
+            : /SEBI|NSE|BSE|REGULAT/.test(upper)
+              ? 'Regulatory Filing'
+              : 'Market News';
+
+  return { stocks, sectors, indices, duration, eventType };
+}
 
 function getCredibility(source: string): number {
   const lower = (source || '').toLowerCase();
@@ -125,8 +212,12 @@ export class NewsIntelligenceAnalyzer {
       const relevance = directMention ? 1.0 : Math.abs(rawScore) >= 20 ? 0.72 : 0.4;
 
       const impactScore = Math.round(credibility * freshness * relevance * Math.max(0.2, severity) * 100);
-      const verified = credibility >= 0.72 && ageHrs <= 24;
+      const entities = extractNewsEntities(h.title);
+      const isRumor = /\b(rumou?r|unconfirmed|sources say|may consider|speculat|alleged|buzz)\b/i.test(h.title);
+      const verified = !isRumor && credibility >= 0.72 && ageHrs <= 24;
       const bias: ScoredNewsItem['bias'] = rawScore >= 15 ? 'BULLISH' : rawScore <= -15 ? 'BEARISH' : 'NEUTRAL';
+      const classification: ScoredNewsItem['classification'] =
+        bias === 'BULLISH' ? 'POSITIVE' : bias === 'BEARISH' ? 'NEGATIVE' : 'NEUTRAL';
 
       if (verified && impactScore >= 12) {
         const w = (impactScore / 100) * credibility;
@@ -139,17 +230,31 @@ export class NewsIntelligenceAnalyzer {
         title: h.title,
         source: h.source,
         publishedAt: h.publishedAt,
+        eventTimestamp: h.publishedAt,
+        affectedStocks: entities.stocks,
+        affectedSectors: entities.sectors,
+        affectedIndices: entities.indices,
+        classification,
+        potentialMarketImpact: `${entities.eventType} (${bias}, ${impactScore}/100)`,
+        expectedImpactDuration: entities.duration,
         credibilityScore: Number(credibility.toFixed(2)),
         freshnessScore: Number(freshness.toFixed(2)),
         relevanceScore: Number(relevance.toFixed(2)),
         severityScore: Number(severity.toFixed(2)),
         impactScore,
         bias,
-        verified
+        verified,
+        verificationStatus: verified ? 'CONFIRMED' : 'UNVERIFIED'
       });
     }
 
     scored.sort((a, b) => b.impactScore - a.impactScore);
+    const strongBull = scored.filter(s => s.verified && s.bias === 'BULLISH' && s.impactScore >= 20).length;
+    const strongBear = scored.filter(s => s.verified && s.bias === 'BEARISH' && s.impactScore >= 20).length;
+    const conflictingReportsDetected = strongBull > 0 && strongBear > 0;
+    const conflictSummary = conflictingReportsDetected
+      ? `Conflicting verified reports detected (${strongBull} bullish vs ${strongBear} bearish high-impact stories).`
+      : undefined;
     const avgSent = totalWeight > 0 ? weightedSentiment / totalWeight : 0;
     const netBias: NewsIntelligenceReport['netBias'] =
       avgSent >= 0.18 ? 'BULLISH' : avgSent <= -0.18 ? 'BEARISH' : 'NEUTRAL';
@@ -173,10 +278,12 @@ export class NewsIntelligenceAnalyzer {
       impactScore: topImpact,
       pricedInLikelihood,
       confirmedByPriceAction,
-      topStories: scored.slice(0, 5),
+      topStories: scored.slice(0, 8),
       duplicateCountFiltered: dupes,
+      conflictingReportsDetected,
+      conflictSummary,
       summary: topImpact > 0
-        ? `News ${netBias} (Impact ${topImpact}/100, Priced-in: ${pricedInLikelihood}, PA-confirmed: ${confirmedByPriceAction})`
+        ? `News ${netBias} (Impact ${topImpact}/100, Priced-in: ${pricedInLikelihood}, PA-confirmed: ${confirmedByPriceAction}${conflictingReportsDetected ? ', CONFLICTING REPORTS' : ''})`
         : `News Neutral (${snapshot.overallRegime})`
     };
   }

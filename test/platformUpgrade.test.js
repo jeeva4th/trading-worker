@@ -51,7 +51,7 @@ test('RiskManager enforces 0.5% risk sizing, 1:2 min R:R, consecutive loss coold
   const rm = new RiskManager({}, 10000, undefined, now);
   assert.equal(rm.getConfig().riskPerTradePercent, 0.5);
   assert.equal(rm.getConfig().maxDailyLossPercent, 2.0);
-  assert.equal(rm.getConfig().maxConsecutiveLosses, 3);
+  assert.equal(rm.getConfig().maxConsecutiveLosses, 2);
   assert.equal(rm.getConfig().minRiskRewardRatio, 2.0);
 
   // Reject R:R < 1:2

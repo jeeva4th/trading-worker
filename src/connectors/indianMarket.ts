@@ -1,5 +1,6 @@
 import { Candle } from '../types';
-import { INSTRUMENTS } from '../config/instruments';
+import { INITIAL_INDIAN_INDEX_CATALOG } from '../india/catalog';
+import { indianDataService } from '../india/dataService';
 
 export interface IndianIndexMeta {
   symbol: string;
@@ -7,19 +8,19 @@ export interface IndianIndexMeta {
   yahooTicker: string;
   tvSymbol: string;
   exchange: 'NSE' | 'BSE';
+  category?: string;
+  isCore?: boolean;
 }
 
-// Derived from the canonical registry (src/config/instruments.ts) — do not
-// add symbols here; add them to the registry.
-export const INDIAN_INDEX_CATALOG: IndianIndexMeta[] = INSTRUMENTS
-  .filter(i => i.marketType === 'nse_index' || i.marketType === 'bse_index')
-  .map(i => ({
-    symbol: i.aliases[0],
-    displayName: i.displayName,
-    yahooTicker: i.dataTicker || i.aliases[0],
-    tvSymbol: i.tvSymbol,
-    exchange: (i.exchange === 'bse' ? 'BSE' : 'NSE') as 'NSE' | 'BSE'
-  }));
+export const INDIAN_INDEX_CATALOG: IndianIndexMeta[] = INITIAL_INDIAN_INDEX_CATALOG.map(item => ({
+  symbol: item.id,
+  displayName: item.name,
+  yahooTicker: item.yahooTicker,
+  tvSymbol: item.tvSymbol,
+  exchange: item.exchange,
+  category: item.category,
+  isCore: Boolean(item.isCore)
+}));
 
 const INDEX_BY_SYMBOL = new Map<string, IndianIndexMeta>(
   INDIAN_INDEX_CATALOG.map(item => [item.symbol, item])
@@ -50,6 +51,20 @@ const ALIAS_TO_INDEX: Record<string, string> = {
   '^INDIAVIX': 'INDIAVIX'
 };
 
+for (const item of INITIAL_INDIAN_INDEX_CATALOG) {
+  const id = item.id.toUpperCase();
+  ALIAS_TO_INDEX[id] = item.id;
+  ALIAS_TO_INDEX[item.name.toUpperCase()] = item.id;
+  ALIAS_TO_INDEX[item.name.toUpperCase().replace(/\s+/g, '')] = item.id;
+  ALIAS_TO_INDEX[item.yahooTicker.toUpperCase()] = item.id;
+  const tvShort = item.tvSymbol.split(':').pop()?.toUpperCase();
+  if (tvShort) ALIAS_TO_INDEX[tvShort] = item.id;
+  if (item.nseName) {
+    ALIAS_TO_INDEX[item.nseName.toUpperCase()] = item.id;
+    ALIAS_TO_INDEX[item.nseName.toUpperCase().replace(/\s+/g, '')] = item.id;
+  }
+}
+
 export function resolveIndianSymbolAlias(raw: string): string | null {
   const cleaned = raw.trim().toUpperCase();
   const noPrefix = cleaned.includes(':') ? cleaned.split(':').pop() || cleaned : cleaned;
@@ -74,24 +89,35 @@ export function resolveIndianSymbolAlias(raw: string): string | null {
 
 export function isIndianMarketSymbol(symbol: string): boolean {
   const upper = symbol.trim().toUpperCase();
-  return INDEX_BY_SYMBOL.has(upper) || upper.endsWith('.NS') || upper.endsWith('.BO') || upper.startsWith('^');
+  const noPrefix = upper.includes(':') ? upper.split(':').pop() || upper : upper;
+  return (
+    INDEX_BY_SYMBOL.has(upper) ||
+    Boolean(ALIAS_TO_INDEX[noPrefix]) ||
+    Boolean(ALIAS_TO_INDEX[noPrefix.replace(/\s+/g, '')]) ||
+    upper.endsWith('.NS') ||
+    upper.endsWith('.BO') ||
+    upper.startsWith('NSE:') ||
+    upper.startsWith('BSE:') ||
+    upper.startsWith('^')
+  );
 }
 
-export function getIndianMeta(symbol: string): { yahooTicker: string; tvSymbol: string; displayName: string } {
+export function getIndianMeta(symbol: string): { yahooTicker: string; tvSymbol: string; displayName: string; exchange: 'NSE' | 'BSE' } {
   const upper = symbol.trim().toUpperCase();
-  const known = INDEX_BY_SYMBOL.get(upper);
+  const resolved = resolveIndianSymbolAlias(upper);
+  const known = INDEX_BY_SYMBOL.get(resolved || upper);
   if (known) {
-    return { yahooTicker: known.yahooTicker, tvSymbol: known.tvSymbol, displayName: known.displayName };
+    return { yahooTicker: known.yahooTicker, tvSymbol: known.tvSymbol, displayName: known.displayName, exchange: known.exchange };
   }
   if (upper.endsWith('.NS')) {
     const base = upper.slice(0, -3);
-    return { yahooTicker: upper, tvSymbol: `NSE:${base}`, displayName: `${base} (NSE)` };
+    return { yahooTicker: upper, tvSymbol: `NSE:${base}`, displayName: `${base} (NSE)`, exchange: 'NSE' };
   }
   if (upper.endsWith('.BO')) {
     const base = upper.slice(0, -3);
-    return { yahooTicker: upper, tvSymbol: `BSE:${base}`, displayName: `${base} (BSE)` };
+    return { yahooTicker: upper, tvSymbol: `BSE:${base}`, displayName: `${base} (BSE)`, exchange: 'BSE' };
   }
-  return { yahooTicker: upper, tvSymbol: `NSE:${upper}`, displayName: upper };
+  return { yahooTicker: upper, tvSymbol: `NSE:${upper}`, displayName: upper, exchange: 'NSE' };
 }
 
 function mapTimeframeToYahoo(timeframe: string): { interval: string; range: string; bucketMinutes: number } {
@@ -224,6 +250,8 @@ export class IndianMarketConnector {
 
   async fetchFastPrice(symbol: string): Promise<number | null> {
     try {
+      const q = await indianDataService.fetchNormalizedQuote(symbol);
+      if (q.price != null && Number.isFinite(q.price)) return q.price;
       const { yahooTicker } = getIndianMeta(symbol);
       const { meta, candles } = await this.fetchYahooChart(yahooTicker, '1m', '1d');
       return Number(meta?.regularMarketPrice ?? candles[candles.length - 1]?.close) || null;
@@ -233,21 +261,31 @@ export class IndianMarketConnector {
   }
 
   async fetchTicker(symbol: string) {
+    const q = await indianDataService.fetchNormalizedQuote(symbol);
+    if (q.price != null && q.changePercent != null) {
+      return {
+        last: q.price,
+        percentage: q.changePercent,
+        high: q.dayHigh ?? q.price,
+        low: q.dayLow ?? q.price,
+        baseVolume: q.volume ?? 0,
+        currency: 'INR'
+      };
+    }
+
     const { yahooTicker } = getIndianMeta(symbol);
-    const { meta, candles } = await this.fetchYahooChart(yahooTicker, '5m', '5d');
+    const { meta, candles } = await this.fetchYahooChart(yahooTicker, '1d', '5d');
     const last = Number(meta?.regularMarketPrice ?? candles[candles.length - 1].close);
-    const prevClose = Number(meta?.chartPreviousClose ?? meta?.previousClose ?? candles[0].open);
+    const prevCandle = candles.length > 1 ? candles[candles.length - 2] : candles[candles.length - 1];
+    const prevClose = Number(prevCandle.close || last);
     const percentage = prevClose > 0 ? ((last - prevClose) / prevClose) * 100 : 0;
-    const dayHigh = Number(meta?.regularMarketDayHigh ?? Math.max(...candles.slice(-78).map(c => c.high)));
-    const dayLow = Number(meta?.regularMarketDayLow ?? Math.min(...candles.slice(-78).map(c => c.low)));
-    const dayVol = Number(meta?.regularMarketVolume ?? candles.slice(-78).reduce((s, c) => s + c.volume, 0));
 
     return {
       last,
-      percentage,
-      high: dayHigh,
-      low: dayLow,
-      baseVolume: dayVol,
+      percentage: Number(percentage.toFixed(2)),
+      high: Number(meta?.regularMarketDayHigh ?? candles[candles.length - 1].high),
+      low: Number(meta?.regularMarketDayLow ?? candles[candles.length - 1].low),
+      baseVolume: Number(meta?.regularMarketVolume ?? candles[candles.length - 1].volume ?? 0),
       currency: meta?.currency || 'INR'
     };
   }

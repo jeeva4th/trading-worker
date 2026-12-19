@@ -14,3 +14,10 @@ Implemented in `src/engine/opportunityRanker.ts` and `src/strategies/`:
 10. `SR_REACTION` — Clustered swing Support/Resistance bounce/rejection + candlestick confirmation.
 
 Legacy standalone strategies preserved in `src/strategies/`: `alpha_quant`, `ema_vwap_liquidity` (now symmetrical LONG/SHORT), `ensemble`, `adaptive`, `trend`, `reversion`.
+
+Historically proven standalone quant strategies in `src/strategies/`:
+1. `turtle_donchian` — Turtle Donchian 20/10 Breakout (CTA trend-following, 2N ATR stop, ADX & macro EMA filter).
+2. `dual_momentum` — Dual Time-Series Momentum (ROC 20/60 + EMA 20/50/200 + MACD slope + RVOL).
+3. `connors_rsi2` — Connors RSI-2 Macro Pullback (extreme RSI(2) pullbacks strictly aligned with 200 EMA trend).
+4. `keltner_squeeze` — Bollinger-Keltner Volatility Squeeze (BB inside KC compression + high-RVOL expansion).
+5. `dual_thrust` — Dual Thrust Volatility Breakout (adaptive N-bar range expansion + VWAP + ADX + RVOL).

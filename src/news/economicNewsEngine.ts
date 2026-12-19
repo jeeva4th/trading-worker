@@ -94,6 +94,21 @@ const RSS_SOURCES: Array<{ name: string; scope: NewsScope; url: string }> = [
     name: 'Economic Times Markets',
     scope: 'LOCAL',
     url: 'https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms'
+  },
+  {
+    name: 'Moneycontrol Markets',
+    scope: 'LOCAL',
+    url: 'https://www.moneycontrol.com/rss/marketreports.xml'
+  },
+  {
+    name: 'Business Standard / Financial Express',
+    scope: 'LOCAL',
+    url: 'https://news.google.com/rss/search?q=(site:business-standard.com+OR+site:financialexpress.com)+NSE+OR+BSE+OR+RBI+OR+SEBI+OR+NIFTY&hl=en-IN&gl=IN&ceid=IN:en'
+  },
+  {
+    name: 'Reuters / Bloomberg / CNBC Macro & Geopolitics',
+    scope: 'INTERNATIONAL',
+    url: 'https://news.google.com/rss/search?q=(Reuters+OR+Bloomberg+OR+CNBC)+(Federal+Reserve+OR+tariffs+OR+inflation+OR+GDP+OR+jobs+OR+geopolitical+OR+crude+oil)&hl=en-US&gl=US&ceid=US:en'
   }
 ];
 

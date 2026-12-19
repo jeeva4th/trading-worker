@@ -13,7 +13,7 @@ Set these on your cloud host (never commit secrets to Git):
 | Variable | Value | Purpose |
 | :--- | :--- | :--- |
 | `AUTO_START_BOT` | `true` | Automatically starts scanning & trading on boot |
-| `PORT` | `5555` *(or platform default)* | Dashboard & API port |
+| `PORT` | `5556` *(or platform default)* | Dashboard & API port |
 | `HOST` | `0.0.0.0` | Public network bind |
 | `DATA_DIR` | `./data` *(or `/data` on a volume)* | Stores state & journal |
 | `TELEGRAM_BOT_TOKEN` | Your `@BotFather` token | Enables Telegram alerts + AI Chat Agent |
@@ -62,7 +62,7 @@ If you expose `npm run device-db` (port `5599`) from your PC via a persistent tu
 Best if you want a permanent VM with persistent `data/` storage and zero spin-down:
 
 1. Create an **Oracle Cloud Always Free** account in **Mumbai**, **Hyderabad**, or **Singapore** (non-US so Binance works).
-2. Launch an Always Free Ubuntu VM and open TCP port `5555` (or put Nginx/Caddy in front).
+2. Launch an Always Free Ubuntu VM and open TCP port `5556` (or put Nginx/Caddy in front).
 3. SSH in and run:
 
 ```bash
@@ -87,6 +87,6 @@ pm2 startup
 
 ## Option 3 — Koyeb / Fly.io / Railway
 
-- **Koyeb Free** (`Dockerfile`): Pick **Frankfurt (`fra`)** region (non-US for Binance), port `5555`, healthcheck `/api/health`.
+- **Koyeb Free** (`Dockerfile`): Pick **Frankfurt (`fra`)** region (non-US for Binance), port `5556`, healthcheck `/api/health`.
 - **Fly.io** (`fly.toml`): `fly launch --no-deploy`, `fly volumes create trading_worker_data --size 1 --region sin`, `fly secrets set TELEGRAM_BOT_TOKEN=... TELEGRAM_CHAT_ID=...`, `fly deploy`.
 - **Railway** (`railway.json`): Connect `jeeva4th/trading-worker`, mount volume at `/app/data`, set `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`.

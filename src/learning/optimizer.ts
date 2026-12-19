@@ -11,6 +11,47 @@ export interface ChallengerEvaluationResult {
   reason: string;
 }
 
+function computeExpectancyR(res: BacktestResult): number {
+  const trades = res.trades || [];
+  if (trades.length === 0) return 0;
+  let sumR = 0;
+  for (const t of trades) {
+    if (typeof t.rMultiple === 'number' && Number.isFinite(t.rMultiple)) {
+      sumR += t.rMultiple;
+    } else {
+      const initRisk = t.initialRisk && t.initialRisk > 0 ? t.initialRisk : Math.abs(t.entryPrice - (t.stopLoss ?? t.entryPrice * 0.99));
+      sumR += initRisk > 0 && t.amount > 0 ? t.pnl / (initRisk * t.amount) : (t.pnl >= 0 ? 1 : -1);
+    }
+  }
+  return sumR / trades.length;
+}
+
+export interface PromotionGateResult {
+  passed: boolean;
+  totalTrades: number;
+  profitFactor: number;
+  expectancyR: number;
+  maxDrawdownPercent: number;
+  failures: string[];
+}
+
+export function evaluateStrictPromotionGate(res: BacktestResult, minTrades = 100): PromotionGateResult {
+  const expectancyR = Number(computeExpectancyR(res).toFixed(3));
+  const failures: string[] = [];
+  if (res.totalTrades < minTrades) failures.push(`trades ${res.totalTrades} < ${minTrades}`);
+  if (res.profitFactor < 1.5) failures.push(`PF ${res.profitFactor.toFixed(2)} < 1.50`);
+  if (expectancyR <= 0.25) failures.push(`Expectancy ${expectancyR.toFixed(2)}R <= 0.25R`);
+  if (res.maxDrawdownPercent >= 10.0) failures.push(`MaxDD ${res.maxDrawdownPercent.toFixed(2)}% >= 10.0%`);
+  return {
+    passed: failures.length === 0,
+    totalTrades: res.totalTrades,
+    profitFactor: res.profitFactor,
+    expectancyR,
+    maxDrawdownPercent: res.maxDrawdownPercent,
+    failures
+  };
+}
+
 function scoreBacktestRiskAdjusted(res: BacktestResult): number {
   if (res.totalTrades < 3) return -999;
   const pf = Math.min(4, res.profitFactor);
@@ -45,7 +86,7 @@ export class ChampionChallengerOptimizer {
     symbol: string,
     baseSettings: StrategySettings,
     trigger: LearningExperimentRecord['trigger'] = 'MANUAL',
-    minOosTrades = 4
+    minOosTrades = 100
   ): ChallengerEvaluationResult {
     const champion = memory.getChampion();
     const championSettings: StrategySettings = { ...DEFAULT_STRATEGY_SETTINGS, ...baseSettings, ...(champion.settings || {}) };
@@ -155,14 +196,11 @@ export class ChampionChallengerOptimizer {
     const champScore = scoreBacktestRiskAdjusted(champOos);
     const chalScore = scoreBacktestRiskAdjusted(chalOos);
 
-    const enoughSamples = chalOos.totalTrades >= minOosTrades;
-    const riskAcceptable = chalOos.maxDrawdownPercent <= 12.0;
+    const gate = evaluateStrictPromotionGate(chalOos, minOosTrades);
     const meaningfulImprovement =
-      enoughSamples &&
-      riskAcceptable &&
+      gate.passed &&
       chalScore > champScore &&
-      chalOos.expectancy >= champOos.expectancy &&
-      chalOos.profitFactor >= Math.max(1.1, champOos.profitFactor);
+      chalOos.expectancy >= champOos.expectancy;
 
     const challengerVersionId = `v1.${memory.getState().modelVersions.length}.0-${bestCandidate.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
     const challengerVer: ModelVersionRecord = {
@@ -172,17 +210,15 @@ export class ChampionChallengerOptimizer {
       status: 'CHALLENGER',
       settings: bestCandidate.patch,
       metrics: toMetricsSummary(chalOos),
-      notes: `OOS (${outOfSample.length} bars): PF ${chalOos.profitFactor}, Exp $${chalOos.expectancy}, MaxDD ${chalOos.maxDrawdownPercent}%, Sharpe ${chalOos.sharpeRatio}`
+      notes: `OOS (${outOfSample.length} bars): PF ${chalOos.profitFactor}, Exp ${gate.expectancyR}R ($${chalOos.expectancy}), MaxDD ${chalOos.maxDrawdownPercent}%, Sharpe ${chalOos.sharpeRatio}`
     };
     memory.addModelVersion(challengerVer);
 
-    const reason = !enoughSamples
-      ? `Insufficient OOS trades (${chalOos.totalTrades} < ${minOosTrades}) — Challenger held for more data`
-      : !riskAcceptable
-        ? `Challenger MaxDD ${chalOos.maxDrawdownPercent}% exceeds 12% safety cap`
-        : meaningfulImprovement
-          ? `Challenger '${bestCandidate.label}' outperformed Champion on unseen OOS (Score ${chalScore} vs ${champScore}, PF ${chalOos.profitFactor} vs ${champOos.profitFactor}) — ready for manual approval`
-          : `Champion retained (OOS Score ${champScore} vs Challenger ${chalScore})`;
+    const reason = !gate.passed
+      ? `Strict OOS Promotion Gate FAILED (${gate.failures.join(', ')}) — auto-deploy blocked`
+      : meaningfulImprovement
+        ? `Challenger '${bestCandidate.label}' passed Strict OOS Gate (Trades ${chalOos.totalTrades}, PF ${chalOos.profitFactor}, Exp ${gate.expectancyR}R, MaxDD ${chalOos.maxDrawdownPercent}%) — ready for manual approval`
+        : `Champion retained (OOS Score ${champScore} vs Challenger ${chalScore})`;
 
     const exp: LearningExperimentRecord = {
       experimentId: `exp_${Date.now()}`,

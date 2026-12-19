@@ -8,6 +8,7 @@ import {
   TradeRecord,
   TradeSignal
 } from '../types';
+import { BacktestResult } from '../types';
 
 export interface ParameterRecommendation {
   parameter: string;
@@ -149,9 +150,9 @@ export class AiTradingAnalyst {
     }
 
     // 4. Time-of-day underperformance
-    const weakHours = report.byHourUtc.filter(h => h.trades >= 3 && h.netPnl < 0 && h.winRate < 35);
+    const weakHours = Object.values(report.byHourUtc).filter(h => h.trades >= 3 && h.netPnl < 0 && h.winRate < 35);
     if (weakHours.length > 0) {
-      mistakes.push(`Weak UTC hours detected: ${weakHours.map(h => `${h.label} (${h.winRate}% WR, $${h.netPnl})`).join(', ')}.`);
+      mistakes.push(`Weak UTC hours detected: ${weakHours.map(h => `${h.trades} trades, ${h.winRate}% WR, $${h.netPnl})`).join(', ')}.`);
     }
 
     // 5. Consecutive losses & drawdown guard

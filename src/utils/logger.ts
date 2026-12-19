@@ -48,12 +48,15 @@ export function writeJsonAtomic(filePath: string, payload: unknown): void {
     fs.renameSync(tmpPath, filePath);
   } catch {
     // Windows fallback if destination handle is temporarily busy
-    fs.writeFileSync(filePath, serialized, 'utf-8');
-    if (fs.existsSync(tmpPath)) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // Ignore cleanup failure
+    try {
+      fs.writeFileSync(filePath, serialized, 'utf-8');
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup failure
+        }
       }
     }
   }

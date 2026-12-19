@@ -1,6 +1,7 @@
 import { TechnicalIndicators } from '../indicators';
 import { Candle, FvgZone } from '../types';
 import { CouncilDecision } from '../agents/tradingCouncil';
+import { OrderFlowSnapshot } from '../connectors/orderFlowConnector';
 import {
   analyzeMarketStructure,
   detectCandlestickPattern,
@@ -51,6 +52,10 @@ export interface QuantMarketEvent {
     | 'RSI_DIVERGENCE'
     | 'VOLUME_SPIKE'
     | 'VOLATILITY_EXPANSION'
+    | 'ORDER_FLOW_IMBALANCE'
+    | 'CVD_DIVERGENCE'
+    | 'ABSORPTION_EVENT'
+    | 'LIQUIDATION_CASCADE'
     | 'RISK_VETO';
   severity: 'HIGH' | 'MEDIUM' | 'LOW';
   bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
@@ -82,6 +87,26 @@ export interface QuantIntelligencePayload {
       aggressiveFlow: 'BUYING' | 'SELLING' | 'BALANCED';
       pressureScore: number;
       volumeSpikeRatio: number;
+      source?: string;
+      flowBias?: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+      flowConfidence?: number;
+      bookImbalancePct?: number;
+      depthSkew10bpPct?: number;
+      spotCvdUsd?: number | null;
+      perpCvdUsd?: number | null;
+      cvdDivergence?: string;
+      takerBuySellRatio?: number | null;
+      fundingRatePct?: number | null;
+      openInterestUsd?: number | null;
+      whaleBuyCount?: number;
+      whaleSellCount?: number;
+      absorptionBias?: string;
+      icebergBias?: string;
+      microstructureSignal?: string;
+      liveVenuesCount?: number;
+      liqCascade?: boolean;
+      pcrOi?: number | null;
+      maxPainStrike?: number | null;
     };
     vwap: {
       currentVwap: number;
@@ -174,6 +199,7 @@ export function buildQuantIntelligence(params: {
   kalmanZScore: number;
   kalmanFairPrice: number;
   maxDrawdownPct?: number;
+  orderFlow?: OrderFlowSnapshot | null;
 }): QuantIntelligencePayload {
   const {
     symbol,
@@ -185,7 +211,8 @@ export function buildQuantIntelligence(params: {
     maxDailyLossPct,
     kalmanZScore,
     kalmanFairPrice,
-    maxDrawdownPct = 0
+    maxDrawdownPct = 0,
+    orderFlow = null
   } = params;
 
   const now = Date.now();
@@ -333,7 +360,7 @@ export function buildQuantIntelligence(params: {
   const rsiCond: 'OVERBOUGHT' | 'OVERSOLD' | 'NEUTRAL' =
     currentRsi >= 70 ? 'OVERBOUGHT' : currentRsi <= 30 ? 'OVERSOLD' : 'NEUTRAL';
 
-  // Order Flow approximation from OHLCV bar deltas over last 20 bars
+  // Order Flow: fuse real-time L2/Tape/MCP/NSE-Options Order Flow when available, else OHLCV bar delta fallback
   const recent20 = candles.slice(-20);
   let buyVol = 0;
   let sellVol = 0;
@@ -348,12 +375,24 @@ export function buildQuantIntelligence(params: {
     cumDelta += bV - sV;
   }
   const totVol = Math.max(1e-9, buyVol + sellVol);
-  const imbalancePct = ((buyVol - sellVol) / totVol) * 100;
+  const candleImbalancePct = ((buyVol - sellVol) / totVol) * 100;
   const avgVol20 = totVol / recent20.length;
-  const volSpikeRatio = avgVol20 > 0 ? lastBar.volume / avgVol20 : 1;
-  const aggressiveFlow: 'BUYING' | 'SELLING' | 'BALANCED' =
-    imbalancePct > 12 ? 'BUYING' : imbalancePct < -12 ? 'SELLING' : 'BALANCED';
-  const pressureScore = clamp(Math.round(50 + imbalancePct * 1.1), 0, 100);
+  const candleVolSpikeRatio = avgVol20 > 0 ? lastBar.volume / avgVol20 : 1;
+
+  const hasLiveFlow = Boolean(orderFlow && orderFlow.source !== 'OHLCV_SYNTHETIC');
+  const liveBookPct = orderFlow ? orderFlow.bookImbalance * 100 : 0;
+  const liveCompositePct = orderFlow ? (orderFlow.tradeDeltaPct * 0.6 + liveBookPct * 0.4) : candleImbalancePct;
+  const imbalancePct = orderFlow
+    ? (hasLiveFlow ? liveCompositePct : liveCompositePct * 0.7 + candleImbalancePct * 0.3)
+    : candleImbalancePct;
+  const effectiveCumDelta = orderFlow ? orderFlow.cvdUsd : cumDelta;
+  const volSpikeRatio = orderFlow ? Math.max(candleVolSpikeRatio, orderFlow.volumeZScore || 0) : candleVolSpikeRatio;
+  const aggressiveFlow: 'BUYING' | 'SELLING' | 'BALANCED' = orderFlow
+    ? (orderFlow.flowBias === 'BULLISH' || imbalancePct > 12 ? 'BUYING' : orderFlow.flowBias === 'BEARISH' || imbalancePct < -12 ? 'SELLING' : 'BALANCED')
+    : (imbalancePct > 12 ? 'BUYING' : imbalancePct < -12 ? 'SELLING' : 'BALANCED');
+  const pressureScore = orderFlow
+    ? clamp(Math.round(orderFlow.flowBias === 'NEUTRAL' ? 50 + imbalancePct * 0.6 : orderFlow.flowConfidence), 0, 100)
+    : clamp(Math.round(50 + imbalancePct * 1.1), 0, 100);
 
   // Historical Volatility (log return std dev * sqrt(252))
   const rets: number[] = [];
@@ -538,7 +577,37 @@ export function buildQuantIntelligence(params: {
     reason: riskVeto ? `VETO: ${riskReasons[0]}` : `Clear (${round(riskSnapshot.portfolioHeatPercent, 2)}% heat, ${rrRatio}:1 R:R)`
   };
 
-  const fallbackAgents6 = [agentMomentum, agentLiquidity, agentStructure, agentVwap, agentVolatility, agentRisk];
+  const ofBias: QuantBias = orderFlow
+    ? (orderFlow.flowBias === 'BULLISH' ? 'BULLISH' : orderFlow.flowBias === 'BEARISH' ? 'BEARISH' : 'NEUTRAL')
+    : (imbalancePct > 14 ? 'BULLISH' : imbalancePct < -14 ? 'BEARISH' : 'NEUTRAL');
+  const ofConf = orderFlow
+    ? orderFlow.flowConfidence
+    : clamp(Math.round(50 + Math.abs(imbalancePct) * 0.9), 30, 85);
+  const agentOrderFlow: SpecializedAgentReport = {
+    id: 'orderflow',
+    name: 'Order Flow Agent',
+    role: 'L2 DOM · CVD · MCP · Absorption',
+    state: orderFlow?.microstructureSignal || aggressiveFlow,
+    bias: ofBias,
+    confidence: ofConf,
+    weight: hasLiveFlow ? 0.22 : 0.14,
+    decision: ofBias === 'BULLISH' && ofConf >= 60 ? 'BUY' : ofBias === 'BEARISH' && ofConf >= 60 ? 'SELL' : 'WAIT',
+    evidence: orderFlow
+      ? [
+          `Source: ${orderFlow.source}${orderFlow.liveVenuesCount ? ` (${orderFlow.liveVenuesCount}v)` : ''}`,
+          `Book Imb ${round(orderFlow.bookImbalance * 100, 1)}% · Delta ${round(orderFlow.tradeDeltaPct, 1)}%`,
+          `Whales ${orderFlow.whaleBuyCount}B/${orderFlow.whaleSellCount}S · ${orderFlow.cvdDivergence}`
+        ]
+      : [`OHLCV Flow Imbalance ${round(imbalancePct, 1)}%`, `RVOL ${round(volSpikeRatio, 2)}x`],
+    conditions: orderFlow
+      ? [orderFlow.microstructureSignal, ...(orderFlow.mcpSignals || []).slice(0, 2)]
+      : ['Fallback OHLCV delta estimation'],
+    opportunities: ofBias !== 'NEUTRAL' ? [`${ofBias} live order flow alignment`] : [],
+    risks: orderFlow?.liqCascade ? ['Liquidation cascade active — heightened slippage risk'] : [],
+    reason: orderFlow ? orderFlow.summary : `OHLCV delta ${round(imbalancePct, 1)}% (${aggressiveFlow})`
+  };
+
+  const fallbackAgents6 = [agentMomentum, agentLiquidity, agentStructure, agentVwap, agentOrderFlow, agentRisk];
   const agents6: SpecializedAgentReport[] = (council && council.votes && council.votes.length === 6)
     ? council.votes.map((v, idx) => ({
         id: ['structure', 'liquidity', 'technical', 'price_action', 'risk', 'director'][idx] || `agent_${idx + 1}`,
@@ -557,8 +626,8 @@ export function buildQuantIntelligence(params: {
       }))
     : fallbackAgents6;
 
-  // --- Council Aggregation & Probabilities ---
-  const directionalAgents = [agentMomentum, agentLiquidity, agentStructure, agentVwap];
+  // --- Council Aggregation & Probabilities (including Live Order Flow Agent) ---
+  const directionalAgents = [agentMomentum, agentLiquidity, agentStructure, agentVwap, agentOrderFlow];
   let bullWeight = 0;
   let bearWeight = 0;
   let totalDirWeight = 0;
@@ -604,7 +673,7 @@ export function buildQuantIntelligence(params: {
 
   const decisionDrivers: string[] = [];
   if (riskVeto) decisionDrivers.push(`VETO: ${riskReasons[0]}`);
-  else if (finalDecision !== 'WAIT') decisionDrivers.push(`${maxAligned}/4 directional agents aligned ${finalDecision}`);
+  else if (finalDecision !== 'WAIT') decisionDrivers.push(`${maxAligned}/${directionalAgents.length} directional agents aligned ${finalDecision}`);
   else decisionDrivers.push(`Waiting for >=2 aligned agents & >=58% probability (currently ${agentAgreementPct}% aligned)`);
 
   // --- Event-Driven Market Events ---
@@ -696,6 +765,54 @@ export function buildQuantIntelligence(params: {
       impact: extremeVol ? 'Triggers Risk Sentinel WAIT gate' : 'Widen stop-loss distance'
     });
   }
+  if (orderFlow && orderFlow.flowBias !== 'NEUTRAL' && orderFlow.flowConfidence >= 64) {
+    events.push({
+      id: `of-imb-${lastBar.timestamp}`,
+      timestamp: orderFlow.timestamp || lastBar.timestamp,
+      type: 'ORDER_FLOW_IMBALANCE',
+      severity: orderFlow.flowConfidence >= 76 ? 'HIGH' : 'MEDIUM',
+      bias: orderFlow.flowBias,
+      title: `Live Order Flow ${orderFlow.flowBias} (${orderFlow.flowConfidence}%)`,
+      explanation: orderFlow.summary,
+      impact: `${orderFlow.microstructureSignal} (${orderFlow.source})`
+    });
+  }
+  if (orderFlow && orderFlow.absorptionBias && orderFlow.absorptionBias !== 'NONE') {
+    events.push({
+      id: `of-abs-${lastBar.timestamp}`,
+      timestamp: orderFlow.timestamp || lastBar.timestamp,
+      type: 'ABSORPTION_EVENT',
+      severity: 'HIGH',
+      bias: orderFlow.absorptionBias,
+      title: `${orderFlow.absorptionBias === 'BULLISH' ? 'Bid' : 'Ask'} Absorption Detected`,
+      explanation: orderFlow.microstructureSignal,
+      impact: 'Passive liquidity absorbing aggressive market orders'
+    });
+  }
+  if (orderFlow && orderFlow.cvdDivergence !== 'ALIGNED') {
+    events.push({
+      id: `of-div-${lastBar.timestamp}`,
+      timestamp: orderFlow.timestamp || lastBar.timestamp,
+      type: 'CVD_DIVERGENCE',
+      severity: 'MEDIUM',
+      bias: orderFlow.cvdDivergence === 'BULLISH_DIVERGENCE' ? 'BULLISH' : 'BEARISH',
+      title: `Spot vs Perp ${orderFlow.cvdDivergence.replace('_', ' ')}`,
+      explanation: `Spot CVD ${orderFlow.spotCvdUsd ?? 0} vs Perp CVD ${orderFlow.perpCvdUsd ?? 0}`,
+      impact: 'Spot leading or diverging from leveraged perp flow'
+    });
+  }
+  if (orderFlow?.liqCascade) {
+    events.push({
+      id: `of-liq-${lastBar.timestamp}`,
+      timestamp: orderFlow.timestamp || lastBar.timestamp,
+      type: 'LIQUIDATION_CASCADE',
+      severity: 'HIGH',
+      bias: (orderFlow.longLiq5mUsd || 0) > (orderFlow.shortLiq5mUsd || 0) ? 'BEARISH' : 'BULLISH',
+      title: '5m Liquidation Cascade Active',
+      explanation: `Longs $${Math.round((orderFlow.longLiq5mUsd || 0) / 1000)}K · Shorts $${Math.round((orderFlow.shortLiq5mUsd || 0) / 1000)}K`,
+      impact: 'Forced liquidations driving short-term volatility'
+    });
+  }
   if (riskVeto) {
     events.push({
       id: `veto-${lastBar.timestamp}`,
@@ -711,16 +828,20 @@ export function buildQuantIntelligence(params: {
 
   // --- 3-Level AI Narrative ---
   const consensusBias = bullishProbability > bearishProbability + 5 ? 'BULLISH' : bearishProbability > bullishProbability + 5 ? 'BEARISH' : 'NEUTRAL';
-  const quickNar = `${symbol} (${timeframe}) — ${finalDecision} · ${consensusBias} (${agentAgreementPct}% agreement) · ${vwapPos} VWAP · ${volState} volatility.`;
+  const flowSummaryLine = orderFlow
+    ? `Order Flow (${orderFlow.source}${orderFlow.liveVenuesCount ? ` · ${orderFlow.liveVenuesCount} venues` : ''}): ${orderFlow.summary} [${orderFlow.microstructureSignal}].`
+    : `Order Flow (OHLCV): ${round(imbalancePct, 1)}% (${aggressiveFlow}).`;
+  const quickNar = `${symbol} (${timeframe}) — ${finalDecision} · ${consensusBias} (${agentAgreementPct}% agreement) · Flow ${ofBias} (${round(imbalancePct, 1)}%) · ${vwapPos} VWAP.`;
   const detailedNar = [
     `${symbol} is in ${regimeLabel} (${volState} volatility, ATR ${round(atrPct, 2)}%).`,
+    flowSummaryLine,
     `VWAP Agent: price trading ${vwapPos.toLowerCase()} session VWAP (${round(currentVwap, 2)}, ${vwapDevPct >= 0 ? '+' : ''}${round(vwapDevPct, 2)}%).`,
     `Liquidity Agent: ${agentLiquidity.reason}.`,
     `Momentum Agent: ${agentMomentum.reason}.`,
     `Council Consensus: ${consensusBias} (${bullishProbability}% bull / ${bearishProbability}% bear).`,
     `Risk Sentinel: ${executionPermission === 'GRANTED' ? `APPROVED (${finalDecision})` : `${finalDecision} — ${riskVeto ? riskReasons[0] : 'awaiting higher confluence'}`}.`
   ].join(' ');
-  const expertNar = `SYMBOL=${symbol} TF=${timeframe} · FEED=${freshnessLabel} · SCORE=${weightedScore}/100 · P(BULL)=${bullishProbability}% P(BEAR)=${bearishProbability}% · AGREEMENT=${agentAgreementPct}% · ROC10=${round(roc10, 2)}% ACCEL=${round(momAccel, 2)}% · FLOW_IMBAL=${round(imbalancePct, 1)}% RVOL=${round(volSpikeRatio, 2)}x · VWAP=${round(currentVwap, 2)} (${round(vwapDevPct, 2)}%) · KALMAN_FAIR=${round(kalmanFairPrice, 2)} Z=${round(kalmanZScore, 2)} · ATR=${round(currentAtr, 3)} (${round(atrPct, 2)}%, ${round(atrRatio, 2)}x) HV=${round(hvPct, 1)}% · RSI14=${round(currentRsi, 1)} ADX14=${round(currentAdx, 1)} · STRUCT=${struct.bias}/${struct.event} · HEAT=${round(riskSnapshot.portfolioHeatPercent, 2)}%/${maxPortfolioHeatPct}% · PERMISSION=${executionPermission}`;
+  const expertNar = `SYMBOL=${symbol} TF=${timeframe} · FEED=${freshnessLabel} · SCORE=${weightedScore}/100 · P(BULL)=${bullishProbability}% P(BEAR)=${bearishProbability}% · AGREEMENT=${agentAgreementPct}% · ROC10=${round(roc10, 2)}% ACCEL=${round(momAccel, 2)}% · FLOW_SRC=${orderFlow?.source ?? 'OHLCV'} FLOW_IMBAL=${round(imbalancePct, 1)}% BOOK_IMB=${orderFlow ? round(orderFlow.bookImbalance * 100, 1) : 0}% CVD=${Math.round(effectiveCumDelta)} RVOL=${round(volSpikeRatio, 2)}x · VWAP=${round(currentVwap, 2)} (${round(vwapDevPct, 2)}%) · KALMAN_FAIR=${round(kalmanFairPrice, 2)} Z=${round(kalmanZScore, 2)} · ATR=${round(currentAtr, 3)} (${round(atrPct, 2)}%, ${round(atrRatio, 2)}x) HV=${round(hvPct, 1)}% · RSI14=${round(currentRsi, 1)} ADX14=${round(currentAdx, 1)} · STRUCT=${struct.bias}/${struct.event} · HEAT=${round(riskSnapshot.portfolioHeatPercent, 2)}%/${maxPortfolioHeatPct}% · PERMISSION=${executionPermission}`;
 
   return {
     generatedAt: now,
@@ -741,10 +862,30 @@ export function buildQuantIntelligence(params: {
       },
       orderFlow: {
         buySellImbalancePct: round(imbalancePct, 1),
-        cumulativeDelta: round(cumDelta, 2),
+        cumulativeDelta: round(effectiveCumDelta, 2),
         aggressiveFlow,
         pressureScore,
-        volumeSpikeRatio: round(volSpikeRatio, 2)
+        volumeSpikeRatio: round(volSpikeRatio, 2),
+        source: orderFlow?.source ?? 'OHLCV_SYNTHETIC',
+        flowBias: orderFlow?.flowBias ?? 'NEUTRAL',
+        flowConfidence: orderFlow?.flowConfidence ?? pressureScore,
+        bookImbalancePct: orderFlow ? round(orderFlow.bookImbalance * 100, 1) : 0,
+        depthSkew10bpPct: orderFlow && typeof orderFlow.depthSkew10bp === 'number' ? round(orderFlow.depthSkew10bp * 100, 1) : 0,
+        spotCvdUsd: orderFlow?.spotCvdUsd ?? null,
+        perpCvdUsd: orderFlow?.perpCvdUsd ?? null,
+        cvdDivergence: orderFlow?.cvdDivergence ?? 'ALIGNED',
+        takerBuySellRatio: orderFlow?.takerBuySellRatio ?? null,
+        fundingRatePct: orderFlow?.fundingRatePct ?? null,
+        openInterestUsd: orderFlow?.openInterestUsd ?? null,
+        whaleBuyCount: orderFlow?.whaleBuyCount ?? 0,
+        whaleSellCount: orderFlow?.whaleSellCount ?? 0,
+        absorptionBias: orderFlow?.absorptionBias ?? 'NONE',
+        icebergBias: orderFlow?.icebergBias ?? 'NONE',
+        microstructureSignal: orderFlow?.microstructureSignal ?? 'OHLCV Bar Delta',
+        liveVenuesCount: orderFlow?.liveVenuesCount ?? 0,
+        liqCascade: Boolean(orderFlow?.liqCascade),
+        pcrOi: orderFlow?.pcrOi ?? null,
+        maxPainStrike: orderFlow?.maxPainStrike ?? null
       },
       vwap: {
         currentVwap: round(currentVwap, 4),

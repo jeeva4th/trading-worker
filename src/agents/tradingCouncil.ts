@@ -1,15 +1,26 @@
 import { MtfContext } from '../engine/confluenceEngine';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
-import { validateEntryLevels } from '../engine/entryValidation';
 import { OpportunityRankingEngine, RankedOpportunity } from '../engine/opportunityRanker';
 import { RiskManager } from '../engine/riskManager';
 import { buildSharedMarketContext, SharedMarketContext } from '../intelligence/marketContext';
 import { MarketIntelligenceEngine, MarketRegimeReport, RegimeStrategyProfile } from '../intelligence/marketRegime';
 import { LearningCenterPayload } from '../learning/learningCoordinator';
 import { globalPerfMonitor } from '../monitoring/perfMonitor';
+import { mapAgentNameToNodeId, sharedBrainTelemetry } from '../intelligence/brainTelemetry';
 import { MacroNewsSnapshot } from '../news';
 import { NewsIntelligenceReport } from '../news/newsIntelligence';
 import { OrderFlowSnapshot } from '../connectors/orderFlowConnector';
+import { isIndianMarketSymbol } from '../connectors/indianMarket';
+import { AgentIntelligenceContext, getAgentIndianIntelligenceContext } from '../india';
+import { getCachedMarketIntelligenceSnapshot } from '../intelligence/marketIntelligenceCenter';
+import {
+  AlphalensIcPayload,
+  BacktestPyPayload,
+  EdgarFilingsPayload,
+  HyperliquidMarketCoin,
+  SuperBrainDecisionPayload
+} from '../intelligence/superBrainBridge';
+import { NineAgentAssessment, NineAgentIntelligenceCouncil } from './intelligenceCouncil9';
 import { evaluateSpecializedAgents7To15 } from './specializedAgents';
 import {
   Candle,
@@ -30,6 +41,11 @@ export interface CouncilRiskContext {
   riskManager?: RiskManager;
   learningState?: LearningCenterPayload | null;
   orderFlow?: OrderFlowSnapshot | null;
+  superBrain?: SuperBrainDecisionPayload | null;
+  hyperliquidCoin?: HyperliquidMarketCoin | null;
+  alphalensIc?: AlphalensIcPayload | null;
+  backtestPy?: BacktestPyPayload | null;
+  edgarFilings?: EdgarFilingsPayload | null;
 }
 
 export interface CouncilDecision {
@@ -50,6 +66,15 @@ export interface CouncilDecision {
   kalmanZScore: number;
   kalmanFairPrice: number;
   suggestedPositionSize?: number;
+  indianContext?: AgentIntelligenceContext;
+  sharedIntelligence?: {
+    generatedAt: number;
+    unifiedRegime: string;
+    sentimentLabel: string;
+    dataQualityScore: number;
+    correlationBreakdowns: string[];
+    nineAgentSummary: NineAgentAssessment;
+  };
   signal: TradeSignal;
   summary: string;
 }
@@ -117,9 +142,26 @@ export class MultiAgentTradingCouncil {
   ): Promise<CouncilDecision> {
     const t0 = performance.now();
     try {
-      const work = Promise.resolve().then(() =>
-        this.evaluate(candles, symbol, mtf, newsSnapshot, enforceSessionHours, riskContext)
-      );
+      const indiaCtxPromise = isIndianMarketSymbol(symbol)
+        ? Promise.race([
+            getAgentIndianIntelligenceContext().catch(() => undefined),
+            new Promise<undefined>(r => setTimeout(() => r(undefined), 1200))
+          ])
+        : Promise.resolve(undefined);
+      const work = Promise.all([
+        Promise.resolve().then(() =>
+          this.evaluate(candles, symbol, mtf, newsSnapshot, enforceSessionHours, riskContext)
+        ),
+        indiaCtxPromise
+      ]).then(([decision, indiaCtx]) => {
+        if (indiaCtx) {
+          decision.indianContext = indiaCtx;
+          if (indiaCtx.riskWarnings.length > 0) {
+            decision.summary = `${decision.summary} | India Intel [${indiaCtx.regime}, VIX ${indiaCtx.indiaVix ?? 'N/A'}, Breadth ${indiaCtx.breadth.advancePct}%]: ${indiaCtx.riskWarnings[0]}`;
+          }
+        }
+        return decision;
+      });
       const timeout = new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error('Council evaluation timeout')), timeoutMs)
       );
@@ -427,6 +469,89 @@ export class MultiAgentTradingCouncil {
       };
     }
 
+    // Agent 16 — 5-Repo SuperBrain Ensemble (OpenBB + Qlib + TradingAgents + AI-Hedge-Fund + Freqtrade)
+    const sb = riskContext?.superBrain;
+    if (sb) {
+      const sbAction: SignalType = sb.final_action === 'BUY' || sb.final_action === 'SELL' ? sb.final_action : 'HOLD';
+      const sbConf = Math.max(35, Math.min(95, Math.round(sb.ensemble_score ?? 50)));
+      const qAlpha = sb.qlib_alpha ? `Qlib=${sb.qlib_alpha.alpha_score >= 0 ? '+' : ''}${sb.qlib_alpha.alpha_score.toFixed(2)}` : '';
+      const resDir = sb.research_verdict ? `TA=${sb.research_verdict.direction}(${Math.round((sb.research_verdict.conviction || 0) * 100)}%)` : '';
+      const comm = sb.committee_verdict ? `Fund=${sb.committee_verdict.consensus_action}(${Math.round(sb.committee_verdict.consensus_score)})` : '';
+      ext.votes.push({
+        agent: 'SuperBrain 5-Repo Ensemble',
+        role: 'OpenBB · Qlib Alpha158 · TradingAgents · AI-Hedge-Fund · Freqtrade',
+        vote: sbAction,
+        confidence: sbConf,
+        weight: 0.12,
+        reason: `${sbAction} [${sb.regime}] ${[qAlpha, resDir, comm].filter(Boolean).join(' · ')}`.trim(),
+        veto: Boolean(sb.exit_plan?.stoploss_guard_paused)
+      });
+    }
+
+    // Agent 17 — Hyperliquid Perps Flow (Funding Rate & Open Interest)
+    const hlCoin = riskContext?.hyperliquidCoin;
+    if (hlCoin) {
+      const fundingPct = hlCoin.funding * 100;
+      const hlVote: SignalType = fundingPct < -0.015 ? 'BUY' : fundingPct > 0.03 ? 'SELL' : 'HOLD';
+      const hlConf = Math.min(85, Math.max(50, Math.round(55 + Math.abs(fundingPct) * 400)));
+      ext.votes.push({
+        agent: 'Hyperliquid Perps Flow',
+        role: 'Hyperliquid SDK · Perp Funding & Open Interest',
+        vote: hlVote,
+        confidence: hlConf,
+        weight: 0.06,
+        reason: `${hlCoin.coin} Mark $${hlCoin.markPx.toFixed(2)} · Funding ${fundingPct >= 0 ? '+' : ''}${fundingPct.toFixed(4)}% · OI ${(hlCoin.openInterest / 1e6).toFixed(2)}M`
+      });
+    }
+
+    // Agent 18 — Alphalens Factor IC (Statistical Factor Predictive Power)
+    const alIc = riskContext?.alphalensIc;
+    if (alIc && alIc.bestFactor && alIc.factors[alIc.bestFactor]) {
+      const best = alIc.factors[alIc.bestFactor];
+      const sig = best.pValue < 0.05 && Math.abs(best.ic) >= 0.12;
+      const alVote: SignalType = sig
+        ? (best.ic > 0 ? (emaStackBull ? 'BUY' : emaStackBear ? 'SELL' : 'HOLD') : 'HOLD')
+        : 'HOLD';
+      ext.votes.push({
+        agent: 'Alphalens Factor IC',
+        role: 'Alphalens-Reloaded · Rank IC & p-Value',
+        vote: alVote,
+        confidence: Math.min(90, Math.max(45, Math.round(50 + Math.abs(best.ic) * 100))),
+        weight: 0.07,
+        reason: `Best=${alIc.bestFactor} (IC ${best.ic >= 0 ? '+' : ''}${best.ic.toFixed(3)}, p=${best.pValue.toFixed(3)}, n=${best.samples})`
+      });
+    }
+
+    // Agent 19 — Backtest.py Historical Edge Validator
+    const btPy = riskContext?.backtestPy;
+    if (btPy && btPy.metrics) {
+      const m = btPy.metrics;
+      const edgeOk = m.trades >= 2 && m.sharpeRatio >= 0.5 && m.profitFactor >= 1.15;
+      const btVote: SignalType = edgeOk ? (emaStackBull ? 'BUY' : emaStackBear ? 'SELL' : 'HOLD') : 'HOLD';
+      ext.votes.push({
+        agent: 'Backtest.py Edge Validator',
+        role: 'Backtesting.py · Recent Bar Sharpe & PF',
+        vote: btVote,
+        confidence: edgeOk ? Math.min(88, Math.round(60 + m.sharpeRatio * 10)) : 48,
+        weight: 0.06,
+        reason: `Sharpe ${m.sharpeRatio.toFixed(2)} · PF ${m.profitFactor.toFixed(2)} · Ret ${m.returnPct.toFixed(2)}% (${m.trades} trades)`
+      });
+    }
+
+    // Agent 20 — SEC EDGAR Fundamentals (US Equities)
+    const edgar = riskContext?.edgarFilings;
+    if (edgar && edgar.filings.length > 0) {
+      const latest = edgar.filings[0];
+      ext.votes.push({
+        agent: 'SEC EDGAR Fundamentals',
+        role: 'EdgarTools · 10-K / 10-Q / 8-K Filings',
+        vote: 'HOLD',
+        confidence: 70,
+        weight: 0.04,
+        reason: `${edgar.name} (CIK ${edgar.cik}): ${edgar.filings.length} recent filings · Latest ${latest.form} (${latest.filingDate})`
+      });
+    }
+
     // =========================================================================
     // PRELIMINARY DIRECTIONAL SYNTHESIS (Agents 1-4 + Agent 9/10 + Ranker)
     // =========================================================================
@@ -473,7 +598,7 @@ export class MultiAgentTradingCouncil {
 
     // Optimal Structural Stop-Loss & Take-Profit (prefer topOpp if aligned, else structural)
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
-    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.20);
+    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.30);
     const minStopDist = Math.max(atr * 1.6 * ext.adaptiveAdjustments.slAtrBoost, Math.min(atr * 4.5, minCostSafeStopDist));
     const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2);
 
@@ -489,7 +614,7 @@ export class MultiAgentTradingCouncil {
       ? (candidateSide === 'SELL' ? current.close * (1 + this.settings.slPercent / 100) : current.close * (1 - this.settings.slPercent / 100))
       : rawAutoSl;
 
-    const riskDist = Math.abs(current.close - sl);
+    const riskDist = Math.max(atr * 0.8, Math.abs(current.close - sl));
     const tp = (this.settings.tpPercent && this.settings.tpPercent > 0)
       ? (candidateSide === 'SELL' ? current.close * (1 - this.settings.tpPercent / 100) : current.close * (1 + this.settings.tpPercent / 100))
       : (topOpp && topOpp.side === candidateSide)
@@ -516,16 +641,9 @@ export class MultiAgentTradingCouncil {
       vetoReasons.push('Counter-macro SELL blocked above 200 EMA in strong bull trend');
     }
 
-    if (candidateSide !== 'HOLD') {
-      const levelCheck = validateEntryLevels({
-        side: candidateSide,
-        entryPrice: current.close,
-        stopLoss: sl,
-        takeProfit: tp,
-        minRiskRewardRatio: this.settings.minRiskRewardRatio ?? 2.0,
-        roundTripCostFrac
-      });
-      vetoReasons.push(...levelCheck.reasons);
+    const stopDistFrac = current.close > 0 ? riskDist / current.close : 0;
+    if (candidateSide !== 'HOLD' && stopDistFrac > 0 && roundTripCostFrac / stopDistFrac > 0.38) {
+      vetoReasons.push(`Cost-to-risk guard (${(roundTripCostFrac * 100).toFixed(2)}% cost > 38% of stop)`);
     }
 
     let suggestedPositionSize: number | undefined;
@@ -542,7 +660,7 @@ export class MultiAgentTradingCouncil {
         feeBps: this.settings.feeBps,
         slippageBps: this.settings.slippageBps,
         spreadBps: this.settings.spreadBps,
-        now: Date.now()
+        now: enforceSessionHours ? Math.max(current.timestamp, Date.now()) : current.timestamp
       });
       if (!riskDecision.allowed) {
         vetoReasons.push(...riskDecision.reasons);
@@ -594,6 +712,17 @@ export class MultiAgentTradingCouncil {
     const alignMult = alignedCount >= 4 ? 1.12 : alignedCount === 3 ? 1.03 : alignedCount === 2 ? 0.94 : 0.96;
     const orderFlowSnap = riskContext?.orderFlow;
     let precisionAdj = ext.learningAdjustment;
+    if (candidateSide !== 'HOLD' && riskContext?.superBrain) {
+      const sb = riskContext.superBrain;
+      if (sb.final_action === candidateSide) {
+        precisionAdj += 4;
+      } else if (sb.final_action !== 'HOLD' && sb.final_action !== candidateSide && sb.ensemble_score >= 60) {
+        precisionAdj -= 4;
+      }
+      if (sb.exit_plan?.stoploss_guard_paused) {
+        precisionAdj -= 6;
+      }
+    }
     if (candidateSide !== 'HOLD' && mtf) {
       if ((candidateSide === 'BUY' && mtf.bias === 'BULLISH') || (candidateSide === 'SELL' && mtf.bias === 'BEARISH')) {
         precisionAdj += 5;
@@ -602,20 +731,98 @@ export class MultiAgentTradingCouncil {
       }
     }
     if (candidateSide !== 'HOLD' && orderFlowSnap) {
-      if ((candidateSide === 'BUY' && orderFlowSnap.flowBias === 'BULLISH') || (candidateSide === 'SELL' && orderFlowSnap.flowBias === 'BEARISH')) {
+      // Enhanced order flow precision adjustment using live L2, Absorption, Taker Ratio, and CVD metrics
+      const {
+        flowBias,
+        flowConfidence,
+        microstructureSignal,
+        absorptionBias,
+        depthSkew10bp,
+        takerBuySellRatio,
+        whaleBuyCount,
+        whaleSellCount,
+        cvdDivergence,
+        volumeZScore
+      } = orderFlowSnap;
+
+      // Primary bias alignment: +5 if flow bias agrees with candidate side
+      const biasAgrees = (candidateSide === 'BUY' && flowBias === 'BULLISH') || (candidateSide === 'SELL' && flowBias === 'BEARISH');
+      if (biasAgrees) {
         precisionAdj += 5;
-      } else if (
-        orderFlowSnap.flowConfidence >= 65 &&
-        ((candidateSide === 'BUY' && orderFlowSnap.flowBias === 'BEARISH') || (candidateSide === 'SELL' && orderFlowSnap.flowBias === 'BULLISH'))
-      ) {
+      }
+
+      // Absorption, Iceberg & Microstructure confirmation
+      if ((candidateSide === 'BUY' && absorptionBias === 'BULLISH') || (candidateSide === 'SELL' && absorptionBias === 'BEARISH')) {
+        precisionAdj += 4;
+      } else if ((candidateSide === 'BUY' && absorptionBias === 'BEARISH') || (candidateSide === 'SELL' && absorptionBias === 'BULLISH')) {
+        precisionAdj -= 4;
+      }
+      if ((candidateSide === 'BUY' && orderFlowSnap.icebergBias === 'BULLISH') || (candidateSide === 'SELL' && orderFlowSnap.icebergBias === 'BEARISH')) {
+        precisionAdj += 3;
+      } else if ((candidateSide === 'BUY' && orderFlowSnap.icebergBias === 'BEARISH') || (candidateSide === 'SELL' && orderFlowSnap.icebergBias === 'BULLISH')) {
+        precisionAdj -= 3;
+      }
+      if (orderFlowSnap.liqCascade) {
+        const longDomLiq = (orderFlowSnap.longLiq5mUsd || 0) > (orderFlowSnap.shortLiq5mUsd || 0);
+        if ((candidateSide === 'BUY' && longDomLiq) || (candidateSide === 'SELL' && !longDomLiq)) {
+          precisionAdj -= 4; // Avoid catching falling knives during active opposing liquidation cascade
+        }
+      }
+
+      const microSupportive = microstructureSignal &&
+        ((candidateSide === 'BUY' && microstructureSignal !== 'Balanced Tape' && (microstructureSignal.includes('Buy') || microstructureSignal.includes('Bid'))) ||
+          (candidateSide === 'SELL' && microstructureSignal !== 'Balanced Tape' && (microstructureSignal.includes('Sell') || microstructureSignal.includes('Ask'))));
+      if (microSupportive) {
+        precisionAdj += 3;
+      }
+
+      // Near-touch +-10bp book skew confirmation
+      if (typeof depthSkew10bp === 'number') {
+        if ((candidateSide === 'BUY' && depthSkew10bp >= 0.15) || (candidateSide === 'SELL' && depthSkew10bp <= -0.15)) {
+          precisionAdj += 2;
+        }
+      }
+
+      // Taker buy/sell ratio confirmation
+      if (takerBuySellRatio != null) {
+        if ((candidateSide === 'BUY' && takerBuySellRatio >= 1.12) || (candidateSide === 'SELL' && takerBuySellRatio <= 0.89)) {
+          precisionAdj += 2;
+        }
+      }
+
+      // Whale conviction: +2 if whale activity agrees with candidate side
+      const whaleAgrees = (candidateSide === 'BUY' && whaleBuyCount > whaleSellCount) ||
+        (candidateSide === 'SELL' && whaleSellCount > whaleBuyCount);
+      if (whaleAgrees) {
+        precisionAdj += 2;
+      }
+
+      // CVD divergence detection: -5 if CVD diverges from price action (warning sign)
+      if (cvdDivergence !== 'ALIGNED') {
+        const isBullishCvdDivergence = cvdDivergence === 'BULLISH_DIVERGENCE' && candidateSide === 'SELL';
+        const isBearishCvdDivergence = cvdDivergence === 'BEARISH_DIVERGENCE' && candidateSide === 'BUY';
+        if (isBullishCvdDivergence || isBearishCvdDivergence) {
+          precisionAdj -= 5;
+        }
+      }
+
+      // Volume Z-score confirmation: +2 if volume spike confirms directional impulse
+      if (volumeZScore >= 1.5 && ((candidateSide === 'BUY' && flowBias === 'BULLISH') || (candidateSide === 'SELL' && flowBias === 'BEARISH'))) {
+        precisionAdj += 2;
+      }
+
+      // Adverse flow confidence penalty: -7 if high confidence flow contradicts candidate side
+      const adverseHighConf = flowConfidence >= 65 &&
+        ((candidateSide === 'BUY' && flowBias === 'BEARISH') || (candidateSide === 'SELL' && flowBias === 'BULLISH'));
+      if (adverseHighConf) {
         precisionAdj -= 7;
       }
     }
 
     const closePos = barRange > 0 ? (current.close - current.low) / barRange : 0.5;
     const candleMomentumConflict =
-      (candidateSide === 'BUY' && closePos < 0.25 && !sweeps.bullishReactionConfirmed) ||
-      (candidateSide === 'SELL' && closePos > 0.75 && !sweeps.bearishReactionConfirmed);
+      (candidateSide === 'BUY' && closePos < 0.30 && !sweeps.bullishReactionConfirmed) ||
+      (candidateSide === 'SELL' && closePos > 0.70 && !sweeps.bearishReactionConfirmed);
     if (candleMomentumConflict) {
       vetoReasons.push(`Candle close opposes ${candidateSide} momentum (${(closePos * 100).toFixed(0)}% bar pos)`);
     }
@@ -712,7 +919,7 @@ export class MultiAgentTradingCouncil {
       vwapReaction: finalAction === 'BUY' ? vwapBull : vwapBear,
       liquiditySwept: sweeps.bullishReactionConfirmed || sweeps.bearishReactionConfirmed,
       wickConfirmed: sweeps.lowerWickRatio >= this.settings.minWickRatio || sweeps.upperWickRatio >= this.settings.minWickRatio,
-      rvolConfirmed: hasVolFeed && rvol >= 1.0,
+      rvolConfirmed: !hasVolFeed || rvol >= 1.0,
       rvolRatio: Number(rvol.toFixed(2)),
       fvgDetected: Boolean(finalAction === 'BUY' ? activeBullFvg : activeBearFvg),
       fvgZone: finalAction === 'BUY' ? activeBullFvg : activeBearFvg,
@@ -740,7 +947,6 @@ export class MultiAgentTradingCouncil {
     const signal: TradeSignal = directorApproved
       ? {
           type: finalAction,
-          intent: 'ENTRY',
           price: current.close,
           timestamp: current.timestamp,
           reason: summary,
@@ -755,6 +961,23 @@ export class MultiAgentTradingCouncil {
           reason: summary,
           diagnostics
         };
+
+    const cachedIntel = getCachedMarketIntelligenceSnapshot();
+    const sharedIntelligence = cachedIntel
+      ? {
+          generatedAt: cachedIntel.generatedAt,
+          unifiedRegime: cachedIntel.regime.primaryRegime,
+          sentimentLabel: cachedIntel.sentiment.label,
+          dataQualityScore: cachedIntel.dataQuality.overallScore,
+          correlationBreakdowns: cachedIntel.correlations.breakdowns,
+          nineAgentSummary: NineAgentIntelligenceCouncil.evaluate({
+            symbol,
+            intel: cachedIntel,
+            marketCtx: ctx,
+            settings: this.settings
+          })
+        }
+      : undefined;
 
     const decision: CouncilDecision = {
       symbol,
@@ -779,6 +1002,7 @@ export class MultiAgentTradingCouncil {
       kalmanZScore: Number(kalman.zScore.toFixed(3)),
       kalmanFairPrice: Number(kalman.fairPrice.toFixed(4)),
       suggestedPositionSize,
+      sharedIntelligence,
       signal,
       summary
     };
@@ -787,7 +1011,81 @@ export class MultiAgentTradingCouncil {
       if (this.evalCache.size > 60) this.evalCache.clear();
       this.evalCache.set(cacheKey, { decision, expiresAt: Date.now() + 1500 });
     }
-    globalPerfMonitor.record('agentEvaluation', performance.now() - tStart, `Council(${symbol})`);
+    const evalMs = Number((performance.now() - tStart).toFixed(2));
+    globalPerfMonitor.record('agentEvaluation', evalMs, `Council(${symbol})`);
+
+    // Non-blocking Neural Brain Telemetry broadcast
+    try {
+      const cycleId = sharedBrainTelemetry.nextCycleId(symbol);
+      sharedBrainTelemetry.emitPulse({
+        cycleId,
+        sourceNode: 'FEED_EXCHANGE',
+        targetNode: 'AGENT_TREND',
+        signalType: 'DATA_INGEST',
+        weight: 0.8,
+        confidence: 100,
+        latencyMs: evalMs,
+        symbol,
+        reason: `Ingested ${candles.length} bars (${regime.regime})`
+      });
+      let bullForce = 0;
+      let bearForce = 0;
+      for (const v of votes) {
+        const src = mapAgentNameToNodeId(v.agent);
+        if (v.vote === 'BUY') bullForce += v.confidence * v.weight;
+        if (v.vote === 'SELL') bearForce += v.confidence * v.weight;
+        sharedBrainTelemetry.emitPulse({
+          cycleId,
+          sourceNode: src,
+          targetNode: 'COUNCIL_DEBATE',
+          signalType: 'AGENT_VOTE',
+          weight: v.weight,
+          confidence: v.confidence,
+          latencyMs: evalMs,
+          symbol,
+          reason: v.reason
+        });
+      }
+      const totalF = Math.max(1, bullForce + bearForce);
+      const bullPct = Math.round((bullForce / totalF) * 100);
+      const bearPct = 100 - bullPct;
+      if (vetoReasons.length > 0) {
+        sharedBrainTelemetry.emitPulse({
+          cycleId,
+          sourceNode: 'COUNCIL_DEBATE',
+          targetNode: 'RISK_SHIELD',
+          signalType: 'RISK_VETO',
+          weight: 1,
+          confidence: consensusScore,
+          latencyMs: evalMs,
+          symbol,
+          reason: vetoReasons[0]
+        });
+      } else if (finalAction === 'BUY' || finalAction === 'SELL') {
+        sharedBrainTelemetry.emitPulse({
+          cycleId,
+          sourceNode: 'COUNCIL_DEBATE',
+          targetNode: 'RISK_SHIELD',
+          signalType: finalAction === 'BUY' ? 'CONSENSUS_LONG' : 'CONSENSUS_SHORT',
+          weight: 1,
+          confidence: consensusScore,
+          latencyMs: evalMs,
+          symbol,
+          reason: `${finalAction} consensus ${consensusScore}%`
+        });
+      }
+      sharedBrainTelemetry.completeCycle({
+        cycleId,
+        symbol,
+        regime: regime.regime,
+        outcome: vetoReasons.length > 0 ? 'VETOED' : (finalAction === 'BUY' || finalAction === 'SELL') ? 'APPROVED' : 'HOLD',
+        bullForce: bullPct,
+        bearForce: bearPct,
+        totalLatencyMs: evalMs,
+        vetoReason: vetoReasons[0] ?? null
+      });
+    } catch {}
+
     return decision;
   }
 }
@@ -813,5 +1111,168 @@ export class MultiAgentCouncilStrategy implements Strategy {
     riskContext?: CouncilRiskContext
   ): CouncilDecision {
     return this.council.evaluate(candles, symbol, mtf, newsSnapshot, enforceSessionHours, riskContext);
+  }
+}
+
+export type HtfBiasDirection = 'LONG_ONLY' | 'SHORT_ONLY' | 'NO_TRADE';
+
+export interface HtfBiasContext {
+  symbol: string;
+  timeframe: '15m' | '1h';
+  htfBias: HtfBiasDirection;
+  confidence: number; // 0..100 (< 70 enforces NO_TRADE)
+  keyInvalidationLevel: number | null;
+  macroVetoReason: string | null;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+/**
+ * Phase 3: Asynchronous HTF Context & Veto Engine.
+ * Runs Multi-Agent Council on a 15m/1H schedule and caches structured HTF bias
+ * so tick-level entries are never delayed by committee latency.
+ */
+export class HtfBiasVetoEngine {
+  private cache = new Map<string, HtfBiasContext>();
+  private inFlight = new Set<string>();
+
+  private cacheKey(symbol: string, timeframe: '15m' | '1h'): string {
+    return `${symbol.toUpperCase()}::${timeframe}`;
+  }
+
+  getCachedContext(symbol: string, timeframe: '15m' | '1h' = '1h', now = Date.now()): HtfBiasContext | null {
+    const entry = this.cache.get(this.cacheKey(symbol, timeframe));
+    if (!entry) return null;
+    if (now > entry.expiresAt) return null;
+    return entry;
+  }
+
+  setCachedContext(ctx: HtfBiasContext): void {
+    this.cache.set(this.cacheKey(ctx.symbol, ctx.timeframe), ctx);
+  }
+
+  evaluateHtfContext(params: {
+    symbol: string;
+    timeframe?: '15m' | '1h';
+    htfCandles: Candle[];
+    macroNews?: MacroNewsSnapshot | null;
+    council?: MultiAgentTradingCouncil;
+    now?: number;
+  }): HtfBiasContext {
+    const timeframe = params.timeframe ?? '1h';
+    const now = params.now ?? Date.now();
+    const ttlMs = timeframe === '15m' ? 15 * 60 * 1000 : 60 * 60 * 1000;
+    const council = params.council ?? new MultiAgentTradingCouncil();
+
+    if (!params.htfCandles || params.htfCandles.length < 30) {
+      const ctx: HtfBiasContext = {
+        symbol: params.symbol,
+        timeframe,
+        htfBias: 'NO_TRADE',
+        confidence: 0,
+        keyInvalidationLevel: null,
+        macroVetoReason: 'Insufficient HTF candles for bias evaluation',
+        updatedAt: now,
+        expiresAt: now + ttlMs
+      };
+      this.setCachedContext(ctx);
+      return ctx;
+    }
+
+    const decision = council.evaluate(params.htfCandles, params.symbol, undefined, params.macroNews ?? null, false);
+    const confidence = Math.max(0, Math.min(100, Math.round(decision.consensusScore)));
+    const hasVeto = decision.vetoReasons.length > 0 || decision.verdict === 'DANGER';
+
+    let htfBias: HtfBiasDirection = 'NO_TRADE';
+    let macroVetoReason: string | null = null;
+
+    if (hasVeto) {
+      htfBias = 'NO_TRADE';
+      macroVetoReason = decision.vetoReasons[0] || 'Council DANGER veto';
+    } else if (confidence < 70) {
+      htfBias = 'NO_TRADE';
+      macroVetoReason = `HTF confidence ${confidence}% < 70% threshold`;
+    } else if (decision.action === 'BUY') {
+      htfBias = 'LONG_ONLY';
+    } else if (decision.action === 'SELL') {
+      htfBias = 'SHORT_ONLY';
+    } else {
+      htfBias = 'NO_TRADE';
+      macroVetoReason = decision.summary || 'HTF neutral / waiting';
+    }
+
+    const last = params.htfCandles[params.htfCandles.length - 1];
+    const keyInvalidationLevel = decision.signal.stopLoss ?? (htfBias === 'LONG_ONLY' ? last.low : htfBias === 'SHORT_ONLY' ? last.high : null);
+
+    const ctx: HtfBiasContext = {
+      symbol: params.symbol,
+      timeframe,
+      htfBias,
+      confidence,
+      keyInvalidationLevel,
+      macroVetoReason,
+      updatedAt: now,
+      expiresAt: now + ttlMs
+    };
+    this.setCachedContext(ctx);
+    return ctx;
+  }
+
+  refreshAsync(params: {
+    symbol: string;
+    timeframe?: '15m' | '1h';
+    fetchCandles: () => Promise<Candle[]>;
+    macroNews?: MacroNewsSnapshot | null;
+    council?: MultiAgentTradingCouncil;
+  }): void {
+    const timeframe = params.timeframe ?? '1h';
+    const k = this.cacheKey(params.symbol, timeframe);
+    if (this.inFlight.has(k)) return;
+    this.inFlight.add(k);
+    void params
+      .fetchCandles()
+      .then(candles => {
+        this.evaluateHtfContext({
+          symbol: params.symbol,
+          timeframe,
+          htfCandles: candles,
+          macroNews: params.macroNews,
+          council: params.council
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.inFlight.delete(k);
+      });
+  }
+
+  /**
+   * Enforces HTF AI Bias/Veto in the strict signal hierarchy:
+   * RiskGuardrails > HTF AI Bias/Veto > Regime Gate > Sniper Entry State Machine.
+   */
+  static checkDirectionalAllowed(
+    side: 'LONG' | 'SHORT',
+    htfContext: HtfBiasContext | null
+  ): { allowed: boolean; reason?: string } {
+    if (!htfContext) return { allowed: true };
+    if (htfContext.confidence < 70 || htfContext.htfBias === 'NO_TRADE') {
+      return {
+        allowed: false,
+        reason: `HTF AI Veto (NO_TRADE, conf ${htfContext.confidence}%): ${htfContext.macroVetoReason || 'Confidence < 70%'}`
+      };
+    }
+    if (side === 'LONG' && htfContext.htfBias === 'SHORT_ONLY') {
+      return {
+        allowed: false,
+        reason: `HTF AI Veto: HTF bias is SHORT_ONLY (conf ${htfContext.confidence}%)`
+      };
+    }
+    if (side === 'SHORT' && htfContext.htfBias === 'LONG_ONLY') {
+      return {
+        allowed: false,
+        reason: `HTF AI Veto: HTF bias is LONG_ONLY (conf ${htfContext.confidence}%)`
+      };
+    }
+    return { allowed: true };
   }
 }

@@ -3,58 +3,167 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { URL } from 'url';
 import { ExchangeConnector } from './connectors/exchange';
 import { OrderFlowConnector } from './connectors/orderFlowConnector';
+import { sharedOrderFlowMcpBridge } from './connectors/orderFlowMcpBridge';
 import { INDIAN_INDEX_CATALOG, isIndianMarketSymbol } from './connectors/indianMarket';
 import { TechnicalIndicators } from './indicators';
 import { BacktestEngine } from './engine/backtester';
 import { PaperTrader } from './engine/paperTrader';
 import { runStrategyArena } from './engine/strategyArena';
 import { PerformanceAnalyticsEngine } from './analytics/performanceEngine';
+import { LossAnalyzer } from './engine/lossAnalyzer';
+import { listCanonicalInstruments, resolveInstrument } from './config/instruments';
+import { sharedCandleSync } from './connectors/candleSync';
 import { AiConfigStore } from './analyst/aiConfig';
 import { AiTradingAnalyst } from './analyst/aiAnalyst';
 import { ChatTurn, QuantChatAgent } from './analyst/chatAgent';
 import { PatternAnalyzer } from './analyst/patternAnalyzer';
 import { getMarketSessionStatus, MarketIntelligenceEngine } from './intelligence/marketRegime';
 import { buildQuantIntelligence } from './intelligence/quantIntelligence';
-import { escapeTelegramHtml, TelegramControl, TelegramNotifier } from './notifications/telegram';
-import { AlertStore, sanitizeForLog, SETTING_SPECS, validateSetting as validateTelegramSetting } from './notifications/telegramControl';
-import { gradeCandidate } from './engine/gradeGate';
+import { TelegramNotifier } from './notifications/telegram';
+import { TelegramCommandCenter, verifyTelegramWebAppInitData, CommandCenterDeps } from './telegram';
+import { sharedBrainTelemetry } from './intelligence/brainTelemetry';
+import { sharedVortexTelemetry } from './intelligence/vortexTelemetry';
 import { formatPreMarketTelegramHtml, MarketOpenNotifier } from './notifications/marketOpenNotifier';
 import { AssetPredictor, DEFAULT_PREDICTION_ASSETS } from './intelligence/assetPredictor';
 import { createStrategy, EmaVwapLiquidityStrategy, STRATEGY_CATALOG } from './strategies';
 import { ConfluenceEntryEngine } from './engine/confluenceEngine';
 import { MultiAgentTradingCouncil } from './agents/tradingCouncil';
+import { ALL_MTF_TIMEFRAMES, AutonomousMtfCoordinator, MtfTimeframe } from './agents/autonomousMtfAgents';
 import { globalPerfMonitor } from './monitoring/perfMonitor';
 import { Candle, DEFAULT_STRATEGY_SETTINGS, StrategyId, StrategySettings } from './types';
 import { parseTradingViewInput } from './utils/tradingviewParser';
 import { registerPersistMirror } from './utils/logger';
 import { exportDataDirBundle, importDataDirBundle, RemoteDbClient } from './db/deviceDb';
 import { DexPoolAggregator, DexRiskScorer } from './dex';
-import { EconomicNewsEngine } from './news';
+import { EconomicNewsEngine, sharedMacroIntelBridge } from './news';
+import { buildAgentLensPacket, parseAgentLensWebhook } from './intelligence/agentLens';
+import { buildMarketIntelligenceCenterSnapshot } from './intelligence/marketIntelligenceCenter';
+import { TradeDiscoveryEngine } from './intelligence/tradeDiscoveryEngine';
+import { sharedIntelligenceMemory } from './intelligence/intelligenceMemory';
+import { evaluateIntelligenceImpactAB } from './intelligence/intelligenceBacktester';
+import { runBullBearDebate } from './agents/bullBearDebate';
+import { runPythonQuantBridge } from './engine/pythonQuantBridge';
 import {
-  formatInstrumentPrice,
-  hydrateInstrumentsFromCcxt,
-  instrumentsPublicJson,
-  isSessionOpen,
-  resolveInstrument
-} from './config/instruments';
-import { buildParityReport, CandleSync } from './connectors/candleSync';
+  analyzeBankingIntelligence,
+  analyzeDerivatives,
+  analyzeGlobalMarkets,
+  analyzeIndianTechnicals,
+  analyzeMarketBreadth,
+  analyzeSectorRotation,
+  askIndianMarketIntelligenceAgent,
+  buildIndianMarketOverview,
+  buildNifty50Explorer,
+  calculateIndexContribution,
+  detectIndianMarketRegime,
+  fetchAllIndianIndices,
+  fetchIndianEconomicAndNews,
+  fetchInstitutionalActivity,
+  getAgentIndianIntelligenceContext,
+  getNiftySignalConfirmation,
+  indianMonitor,
+  indiaStore,
+  niftyIntelligenceSynthesizer,
+  niftyUniverseManager,
+  runNiftyIntelligenceResearchBacktest
+} from './india';
 
-const numParam = (v: unknown, fallback: number) => {
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-};
-const PORT = Math.min(65535, Math.max(1, Math.round(numParam(process.env.PORT, 5555))));
+const PORT = Number(process.env.PORT || 5555);
 const HOST = process.env.HOST || '0.0.0.0';
-const WEB_DIR = path.join(__dirname, '..', 'web');
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
+const WEB_DIR = path.join(process.cwd(), 'web');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
 const REMOTE_DB_URL = (process.env.REMOTE_DB_URL || '').trim();
 const SYNC_SECRET = (process.env.SYNC_SECRET || '').trim();
-const ORDERFLOW_PORT = Math.min(65535, Math.max(1, Math.round(numParam(process.env.ORDERFLOW_PORT, 4568))));
-const ORDERFLOW_DIR = path.join(__dirname, '..', 'order-flow-screener');
+
+function resolveDashboardAccessSecret(): string {
+  const fromEnv = (process.env.DASHBOARD_ACCESS_SECRET || '').trim();
+  if (fromEnv) return fromEnv;
+  const secretPath = path.join(DATA_DIR, '.tg_dashboard_secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf-8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const DASHBOARD_ACCESS_SECRET = resolveDashboardAccessSecret();
+
+export function verifySignedMobileToken(token: string | null | undefined, secret = DASHBOARD_ACCESS_SECRET): boolean {
+  if (!token) return false;
+  const parts = String(token).trim().split('.');
+  if (parts.length !== 3) return false;
+  const [expStr, uidStr, sigHex] = parts;
+  if (!/^[0-9a-f]{64}$/i.test(sigHex)) return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || Math.floor(Date.now() / 1000) > exp) {
+    return false;
+  }
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(`${expStr}.${uidStr}`)
+    .digest('hex');
+  try {
+    return crypto.timingSafeEqual(Buffer.from(sigHex, 'hex'), Buffer.from(expectedHex, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function isLoopbackDirectRequest(req: http.IncomingMessage): boolean {
+  if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) {
+    return false;
+  }
+  const addr = req.socket?.remoteAddress || '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+export function authorizeDashboardRequest(
+  req: http.IncomingMessage,
+  reqUrl: URL
+): { allowed: boolean; setAuthCookieToken?: string } {
+  if (isLoopbackDirectRequest(req)) {
+    return { allowed: true };
+  }
+  const authHeader = String(req.headers['authorization'] || '');
+  if (authHeader.startsWith('Bearer ') && authHeader.slice(7).trim() === DASHBOARD_ACCESS_SECRET) {
+    return { allowed: true };
+  }
+  const tgAuth = reqUrl.searchParams.get('tg_auth');
+  if (tgAuth && verifySignedMobileToken(tgAuth)) {
+    return { allowed: true, setAuthCookieToken: tgAuth };
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies.aq_mobile_auth && verifySignedMobileToken(cookies.aq_mobile_auth)) {
+    return { allowed: true };
+  }
+  return { allowed: false };
+}
+const ORDERFLOW_PORT = Number(process.env.ORDERFLOW_PORT || 4568);
+const ORDERFLOW_DIR = path.join(process.cwd(), 'order-flow-screener');
 let orderflowProcess: ReturnType<typeof spawn> | null = null;
 let orderflowLastError: string | null = null;
 
@@ -107,797 +216,87 @@ if (remoteDbClient) {
 const exchange = new ExchangeConnector('binance');
 const orderFlowConnector = new OrderFlowConnector(6000);
 const telegramNotifier = new TelegramNotifier(DATA_DIR);
+const telegramCommandCenter = new TelegramCommandCenter(DATA_DIR);
 const economicNewsEngine = new EconomicNewsEngine();
 const paperTrader = new PaperTrader('binance', DATA_DIR, telegramNotifier, economicNewsEngine);
+const autonomousMtfCoordinator = new AutonomousMtfCoordinator(DATA_DIR);
 const assetPredictor = new AssetPredictor(exchange, economicNewsEngine, paperTrader.getState().settings);
 const marketOpenNotifier = new MarketOpenNotifier(assetPredictor, telegramNotifier, DATA_DIR);
-// Official kline WS sync (monotonic/dedup/gap-backfill) alongside wsStream.
-const candleSync = new CandleSync((symbol, timeframe, limit) =>
-  exchange.fetchFastKlines(symbol, timeframe, limit)
-);
-// Non-blocking registry precision hydration; offline boot keeps fallbacks.
-void hydrateInstrumentsFromCcxt(() => exchange.loadMarketsForHydration());
 
 const telegramChatHistories = new Map<string, ChatTurn[]>();
 
-// ---------------------------------------------------------------------------
-// Telegram mobile control (ctx.control): implemented over the SAME
-// paperTrader / exchange / order-flow / candle-sync singletons as the
-// dashboard API. Paper only — nothing here can enable live trading.
-// All replies are HTML with user/market strings escaped; missing or stale
-// data is stated explicitly instead of inventing numbers.
-// ---------------------------------------------------------------------------
-
-const telegramAlertStore = new AlertStore(path.join(DATA_DIR, 'telegram_alerts.json'));
-let telegramAlertTimer: NodeJS.Timeout | null = null;
-let telegramAlertCheckRunning = false;
-let telegramBacktestRunning = false;
-
-const tgEsc = (v: unknown): string => escapeTelegramHtml(String(v ?? ''));
-const tgNum = (v: unknown, digits = 2): string =>
-  typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : 'unavailable';
-const tgSigned = (v: unknown, digits = 2): string =>
-  typeof v === 'number' && Number.isFinite(v) ? `${v >= 0 ? '+' : '-'}${Math.abs(v).toFixed(digits)}` : 'unavailable';
-const tgTrunc = (v: unknown, max = 220): string => {
-  const s = String(v ?? '').replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
-};
-const tgErrText = (err: unknown): string =>
-  tgEsc(tgTrunc(sanitizeForLog(err instanceof Error ? err.message : String(err ?? 'unknown error')), 180));
-const tgAge = (ms: number | null | undefined): string => {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return 'unavailable';
-  const sec = Math.max(0, Math.round(ms / 1000));
-  if (sec < 60) return `${sec}s`;
-  if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
-  return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
-};
-const tgUptime = (): string => tgAge(process.uptime() * 1000);
-
-/** Bare-symbol normalization shared by every control command. */
-function tgNormalizeSymbol(input?: string | null): string | null {
-  const raw = String(input ?? '').trim().toUpperCase().replace(/\s+/g, '');
-  if (!raw) return null;
-  if (raw === 'GOLD' || raw === 'XAUUSD' || raw === 'XAU') return 'XAU/USD';
-  if (raw === 'NIFTY' || raw === 'NIFTY50') return 'NIFTY50';
-  if (raw === 'BANKNIFTY') return 'BANKNIFTY';
-  const bareCrypto = ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE'];
-  if (bareCrypto.includes(raw)) return `${raw}/USDT`;
-  if (raw.endsWith('USDT') && bareCrypto.includes(raw.slice(0, -4))) return `${raw.slice(0, -4)}/USDT`;
-  return raw;
-}
-
-const TG_TIMEFRAMES = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '12h', '1d', '1w'];
-function tgTimeframe(tf?: string): string | null {
-  if (!tf) return paperTrader.getState().timeframe || '1h';
-  const wanted = String(tf).trim().toLowerCase();
-  return TG_TIMEFRAMES.includes(wanted) ? wanted : null;
-}
-const tgBadTf = (tf?: string): string =>
-  `⚠️ Unsupported timeframe <code>${tgEsc(tf)}</code>. Allowed: ${TG_TIMEFRAMES.join(', ')}.`;
-
-function tgFmtPrice(symbol: string, value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return 'unavailable';
-  const inst = resolveInstrument(symbol);
-  return inst ? formatInstrumentPrice(inst, value) : tgNum(value, value >= 100 ? 2 : 4);
-}
-
-function tgAtr(candles: Candle[], period = 14): number {
-  if (candles.length < 2) return 0;
-  const trs: number[] = [];
-  for (let i = Math.max(1, candles.length - period); i < candles.length; i++) {
-    const c = candles[i];
-    const prevClose = candles[i - 1].close;
-    trs.push(Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose)));
-  }
-  return trs.length ? trs.reduce((a, b) => a + b, 0) / trs.length : 0;
-}
-
-/** Parity report mirroring GET /api/data/parity-check exactly. */
-async function tgParityReport(symbol: string, timeframe: string) {
-  const inst = resolveInstrument(symbol);
-  if (!inst) return null;
-  const startedAt = Date.now();
-  let source = 'candleSync-ws';
-  if (inst.marketType === 'binance_spot' || inst.marketType === 'binance_futures') {
-    candleSync.ensureStream(symbol, timeframe);
-  }
-  let candle = candleSync.getLatest(symbol, timeframe);
-  let lastPrice: number | null = null;
-  try {
-    lastPrice = await exchange.fetchFastPrice(symbol);
-  } catch { lastPrice = null; }
-  if (!candle) {
-    try {
-      const klines = await exchange.fetchFastKlines(symbol, timeframe, 2);
-      if (klines && klines.length) {
-        candleSync.seed(symbol, timeframe, klines);
-        candle = candleSync.getLatest(symbol, timeframe);
-        source = 'rest-klines';
-      }
-    } catch { /* explicit unavailable below */ }
-  }
-  if (!candle && lastPrice === null) source = 'unavailable';
-  const snap = orderFlowConnector.getCachedOrRefresh(symbol);
-  const report = buildParityReport(inst, symbol, timeframe, {
-    candle,
-    lastPrice,
-    spreadBps: snap ? snap.spreadBps : null,
-    latencyMs: Date.now() - startedAt,
-    health: candleSync.health(inst, symbol, timeframe),
-    sessionOpen: isSessionOpen(inst),
-    source
-  });
-  return { inst, report, sync: candleSync.stats(symbol, timeframe) };
-}
-
-/** One council + confluence evaluation over fresh candles (260 bars). */
-async function tgEvaluate(symbol: string, timeframe: string) {
-  const state = paperTrader.getState();
-  const candles = await exchange.fetchCandles(symbol, timeframe, 260);
-  if (!candles || candles.length === 0) {
-    throw new Error(`no candles returned for ${symbol} ${timeframe} (feed unavailable)`);
-  }
-  const orderFlow = await orderFlowConnector.fetchSnapshot(symbol).catch(() => null);
-  const council = new MultiAgentTradingCouncil(state.settings).evaluate(
-    candles, symbol, null, null, false,
-    { equity: state.equity, availableCash: state.cashBalance, openPositions: state.positions, orderFlow }
-  );
-  const confluence = ConfluenceEntryEngine.evaluate(candles, symbol, state.settings);
-  const diagnostics = council.signal.diagnostics || confluence.signal.diagnostics || null;
-  const last = candles[candles.length - 1];
-  const atr = council.regime?.atr > 0 ? council.regime.atr : tgAtr(candles);
-  return { state, candles, orderFlow, council, confluence, diagnostics, price: last.close, atr };
-}
-
-type TgEvaluation = Awaited<ReturnType<typeof tgEvaluate>>;
-
-function tgGradeSetup(
-  symbol: string,
-  ev: TgEvaluation,
-  side: 'LONG' | 'SHORT',
-  entry: number,
-  stopLoss?: number,
-  takeProfit?: number
-) {
-  return gradeCandidate({
-    symbol,
-    side,
-    price: entry,
-    atr: ev.atr,
-    stopLoss,
-    takeProfit,
-    diagnostics: ev.diagnostics,
-    regime: ev.council.regime,
-    mtf: null,
-    orderFlow: ev.orderFlow,
-    settings: ev.state.settings
-  });
-}
-
-const TG_GRADE_ORDER: Record<string, number> = { 'A+': 0, A: 1, B: 2, C: 3 };
-
-function buildTelegramControl(): TelegramControl {
+function buildTelegramCommandCenterDeps(): CommandCenterDeps {
   return {
-    async health() {
-      const st = paperTrader.getState();
-      const stream = exchange.getStreamStats();
-      const tickAge = st.lastTickAt ? Date.now() - st.lastTickAt : null;
-      let parityLine = 'Parity: unavailable';
-      try {
-        const p = await tgParityReport(st.symbol, st.timeframe);
-        parityLine = p
-          ? `Parity (${tgEsc(st.symbol)}): ${p.report.stale ? '⚠️ STALE' : '✅ fresh'} · tick age ${tgAge(p.report.tickAgeMs)} · source ${tgEsc(p.report.source)}${p.report.warnings.length ? ` · ${p.report.warnings.length} warning(s)` : ''}`
-          : `Parity: unknown instrument ${tgEsc(st.symbol)}`;
-      } catch (err) {
-        parityLine = `Parity: unavailable (${tgErrText(err)})`;
+    getState: () => paperTrader.getState(),
+    startBot: () => paperTrader.start(),
+    stopBot: () => paperTrader.stop(),
+    pauseBot: (mins?: number) => mins ? paperTrader.pauseForMinutes(mins) : paperTrader.pause('Paused via Telegram'),
+    resumeBot: () => paperTrader.resume(),
+    resetCircuitBreakers: () => paperTrader.resetCircuitBreaker(),
+    emergencyStop: (reason: string) => {
+      paperTrader.pause(reason);
+      return paperTrader.closeAllPositions(reason);
+    },
+    closeAllPositions: (reason: string) => paperTrader.closeAllPositions(reason),
+    closePosition: (sym: string, ratio = 1.0, reason = 'Telegram Close') => paperTrader.closePositionInteractive(sym, ratio, reason),
+    moveSlToBreakeven: (sym: string) => paperTrader.moveStopToBreakeven(sym),
+    enableTrailingStop: (_sym: string) => paperTrader.configure({ settings: { ...paperTrader.getState().settings, useTrailingStop: true } }),
+    updatePositionTpSl: (sym: string, sl?: number, tp?: number) => paperTrader.updatePositionTargets({ symbol: sym, stopLoss: sl, takeProfit: tp }),
+    toggleInstrument: (sym: string, enabled?: boolean) => paperTrader.toggleInstrument(sym, enabled),
+    setStrategy: (id: StrategyId) => paperTrader.configure({ strategyId: id }),
+    updateRiskConfig: patch => paperTrader.updateRiskConfig(patch),
+    setApprovalMode: (enabled: boolean) => paperTrader.setApprovalMode(enabled),
+    executeManualTrade: (symbol: string, action: 'BUY' | 'SELL', timeframe?: string) =>
+      paperTrader.executeTradingViewSignal({ symbol, action, timeframe: timeframe || paperTrader.getState().timeframe, source: 'Telegram Trade Wizard' }),
+    resolveHitlProposal: async (id: string, decision: 'APPROVE_FULL' | 'APPROVE_HALF' | 'SKIP') => {
+      const mapped = decision === 'APPROVE_FULL' ? 'FULL' : decision === 'APPROVE_HALF' ? 'HALF' : 'SKIP';
+      return paperTrader.resolveHitlProposal(id, mapped);
+    },
+    fetchCandles: (symbol: string, tf: string, limit = 60) => exchange.fetchCandles(symbol, tf, limit),
+    scanSetups: async (tf = '1h') => {
+      const syms = ['XAU/USD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT'];
+      const out: Array<{ symbol: string; signal: string; price: number; score: number; regime: string }> = [];
+      for (const s of syms) {
+        const c = await exchange.fetchCandles(s, tf, 150).catch(() => []);
+        if (c.length < 30) continue;
+        const a = computeMarketAnalytics(c, s, tf, paperTrader.getState().strategyId, paperTrader.getState().settings);
+        out.push({ symbol: s, signal: a.signal.type, price: c[c.length - 1].close, score: a.diagnostics?.score ?? 0, regime: a.metrics?.regime || a.diagnostics?.regime || '—' });
       }
-      const risk = st.riskState;
-      return [
-        `🩺 <b>Health — PAPER</b> (live trading off)`,
-        `Uptime: ${tgUptime()} · Bot: ${st.running ? (st.paused ? '⏸ paused' : '▶️ running') : '⏹ stopped'}`,
-        `Active: <b>${tgEsc(st.symbol)}</b> ${tgEsc(st.timeframe)} · ${tgEsc(st.strategyName)}`,
-        `Equity: $${tgNum(st.equity)} · Open positions: ${st.positions.length} · Pending limits: ${(st.pendingLimitOrders || []).length}`,
-        `Feed: ${tgEsc(exchange.getExchangeName())} · WS streams ${stream.wsActiveStreams} · cached series ${stream.cachedCandleSeries}`,
-        `Last tick: ${st.lastTickAt ? `${tgAge(tickAge)} ago` : 'unavailable (no tick yet)'}`,
-        parityLine,
-        `Circuit breaker: ${st.circuitBreakerTriggered || risk?.emergencyShutdown ? `🛑 TRIGGERED${risk?.killSwitchReason ? ` (${tgEsc(tgTrunc(risk.killSwitchReason, 120))})` : ''}` : '✅ clear'} · Daily PnL: ${tgSigned(risk?.dailyPnl)} (${tgSigned(risk?.dailyPnlPercent)}%)`,
-        `Telegram: ${telegramNotifier.getPublicConfig().configured ? 'configured' : 'not configured'}`
-      ].join('\n');
+      return out;
     },
-
-    async parity(symbolArg?: string) {
-      const st = paperTrader.getState();
-      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
-      try {
-        const p = await tgParityReport(symbol, st.timeframe);
-        if (!p) return `⚠️ Unknown instrument: <code>${tgEsc(symbolArg || symbol)}</code> — parity unavailable.`;
-        const r = p.report;
-        const lines = [
-          `🧭 <b>Parity — ${tgEsc(symbol)}</b> ${tgEsc(st.timeframe)} ${r.stale ? '⚠️ STALE' : '✅ fresh'}`,
-          `TV: <code>${tgEsc(r.tvSymbol)}</code> · Venue: ${tgEsc(r.venue.exchange)}/${tgEsc(r.venue.marketType)} · Session: ${r.sessionOpen ? 'open' : 'closed'} (${tgEsc(r.timezone)})`,
-          `Last price: ${tgFmtPrice(symbol, r.lastPrice)} · Candle close: ${r.candle ? tgFmtPrice(symbol, r.candle.close) : 'unavailable'}${r.candle ? ` (${r.candle.closed ? 'closed' : 'forming'})` : ''}`,
-          `Tick age: ${tgAge(r.tickAgeMs)} (stale after ${tgAge(r.staleAfterMs)}) · Source: ${tgEsc(r.source)} · Latency: ${r.feedLatencyMs === null ? 'unavailable' : `${r.feedLatencyMs}ms`}`,
-          `Spread: ${r.spreadBps === null ? 'unavailable' : `${tgNum(r.spreadBps, 2)} bps`} · Sync bars: ${p.sync.bars} · gaps: ${p.sync.openGaps} open / ${p.sync.gapsDetected} detected · dropped OOO: ${p.sync.droppedOutOfOrder}`,
-          `Precision: ${r.pricePrecision} dp (${tgEsc(r.precisionSource)}) · Tick: ${tgNum(r.tickSize, 8)}${r.basisBadge ? ` · ⚠️ basis: ${tgEsc(tgTrunc(r.basisNote || 'chart feed differs from execution venue', 140))}` : ''}`
-        ];
-        if (r.warnings.length) lines.push(...r.warnings.map(w => `⚠️ ${tgEsc(w)}`));
-        return lines.join('\n');
-      } catch (err) {
-        return `⚠️ Parity unavailable for <b>${tgEsc(symbol)}</b>: ${tgErrText(err)}`;
-      }
+    analyzeDexMint: (mint: string) => dexRiskScorer.analyzeToken(mint),
+    getMacroSummary: async () => {
+      const snap = await economicNewsEngine.getMacroSnapshot(false);
+      return `Macro Regime: ${snap.overallRegime}\nGold: ${snap.buckets.gold.bias} (${snap.buckets.gold.score})\nCrypto: ${snap.buckets.crypto.bias} (${snap.buckets.crypto.score})\nIndia: ${snap.buckets.india.bias} (${snap.buckets.india.score})`;
     },
-
-    async feed() {
-      const st = paperTrader.getState();
-      const stream = exchange.getStreamStats();
-      const sync = candleSync.stats(st.symbol, st.timeframe);
-      const prices = Object.entries(st.priceBySymbol || {}).slice(0, 12);
-      return [
-        `📡 <b>Feed — ${tgEsc(exchange.getExchangeName())}</b> (PAPER)`,
-        `WS streams: ${stream.wsActiveStreams} · Cached candle series: ${stream.cachedCandleSeries}`,
-        `Active ${tgEsc(st.symbol)} ${tgEsc(st.timeframe)}: sync bars ${sync.bars} · last sync tick ${sync.lastTickAt ? `${tgAge(Date.now() - sync.lastTickAt)} ago` : 'unavailable'} · open gaps ${sync.openGaps}`,
-        `Worker last tick: ${st.lastTickAt ? `${tgAge(Date.now() - st.lastTickAt)} ago` : 'unavailable (no tick yet)'} · Poll: ${tgAge(st.pollIntervalMs)}`,
-        prices.length
-          ? `Last prices:\n${prices.map(([sym, px]) => `• ${tgEsc(sym)}: ${tgFmtPrice(sym, px)}`).join('\n')}`
-          : 'Last prices: unavailable (none recorded yet)'
-      ].join('\n');
+    getIndiaSummary: async () => {
+      const ctx = buildTelegramCommandContext();
+      return ctx.getPreMarketSummary ? ctx.getPreMarketSummary() : 'India summary unavailable';
     },
-
-    logs(n?: number) {
-      const limit = Math.min(50, Math.max(1, Math.floor(Number(n) || 15)));
-      try {
-        const entries = [...paperTrader.getAuditLogs(limit)].reverse();
-        if (!entries.length) return '🧾 <b>Logs</b>\nNo audit log entries recorded yet.';
-        return [
-          `🧾 <b>Logs</b> (last ${entries.length}, oldest → newest)`,
-          ...entries.map(e =>
-            `<code>${tgEsc(new Date(e.timestamp).toISOString().slice(11, 19))}</code> [${tgEsc(e.level)}] ${tgEsc(tgTrunc(sanitizeForLog(e.message), 200))}`
-          )
-        ].join('\n');
-      } catch (err) {
-        return `⚠️ Logs unavailable: ${tgErrText(err)}`;
-      }
+    runBacktest: async (symbol: string, tf: string, stratId: StrategyId) => {
+      const c = await exchange.fetchCandles(symbol, tf, 500);
+      const s = createStrategy(stratId, paperTrader.getState().settings);
+      const eng = new BacktestEngine(s, 10000, paperTrader.getState().settings.riskPerTradePercent, true, {}, paperTrader.getState().settings);
+      return eng.run(c, symbol);
     },
-
-    rules() {
-      return [
-        `📜 <b>Trading Rules — AetherQuant</b> (summary of TRADING_RULES.md)`,
-        `<b>Grades:</b> A+ 6/6 pillars → 1.0× size · A 5/6 → 0.5× · B/C → no trade, shadow-journal only. Order flow required for A+.`,
-        `<b>Risk:</b> base ≤0.5% equity/trade (grade multipliers never exceed it) · min R:R 2.0 after fees/slippage/spread · correlation cluster = one bet.`,
-        `<b>Entry:</b> retest of broken level/zone after displacement — never chase. Stop beyond invalidation; never widen stop, never average a loser.`,
-        `<b>Gates:</b> session, volatility, high-impact news blackout, correlation cap — any failure = shadow with reason.`,
-        `<b>Discipline:</b> max 3 trades/day · 2 consecutive losses → 60m revenge cooldown · drawdown cuts: −3%→0.5×, −6%→0.25× (never &gt;1.0×, no martingale).`,
-        `<b>Expectancy:</b> bucket (family|grade|session) auto-disables at ≥30 trades with expectancy &lt;0R or PF &lt;1; re-enable = 10-trade probation.`,
-        `<b>Phase 12 gate:</b> 100–200 paper trades under these rules before any live review. Paper is default; live stays OFF.`
-      ].join('\n');
+    getLearningState: () => paperTrader.getLearningCenterState(),
+    approveChallenger: () => {
+      const st = paperTrader.getLearningCenterState();
+      if (st.latestChallenger?.versionId) return paperTrader.approveChallengerModel(st.latestChallenger.versionId);
+      return { ok: false };
     },
-
-    version() {
-      let pkgVersion = 'unavailable';
-      try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-        if (typeof pkg?.version === 'string' && pkg.version) pkgVersion = pkg.version;
-      } catch { /* explicit unavailable above */ }
-      const commit = (process.env.GIT_COMMIT || '').trim();
-      return [
-        `🏷️ <b>AetherQuant trading-worker</b>`,
-        `Version: ${tgEsc(pkgVersion)} · Node: ${tgEsc(process.version)}`,
-        `Commit: ${commit ? `<code>${tgEsc(commit)}</code>` : 'unavailable (GIT_COMMIT not set)'}`,
-        `Mode: PAPER (live trading off) · Uptime: ${tgUptime()}`
-      ].join('\n');
+    rollbackChampion: () => {
+      const st = paperTrader.getLearningCenterState();
+      const prev = st.modelVersions?.[st.modelVersions.length - 2];
+      if (prev?.versionId) return paperTrader.rollbackModelVersion(prev.versionId);
+      return { ok: false };
     },
-
-    kill() {
-      try {
-        const st = paperTrader.triggerEmergencyShutdown('Kill switch via Telegram /kill');
-        return [
-          `🛑 <b>Kill switch engaged — PAPER</b>`,
-          `Trading halted and paused; circuit breaker triggered.`,
-          `Open positions: ${st.positions.length} (kill does not flatten — use /flatten to close) · Pending limits: ${(st.pendingLimitOrders || []).length}`,
-          `Use /resetbreakers to clear when ready.`
-        ].join('\n');
-      } catch (err) {
-        return `⚠️ Kill switch failed: ${tgErrText(err)}`;
-      }
-    },
-
-    resetBreakers() {
-      try {
-        const st = paperTrader.resetCircuitBreaker();
-        return `✅ <b>Circuit breakers reset — PAPER</b>\nBreaker cleared, pause lifted. Bot: ${st.running ? 'running' : 'stopped'} · Equity: $${tgNum(st.equity)} · Open positions: ${st.positions.length}.`;
-      } catch (err) {
-        return `⚠️ Reset breakers failed: ${tgErrText(err)}`;
-      }
-    },
-
-    async flatten() {
-      try {
-        const res = await paperTrader.flattenAll('Manual flatten via Telegram');
-        return `${res.ok ? '🧹' : '⚠️'} <b>Flatten — PAPER</b>\n${tgEsc(res.text)}`;
-      } catch (err) {
-        return `⚠️ Flatten failed: ${tgErrText(err)}`;
-      }
-    },
-
-    async closePosition(symbolArg: string) {
-      const symbol = tgNormalizeSymbol(symbolArg);
-      if (!symbol) return '⚠️ Usage: /close &lt;symbol&gt; e.g. /close BTC';
-      try {
-        const res = await paperTrader.closePositionManual(symbol, 'Manual close via Telegram');
-        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
-      } catch (err) {
-        return `⚠️ Close failed for <b>${tgEsc(symbol)}</b>: ${tgErrText(err)}`;
-      }
-    },
-
-    pending() {
-      const pending = paperTrader.getState().pendingLimitOrders || [];
-      if (!pending.length) return '⏳ <b>Pending limit orders</b>\nNone.';
-      return [
-        `⏳ <b>Pending limit orders</b> (${pending.length})`,
-        ...pending.map((o, i) =>
-          `#${i + 1} ${tgEsc(o.side)} <b>${tgEsc(o.symbol)}</b> grade ${tgEsc(o.grade)} · limit ${tgFmtPrice(o.symbol, o.plan.limitPrice)} · SL ${tgFmtPrice(o.symbol, o.plan.stopLoss)} · TP ${tgFmtPrice(o.symbol, o.plan.takeProfit)} · waited ${o.barCounter}/${o.plan.expiryBars} bars`
-        ),
-        `Cancel: /cancelpending &lt;#|symbol|all&gt;`
-      ].join('\n');
-    },
-
-    cancelPending(id?: string) {
-      try {
-        const raw = String(id ?? '').trim();
-        const target = !raw || /^\d+$/.test(raw) || raw.toLowerCase() === 'all'
-          ? (raw || undefined)
-          : (tgNormalizeSymbol(raw) || raw);
-        const res = paperTrader.cancelPendingLimitOrders(target);
-        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
-      } catch (err) {
-        return `⚠️ Cancel pending failed: ${tgErrText(err)}`;
-      }
-    },
-
-    async price(symbolArg: string) {
-      const st = paperTrader.getState();
-      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
-      const inst = resolveInstrument(symbol);
-      let live: number | null = null;
-      try { live = await exchange.fetchFastPrice(symbol); } catch { live = null; }
-      if (live !== null && Number.isFinite(live)) {
-        return `💲 <b>${tgEsc(symbol)}</b>: <b>${tgFmtPrice(symbol, live)}</b>${inst ? ` · TV <code>${tgEsc(inst.tvSymbol)}</code> · session ${isSessionOpen(inst) ? 'open' : 'closed'}` : ''}`;
-      }
-      const cached = st.priceBySymbol?.[symbol];
-      if (typeof cached === 'number' && Number.isFinite(cached)) {
-        return `⚠️ Live price unavailable for <b>${tgEsc(symbol)}</b>. Last known (may be stale): ${tgFmtPrice(symbol, cached)}.`;
-      }
-      return `⚠️ Price unavailable for <b>${tgEsc(symbol)}</b> (feed returned nothing, no cached price).`;
-    },
-
-    async scan() {
-      const st = paperTrader.getState();
-      const timeframe = st.timeframe || '1h';
-      const symbols = [...new Set((st.watchlist || []).map(s => tgNormalizeSymbol(s)).filter(Boolean) as string[])].slice(0, 6);
-      if (!symbols.length) return '⚠️ Scan unavailable: watchlist is empty.';
-      type Row = { symbol: string; gradeOrder: number; rank: number; line: string };
-      const rows: Row[] = await Promise.all(symbols.map(async (symbol): Promise<Row> => {
-        try {
-          const ev = await tgEvaluate(symbol, timeframe);
-          const top = ev.council.rankedOpportunities?.[0];
-          if (!top) {
-            return {
-              symbol, gradeOrder: 9, rank: -Infinity,
-              line: `<b>${tgEsc(symbol)}</b> — no ranked setup · council ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)} · ${tgFmtPrice(symbol, ev.price)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`
-            };
-          }
-          const side = top.side === 'BUY' ? 'LONG' : 'SHORT';
-          const graded = tgGradeSetup(symbol, ev, side, top.entryPrice, top.stopLoss, top.takeProfit);
-          return {
-            symbol, gradeOrder: TG_GRADE_ORDER[graded.grade] ?? 9, rank: top.rankScore,
-            line: `<b>${tgEsc(symbol)}</b> ${side} · Grade <b>${tgEsc(graded.grade)}</b> (${graded.passed}/6)${graded.canOpen ? '' : ' shadow-only'} · rank ${tgNum(top.rankScore, 1)} · entry ${tgFmtPrice(symbol, top.entryPrice)} SL ${tgFmtPrice(symbol, top.stopLoss)} TP ${tgFmtPrice(symbol, top.takeProfit)} · R:R ${tgNum(top.riskRewardRatio)} · council ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`
-          };
-        } catch (err) {
-          return { symbol, gradeOrder: 10, rank: -Infinity, line: `<b>${tgEsc(symbol)}</b> — ⚠️ unavailable: ${tgErrText(err)}` };
-        }
-      }));
-      rows.sort((a, b) => a.gradeOrder - b.gradeOrder || b.rank - a.rank);
-      return [
-        `🔎 <b>Scan — watchlist top ${symbols.length}</b> ${tgEsc(timeframe)} (PAPER, graded; B/C = shadow-only)`,
-        ...rows.map((r, i) => `${i + 1}. ${r.line}`)
-      ].join('\n');
-    },
-
-    async grade(symbolArg: string, tfArg?: string) {
-      const st = paperTrader.getState();
-      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
-      const timeframe = tgTimeframe(tfArg);
-      if (!timeframe) return tgBadTf(tfArg);
-      try {
-        const ev = await tgEvaluate(symbol, timeframe);
-        const top = ev.council.rankedOpportunities?.[0];
-        const sig = ev.council.signal;
-        let side: 'LONG' | 'SHORT' | null = null;
-        let entry = ev.price;
-        let stopLoss: number | undefined;
-        let takeProfit: number | undefined;
-        let setupLine: string;
-        if (top) {
-          side = top.side === 'BUY' ? 'LONG' : 'SHORT';
-          entry = top.entryPrice; stopLoss = top.stopLoss; takeProfit = top.takeProfit;
-          setupLine = `Top ranked setup: ${side} (${tgEsc(top.family)}) · rank ${tgNum(top.rankScore, 1)} · R:R ${tgNum(top.riskRewardRatio)}`;
-        } else if (sig.type === 'BUY' || sig.type === 'SELL') {
-          side = sig.type === 'BUY' ? 'LONG' : 'SHORT';
-          entry = sig.price > 0 ? sig.price : ev.price;
-          stopLoss = sig.stopLoss; takeProfit = sig.takeProfit;
-          setupLine = `No ranked setup — grading the council signal side (${side})${stopLoss && takeProfit ? ' with its levels' : '; signal levels unavailable'}.`;
-        } else {
-          return [
-            `🎓 <b>Grade — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)}`,
-            `No setup: council is ${tgEsc(ev.council.action)} (${tgNum(ev.council.consensusScore, 0)}, ${tgEsc(ev.council.verdict)}) with no ranked opportunity and no directional signal to grade.`,
-            ev.council.vetoReasons.length ? `Veto: ${tgEsc(tgTrunc(ev.council.vetoReasons.join('; '), 260))}` : `Summary: ${tgEsc(tgTrunc(ev.council.summary, 260))}`,
-            `Price: ${tgFmtPrice(symbol, ev.price)} · Regime: ${tgEsc(ev.council.regime.regime)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`
-          ].join('\n');
-        }
-        const graded = tgGradeSetup(symbol, ev, side, entry, stopLoss, takeProfit);
-        const rr = stopLoss && takeProfit && Math.abs(entry - stopLoss) > 0
-          ? Math.abs(takeProfit - entry) / Math.abs(entry - stopLoss) : null;
-        return [
-          `🎓 <b>Grade — ${tgEsc(symbol)} ${side}</b> ${tgEsc(timeframe)}: <b>${tgEsc(graded.grade)}</b> (${graded.passed}/6 pillars)${graded.canOpen ? ' · can open (paper)' : ' · shadow-only'} · size ×${tgNum(graded.sizeMultiplier)}`,
-          setupLine,
-          `Entry ${tgFmtPrice(symbol, entry)} · SL ${stopLoss ? tgFmtPrice(symbol, stopLoss) : 'unavailable'} · TP ${takeProfit ? tgFmtPrice(symbol, takeProfit) : 'unavailable'}${rr !== null ? ` · R:R ${tgNum(rr)}` : ''} · mode ${tgEsc(graded.gradeMode)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`,
-          ...graded.pillars.map(p =>
-            `${p.pass ? '✅' : '❌'} <b>${tgEsc(p.name)}</b>${p.reasons.length ? ` — ${tgEsc(tgTrunc(p.reasons.join('; '), 200))}` : ''}`
-          )
-        ].join('\n');
-      } catch (err) {
-        return `⚠️ Grade unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
-      }
-    },
-
-    async analysis(symbolArg: string, tfArg?: string) {
-      const st = paperTrader.getState();
-      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
-      const timeframe = tgTimeframe(tfArg);
-      if (!timeframe) return tgBadTf(tfArg);
-      try {
-        const ev = await tgEvaluate(symbol, timeframe);
-        try {
-          const b = await AiTradingAnalyst.generateBriefing({
-            symbol,
-            signal: ev.council.signal,
-            diagnostics: ev.diagnostics,
-            regime: ev.council.regime,
-            trades: st.trades || [],
-            rejections: paperTrader.getRejectedSetups(20),
-            initialBalance: st.initialBalance,
-            settings: st.settings,
-            riskConfig: paperTrader.getRiskConfig(),
-            useLlm: false
-          });
-          return [
-            `🧠 <b>Analysis — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)} (PAPER)`,
-            tgEsc(tgTrunc(b.marketSummary, 500)),
-            `<b>Signal:</b> ${tgEsc(tgTrunc(b.entryExplanation, 500))}`,
-            `<b>Rejections:</b> ${tgEsc(tgTrunc(b.rejectionExplanation, 300))}`,
-            `<b>Diagnostics:</b> ${tgEsc(tgTrunc(b.recurringMistakes[0] || 'Nominal', 300))}`,
-            `Council: ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)} · ${tgEsc(ev.council.verdict)} · Price ${tgFmtPrice(symbol, ev.price)}`
-          ].join('\n');
-        } catch {
-          return [
-            `🧠 <b>Analysis — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)} (analyst briefing unavailable; council summary)`,
-            tgEsc(tgTrunc(ev.council.summary, 600)),
-            `Council: ${tgEsc(ev.council.action)} ${tgNum(ev.council.consensusScore, 0)} · ${tgEsc(ev.council.verdict)} · Regime ${tgEsc(ev.council.regime.regime)} · Price ${tgFmtPrice(symbol, ev.price)}`
-          ].join('\n');
-        }
-      } catch (err) {
-        return `⚠️ Analysis unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
-      }
-    },
-
-    async council(symbolArg: string, tfArg?: string) {
-      const st = paperTrader.getState();
-      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
-      const timeframe = tgTimeframe(tfArg);
-      if (!timeframe) return tgBadTf(tfArg);
-      try {
-        const ev = await tgEvaluate(symbol, timeframe);
-        const c = ev.council;
-        const lines = [
-          `🏛️ <b>Council — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: <b>${tgEsc(c.action)}</b> · consensus ${tgNum(c.consensusScore, 0)} · ${tgEsc(c.verdict)} · risk ×${tgNum(c.riskMultiplier)}`,
-          `Regime: ${tgEsc(c.regime.regime)} · Price ${tgFmtPrice(symbol, ev.price)}${ev.orderFlow ? '' : ' · order-flow unavailable'}`,
-          tgEsc(tgTrunc(c.summary, 400))
-        ];
-        if (c.votes.length) {
-          lines.push(...c.votes.map(v =>
-            `• ${tgEsc(v.agent)}: <b>${tgEsc(v.vote)}</b> ${tgNum(v.confidence, 0)}%${v.veto ? ' 🛑 VETO' : ''} — ${tgEsc(tgTrunc(v.reason, 160))}`
-          ));
-        } else {
-          lines.push('Votes: unavailable (council warming up or degraded).');
-        }
-        if (c.vetoReasons.length) lines.push(`🛑 Veto: ${tgEsc(tgTrunc(c.vetoReasons.join('; '), 300))}`);
-        if (c.supportingAgents.length) lines.push(`Supporting: ${tgEsc(c.supportingAgents.join(', '))}`);
-        if (c.opposingAgents.length) lines.push(`Opposing: ${tgEsc(c.opposingAgents.join(', '))}`);
-        return lines.join('\n');
-      } catch (err) {
-        return `⚠️ Council unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
-      }
-    },
-
-    watchlist() {
-      const st = paperTrader.getState();
-      const list = st.watchlist || [];
-      return `👁️ <b>Watchlist</b> (${list.length})\n${list.length ? list.map(s => `• ${tgEsc(s)}${s === st.symbol ? ' (active)' : ''}`).join('\n') : '(empty)'}`;
-    },
-
-    addWatch(symbolArg: string) {
-      const symbol = tgNormalizeSymbol(symbolArg);
-      if (!symbol) return '⚠️ Usage: /addwatch &lt;symbol&gt; e.g. /addwatch SOL';
-      try {
-        const res = paperTrader.updateWatchlist('add', symbol);
-        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
-      } catch (err) {
-        return `⚠️ Add to watchlist failed: ${tgErrText(err)}`;
-      }
-    },
-
-    removeWatch(symbolArg: string) {
-      const symbol = tgNormalizeSymbol(symbolArg);
-      if (!symbol) return '⚠️ Usage: /removewatch &lt;symbol&gt; e.g. /removewatch SOL';
-      try {
-        const res = paperTrader.updateWatchlist('remove', symbol);
-        return `${res.ok ? '✅' : '⚠️'} ${tgEsc(res.text)}`;
-      } catch (err) {
-        return `⚠️ Remove from watchlist failed: ${tgErrText(err)}`;
-      }
-    },
-
-    expectancy() {
-      try {
-        const stats = paperTrader.getExpectancyStats();
-        const t = stats.totals;
-        const pf = t.profitFactor === null
-          ? (t.trades > 0 ? 'n/a (no losses)' : 'unavailable')
-          : tgNum(t.profitFactor);
-        const buckets = [...stats.buckets].sort((a, b) => b.trades - a.trades).slice(0, 8);
-        const sh = stats.shadows;
-        const lines = [
-          `📐 <b>Expectancy — PAPER</b> · grade mode ${tgEsc(stats.gradeMode)}`,
-          t.trades > 0
-            ? `Closed: ${t.trades} · Win rate ${tgNum(t.winRate * 100, 1)}% · Expectancy ${tgSigned(t.expectancyR, 3)}R · Total ${tgSigned(t.totalR)}R · PF ${pf}`
-            : 'Closed: 0 — expectancy unavailable until paper trades close.',
-          `Disabled buckets: ${stats.disabledBuckets.length ? tgEsc(stats.disabledBuckets.join(', ')) : 'none'}`,
-          `Shadows: ${sh.total} total · ${sh.open} open · ${sh.resolved} resolved${sh.resolved > 0 ? ` · shadow expectancy ${tgSigned(sh.overall.expectancyR, 3)}R` : ' · shadow expectancy unavailable (none resolved)'}`
-        ];
-        if (buckets.length) {
-          lines.push('<b>Buckets</b> (family|grade|session):');
-          lines.push(...buckets.map(b =>
-            `• ${tgEsc(b.key)}: ${b.trades} trades · ${tgSigned(b.expectancyR, 3)}R · PF ${b.profitFactor === null ? 'n/a' : tgNum(b.profitFactor)}${b.disabled ? ' 🛑 disabled' : ''}`
-          ));
-        }
-        if (stats.loadWarning) lines.push(`⚠️ ${tgEsc(tgTrunc(stats.loadWarning, 200))}`);
-        return lines.join('\n');
-      } catch (err) {
-        return `⚠️ Expectancy unavailable: ${tgErrText(err)}`;
-      }
-    },
-
-    shadow(n?: number) {
-      const limit = Math.min(30, Math.max(1, Math.floor(Number(n) || 10)));
-      try {
-        const open = paperTrader.getOpenShadows(limit);
-        if (!open.length) return '👻 <b>Open shadows</b>\nNone — no B/C or gated setups are being shadow-tracked right now.';
-        return [
-          `👻 <b>Open shadows</b> (${open.length} shown)`,
-          ...open.map(s => {
-            const recorded = typeof s.recordedAt === 'number' ? s.recordedAt : Date.parse(String(s.recordedAt));
-            const age = Number.isFinite(recorded) && recorded > 0 ? ` · ${tgAge(Date.now() - recorded)} ago` : '';
-            return `• <b>${tgEsc(s.symbol)}</b> ${tgEsc(s.direction)} grade ${tgEsc(s.grade)} · entry ${tgFmtPrice(s.symbol, s.entry)} SL ${tgFmtPrice(s.symbol, s.stopLoss)} TP ${tgFmtPrice(s.symbol, s.takeProfit)}${age} — ${tgEsc(tgTrunc(s.reason, 140))}`;
-          })
-        ].join('\n');
-      } catch (err) {
-        return `⚠️ Shadows unavailable: ${tgErrText(err)}`;
-      }
-    },
-
-    async backtest(symbolArg: string, tfArg?: string, strategyArg?: string) {
-      const st = paperTrader.getState();
-      const symbol = tgNormalizeSymbol(symbolArg) || st.symbol;
-      const timeframe = tgTimeframe(tfArg);
-      if (!timeframe) return tgBadTf(tfArg);
-      const wanted = String(strategyArg || st.strategyId).trim().toLowerCase();
-      const meta = STRATEGY_CATALOG.find(s => s.id.toLowerCase() === wanted);
-      if (!meta) {
-        return `⚠️ Unknown strategy <code>${tgEsc(strategyArg)}</code>. Allowed: ${STRATEGY_CATALOG.map(s => tgEsc(s.id)).join(', ')}.`;
-      }
-      if (telegramBacktestRunning) return '⏳ A backtest is already running — try again when it finishes.';
-      telegramBacktestRunning = true;
-      try {
-        const candles = await exchange.fetchCandles(symbol, timeframe, 500);
-        if (!candles || candles.length < 50) {
-          return `⚠️ Backtest unavailable for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: only ${candles?.length ?? 0} candles returned (need 50+).`;
-        }
-        const settings = st.settings;
-        const engine = new BacktestEngine(
-          createStrategy(meta.id, settings),
-          settings.initialBalance,
-          settings.riskPerTradePercent,
-          settings.useTrailingStop,
-          { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
-          settings
-        );
-        const r = engine.run(candles, symbol);
-        return [
-          `🧪 <b>Backtest — ${tgEsc(symbol)}</b> ${tgEsc(timeframe)} · ${tgEsc(meta.name)}`,
-          `Candles: ${candles.length} (cap 500) · Trades: ${r.totalTrades} (${r.winningTrades}W/${r.losingTrades}L) · Win rate ${tgNum(r.winRate, 1)}%`,
-          `Net PnL: ${tgSigned(r.totalPnl)} (${tgSigned(r.totalPnlPercent)}%) · Final $${tgNum(r.finalBalance)} from $${tgNum(r.initialBalance)}`,
-          `PF: ${tgNum(r.profitFactor)} · Max DD: ${tgNum(r.maxDrawdownPercent)}% · Sharpe: ${tgNum(r.sharpeRatio)} · Expectancy/trade: $${tgSigned(r.expectancy)}`,
-          `Fees: $${tgNum(r.totalFeesPaid)} · Slippage: $${tgNum(r.totalSlippageCost)}`,
-          `Backtest only — not a promise of future returns. Paper mode unchanged.`
-        ].join('\n');
-      } catch (err) {
-        return `⚠️ Backtest failed for <b>${tgEsc(symbol)}</b> ${tgEsc(timeframe)}: ${tgErrText(err)}`;
-      } finally {
-        telegramBacktestRunning = false;
-      }
-    },
-
-    settings() {
-      const st = paperTrader.getState();
-      const current = st.settings as unknown as Record<string, unknown>;
-      const lines = Object.entries(SETTING_SPECS).map(([key, spec]) => {
-        const v = current[key];
-        return `• <code>${tgEsc(key)}</code> (${tgEsc(spec.label)}): <b>${v === undefined ? 'unavailable' : tgEsc(String(v))}</b>`;
-      });
-      return [
-        `⚙️ <b>Settings — PAPER</b> · ${tgEsc(st.symbol)} ${tgEsc(st.timeframe)} · ${tgEsc(st.strategyName)}`,
-        ...lines,
-        `Change: /set &lt;key&gt; &lt;value&gt; (risk-raising changes need confirmation).`
-      ].join('\n');
-    },
-
-    validateSetting(key: string, value: string) {
-      const mappedKey = String(key ?? '').trim() === 'riskPercent' ? 'riskPerTradePercent' : key;
-      const current = paperTrader.getState().settings as unknown as Record<string, unknown>;
-      return validateTelegramSetting(mappedKey, value, current);
-    },
-
-    applySetting(key: string, value: unknown) {
-      const mappedKey = String(key ?? '').trim() === 'riskPercent' ? 'riskPerTradePercent' : key;
-      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
-        return `⚠️ Invalid value for <code>${tgEsc(key)}</code> — nothing changed.`;
-      }
-      try {
-        const current = paperTrader.getState().settings as unknown as Record<string, unknown>;
-        const validation = validateTelegramSetting(mappedKey, value, current);
-        if (!validation.ok) return `⚠️ ${tgEsc(validation.error)} — nothing changed.`;
-        const { settings: next } = paperTrader.applySettingsPatch(
-          { [validation.key]: validation.value } as Partial<StrategySettings>
-        );
-        const appliedValue = (next as unknown as Record<string, unknown>)[validation.key];
-        if (String(appliedValue) !== String(validation.value)) {
-          return `⚠️ <code>${tgEsc(validation.key)}</code> was not applied (patch rejected/clamped by worker): still <b>${tgEsc(String(appliedValue ?? 'unavailable'))}</b>.`;
-        }
-        return `✅ <b>${tgEsc(validation.label)}</b> (<code>${tgEsc(validation.key)}</code>): ${tgEsc(String(validation.oldValue ?? 'unavailable'))} → <b>${tgEsc(String(appliedValue))}</b>${validation.clamped ? ' (clamped to allowed range)' : ''} — PAPER settings updated.`;
-      } catch (err) {
-        return `⚠️ Apply setting failed: ${tgErrText(err)} — nothing changed.`;
-      }
-    },
-
-    strategy(arg?: string) {
-      const st = paperTrader.getState();
-      const wanted = String(arg ?? '').trim().toLowerCase();
-      if (wanted) {
-        const meta = STRATEGY_CATALOG.find(s => s.id.toLowerCase() === wanted || s.name.toLowerCase() === wanted);
-        if (!meta) return `⚠️ Unknown strategy <code>${tgEsc(arg)}</code>. Allowed: ${STRATEGY_CATALOG.map(s => tgEsc(s.id)).join(', ')}.`;
-        return `🧩 <b>${tgEsc(meta.name)}</b> (<code>${tgEsc(meta.id)}</code>)${meta.id === st.strategyId ? ' — current' : ''}\n${tgEsc(meta.description)}`;
-      }
-      return [
-        `🧩 <b>Strategies</b> (current: <code>${tgEsc(st.strategyId)}</code>)`,
-        ...STRATEGY_CATALOG.map(s =>
-          `${s.id === st.strategyId ? '▶️' : '•'} <code>${tgEsc(s.id)}</code> — ${tgEsc(s.name)}`
-        ),
-        `Switch: /setstrategy &lt;id&gt;`
-      ].join('\n');
-    },
-
-    setStrategy(id: string) {
-      const wanted = String(id ?? '').trim().toLowerCase();
-      const meta = STRATEGY_CATALOG.find(s => s.id.toLowerCase() === wanted);
-      if (!meta) {
-        return `⚠️ Unknown strategy <code>${tgEsc(id)}</code>. Allowed: ${STRATEGY_CATALOG.map(s => tgEsc(s.id)).join(', ')}.`;
-      }
-      try {
-        const before = paperTrader.getState();
-        const after = paperTrader.configure({ strategyId: meta.id });
-        return `✅ Strategy: <code>${tgEsc(before.strategyId)}</code> → <b>${tgEsc(after.strategyName)}</b> (<code>${tgEsc(after.strategyId)}</code>) — PAPER.`;
-      } catch (err) {
-        return `⚠️ Set strategy failed: ${tgErrText(err)}`;
-      }
-    },
-
-    addAlert(symbolArg: string, direction: 'above' | 'below', alertPrice: number, chatId: string) {
-      const symbol = tgNormalizeSymbol(symbolArg);
-      if (!symbol) return '⚠️ Usage: /alert &lt;symbol&gt; &lt;above|below&gt; &lt;price&gt;';
-      if (direction !== 'above' && direction !== 'below') {
-        return `⚠️ Alert direction must be <code>above</code> or <code>below</code>, got <code>${tgEsc(direction)}</code>.`;
-      }
-      if (!Number.isFinite(alertPrice) || alertPrice <= 0) {
-        return `⚠️ Alert price must be a positive number, got <code>${tgEsc(String(alertPrice))}</code>.`;
-      }
-      try {
-        const alert = telegramAlertStore.add({ symbol, direction, price: alertPrice, chatId });
-        return `🔔 Alert set: <b>${tgEsc(alert.symbol)}</b> ${tgEsc(alert.direction)} <b>${tgFmtPrice(alert.symbol, alert.price)}</b> · id <code>${tgEsc(alert.id)}</code> (checked every 20s, fires once).`;
-      } catch (err) {
-        return `⚠️ Add alert failed: ${tgErrText(err)}`;
-      }
-    },
-
-    listAlerts(chatId: string) {
-      try {
-        const alerts = telegramAlertStore.list(chatId);
-        if (!alerts.length) return '🔔 <b>Price alerts</b>\nNone set. Add: /alert &lt;symbol&gt; &lt;above|below&gt; &lt;price&gt;';
-        return [
-          `🔔 <b>Price alerts</b> (${alerts.length})`,
-          ...alerts.map(a =>
-            `• <code>${tgEsc(a.id)}</code> <b>${tgEsc(a.symbol)}</b> ${tgEsc(a.direction)} ${tgFmtPrice(a.symbol, a.price)} · set ${tgAge(Date.now() - a.createdAt)} ago`
-          ),
-          `Delete: /delalert &lt;id&gt;`
-        ].join('\n');
-      } catch (err) {
-        return `⚠️ List alerts failed: ${tgErrText(err)}`;
-      }
-    },
-
-    deleteAlert(id: string, chatId: string) {
-      try {
-        const removed = telegramAlertStore.remove(String(id ?? '').trim(), chatId);
-        return removed
-          ? `✅ Alert <code>${tgEsc(id)}</code> deleted.`
-          : `⚠️ No alert <code>${tgEsc(id)}</code> found for this chat.`;
-      } catch (err) {
-        return `⚠️ Delete alert failed: ${tgErrText(err)}`;
-      }
-    }
+    askChatAgent: buildTelegramCommandContext().askChatAgent
   };
-}
-
-/** 20s price-alert checker: configured chat only, never crashes the server. */
-async function checkTelegramPriceAlerts(): Promise<void> {
-  if (telegramAlertCheckRunning) return;
-  telegramAlertCheckRunning = true;
-  try {
-    const symbols = [...new Set(telegramAlertStore.list().map(a => a.symbol))];
-    if (!symbols.length) return;
-    const priceBySymbol: Record<string, number> = {};
-    await Promise.all(symbols.map(async symbol => {
-      try {
-        const px = await exchange.fetchFastPrice(symbol);
-        if (px !== null && Number.isFinite(px)) priceBySymbol[symbol] = px;
-      } catch { /* symbol skipped this round; alert stays armed */ }
-    }));
-    if (!Object.keys(priceBySymbol).length) return;
-    const triggered = telegramAlertStore.checkPrices(priceBySymbol);
-    for (const alert of triggered) {
-      const current = priceBySymbol[alert.symbol];
-      await telegramNotifier.sendFormattedHtml(
-        `🔔 <b>Price alert — ${tgEsc(alert.symbol)}</b>\n${tgEsc(alert.symbol)} is now <b>${tgFmtPrice(alert.symbol, current)}</b> (${tgEsc(alert.direction)} your ${tgFmtPrice(alert.symbol, alert.price)} alert, id <code>${tgEsc(alert.id)}</code>).`,
-        `price-alert:${alert.id}`,
-        24 * 60 * 60 * 1000
-      ).catch(() => null);
-    }
-  } catch {
-    // Alert checking must never crash the server.
-  } finally {
-    telegramAlertCheckRunning = false;
-  }
-}
-
-if (!telegramAlertTimer) {
-  telegramAlertTimer = setInterval(() => { void checkTelegramPriceAlerts(); }, 20_000);
-  telegramAlertTimer.unref();
 }
 
 function buildTelegramCommandContext() {
   return {
-    control: buildTelegramControl(),
     getState: () => paperTrader.getState(),
     startBot: () => paperTrader.start(),
     pauseBot: () => paperTrader.pause('Paused via Telegram /pause'),
@@ -981,6 +380,36 @@ const liveTickStateCache = new Map<string, {
 }>();
 const fastPriceCache = new Map<string, { price: number; expiresAt: number }>();
 const brainPayloadCache = new Map<string, { data: unknown; expiresAt: number }>();
+const brainInflightMap = new Map<string, Promise<unknown>>();
+const brainMtfCache = new Map<string, { higherTimeframe: string; bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL'; expiresAt: number }>();
+let brainMacroCache: { snap: any; expiresAt: number } | null = null;
+const brainWatchlistPriceCache = new Map<string, { price: number; expiresAt: number }>();
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>(resolve => setTimeout(() => resolve(fallback), ms))
+  ]);
+}
+
+async function resolveBrainMtfContext(symbol: string, timeframe: string): Promise<{ higherTimeframe: string; bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' } | null> {
+  const htfMap: Record<string, string> = { '1m': '15m', '3m': '15m', '5m': '1h', '15m': '1h', '30m': '4h', '1h': '4h', '4h': '1d', '1d': '1w' };
+  const htf = htfMap[timeframe] || '1h';
+  const key = `${symbol}:${htf}`;
+  const cached = brainMtfCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { higherTimeframe: cached.higherTimeframe, bias: cached.bias };
+  }
+  const htfCandles = await withTimeout(exchange.fetchCandles(symbol, htf, 80), 900, [] as Candle[]);
+  if (htfCandles.length < 25) return cached ? { higherTimeframe: cached.higherTimeframe, bias: cached.bias } : null;
+  const first = htfCandles[0].close;
+  const last = htfCandles[htfCandles.length - 1].close;
+  const ema20 = htfCandles.slice(-20).reduce((s, c) => s + c.close, 0) / 20;
+  const bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+    last > ema20 * 1.001 && last > first ? 'BULLISH' : last < ema20 * 0.999 && last < first ? 'BEARISH' : 'NEUTRAL';
+  brainMtfCache.set(key, { higherTimeframe: htf, bias, expiresAt: Date.now() + 30_000 });
+  return { higherTimeframe: htf, bias };
+}
 
 let prevCpuSnapshot = os.cpus().map(c => ({ ...c.times }));
 function sampleCpuUsagePct(): number {
@@ -1123,6 +552,8 @@ const MIME_TYPES: Record<string, string> = {
 function sendJson(res: http.ServerResponse, statusCode: number, payload: unknown): void {
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    'Pragma': 'no-cache',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type'
@@ -1160,60 +591,39 @@ function alignSeries(candles: Candle[], values: number[]): { time: number; value
 }
 
 function parseSettings(source: Record<string, any>): StrategySettings {
-  const num = (v: any, fallback: number) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? n : fallback;
-  };
-  const parsed: StrategySettings = {
-    fastEmaPeriod: Math.max(2, num(source.fastEmaPeriod || source.fastEma || DEFAULT_STRATEGY_SETTINGS.fastEmaPeriod, 0)),
-    slowEmaPeriod: Math.max(5, num(source.slowEmaPeriod || source.slowEma || DEFAULT_STRATEGY_SETTINGS.slowEmaPeriod, 0)),
-    macroEmaPeriod: Math.max(20, num(source.macroEmaPeriod || source.macroEma || DEFAULT_STRATEGY_SETTINGS.macroEmaPeriod, 0)),
-    liquidityLookback: Math.max(5, num(source.liquidityLookback || source.lookback || DEFAULT_STRATEGY_SETTINGS.liquidityLookback, 0)),
-    minWickRatio: Math.min(0.9, Math.max(0.05, num(source.minWickRatio || source.minWick || DEFAULT_STRATEGY_SETTINGS.minWickRatio, 0))),
-    riskPerTradePercent: Math.min(2, Math.max(0.05, num(source.riskPerTradePercent || source.risk || DEFAULT_STRATEGY_SETTINGS.riskPerTradePercent, 0))),
-    riskRewardRatio: Math.max(1.5, num(source.riskRewardRatio || source.rr || DEFAULT_STRATEGY_SETTINGS.riskRewardRatio, 0)),
+  return {
+    fastEmaPeriod: Math.max(2, Number(source.fastEmaPeriod || source.fastEma || DEFAULT_STRATEGY_SETTINGS.fastEmaPeriod)),
+    slowEmaPeriod: Math.max(5, Number(source.slowEmaPeriod || source.slowEma || DEFAULT_STRATEGY_SETTINGS.slowEmaPeriod)),
+    macroEmaPeriod: Math.max(20, Number(source.macroEmaPeriod || source.macroEma || DEFAULT_STRATEGY_SETTINGS.macroEmaPeriod)),
+    liquidityLookback: Math.max(5, Number(source.liquidityLookback || source.lookback || DEFAULT_STRATEGY_SETTINGS.liquidityLookback)),
+    minWickRatio: Math.min(0.9, Math.max(0.05, Number(source.minWickRatio || source.minWick || DEFAULT_STRATEGY_SETTINGS.minWickRatio))),
+    riskPerTradePercent: Math.min(10, Math.max(0.25, Number(source.riskPerTradePercent || source.risk || DEFAULT_STRATEGY_SETTINGS.riskPerTradePercent))),
+    riskRewardRatio: Math.max(1.0, Number(source.riskRewardRatio || source.rr || DEFAULT_STRATEGY_SETTINGS.riskRewardRatio)),
     useTrailingStop: source.useTrailingStop !== undefined ? String(source.useTrailingStop) !== 'false' && source.useTrailingStop !== false : DEFAULT_STRATEGY_SETTINGS.useTrailingStop,
-    trailingStopAtrMult: Math.min(6, Math.max(0.5, num(source.trailingStopAtrMult || source.trailMult || DEFAULT_STRATEGY_SETTINGS.trailingStopAtrMult, 0))),
-    tpPercent: Math.min(200, Math.max(0, num(source.tpPercent || 0, 0))),
-    slPercent: Math.min(50, Math.max(0, num(source.slPercent || 0, 0))),
-    rsiPeriod: Math.min(50, Math.max(4, num(source.rsiPeriod || DEFAULT_STRATEGY_SETTINGS.rsiPeriod, 0))),
-    adxPeriod: Math.min(50, Math.max(5, num(source.adxPeriod || DEFAULT_STRATEGY_SETTINGS.adxPeriod, 0))),
-    bbPeriod: Math.min(60, Math.max(5, num(source.bbPeriod || DEFAULT_STRATEGY_SETTINGS.bbPeriod, 0))),
-    bbStdDev: Math.min(4, Math.max(1, num(source.bbStdDev || DEFAULT_STRATEGY_SETTINGS.bbStdDev, 0))),
-    supertrendPeriod: Math.min(50, Math.max(5, num(source.supertrendPeriod || DEFAULT_STRATEGY_SETTINGS.supertrendPeriod, 0))),
-    supertrendMultiplier: Math.min(6, Math.max(1, num(source.supertrendMultiplier || DEFAULT_STRATEGY_SETTINGS.supertrendMultiplier, 0))),
-    initialBalance: Math.max(100, num(source.initialBalance || DEFAULT_STRATEGY_SETTINGS.initialBalance, 0)),
-    feeBps: Math.min(200, Math.max(0, num(source.feeBps ?? DEFAULT_STRATEGY_SETTINGS.feeBps, 0))),
-    slippageBps: Math.min(200, Math.max(0, num(source.slippageBps ?? DEFAULT_STRATEGY_SETTINGS.slippageBps, 0))),
-    spreadBps: Math.min(100, Math.max(0, num(source.spreadBps ?? DEFAULT_STRATEGY_SETTINGS.spreadBps, 0))),
-    maxDailyLossPercent: Math.min(10, Math.max(0.5, num(source.maxDailyLossPercent ?? DEFAULT_STRATEGY_SETTINGS.maxDailyLossPercent, 0))),
-    maxDailyTrades: Math.min(50, Math.max(1, num(source.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades, 0))),
-    maxConsecutiveLosses: Math.min(10, Math.max(1, num(source.maxConsecutiveLosses ?? DEFAULT_STRATEGY_SETTINGS.maxConsecutiveLosses, 0))),
-    dailyProfitTargetPercent: Math.min(50, Math.max(0, num(source.dailyProfitTargetPercent ?? DEFAULT_STRATEGY_SETTINGS.dailyProfitTargetPercent, 0))),
-    maxOpenPositions: Math.min(5, Math.max(1, num(source.maxOpenPositions ?? DEFAULT_STRATEGY_SETTINGS.maxOpenPositions, 0))),
-    lossCooldownMinutes: Math.min(1440, Math.max(0, num(source.lossCooldownMinutes ?? DEFAULT_STRATEGY_SETTINGS.lossCooldownMinutes, 0))),
-    minRiskRewardRatio: Math.min(10, Math.max(1.5, num(source.minRiskRewardRatio ?? DEFAULT_STRATEGY_SETTINGS.minRiskRewardRatio, 0))),
-    minSetupConfidence: Math.min(95, Math.max(25, num(source.minSetupConfidence ?? DEFAULT_STRATEGY_SETTINGS.minSetupConfidence, 0))),
-    maxPortfolioHeatPercent: Math.min(10, Math.max(0.5, num(source.maxPortfolioHeatPercent ?? DEFAULT_STRATEGY_SETTINGS.maxPortfolioHeatPercent, 0))),
-    partialTpEnabled: source.partialTpEnabled !== undefined ? String(source.partialTpEnabled) !== 'false' && source.partialTpEnabled !== false : DEFAULT_STRATEGY_SETTINGS.partialTpEnabled,
-    partialTpRatio: Math.min(0.5, Math.max(0.2, num(source.partialTpRatio ?? DEFAULT_STRATEGY_SETTINGS.partialTpRatio, 0.4))),
-    partialTpR: Math.min(5, Math.max(1.4, num(source.partialTpR ?? DEFAULT_STRATEGY_SETTINGS.partialTpR, 1.6))),
-    breakEvenR: Math.min(5, Math.max(1.0, num(source.breakEvenR ?? DEFAULT_STRATEGY_SETTINGS.breakEvenR, 1.2))),
-    requireClosedCandle: source.requireClosedCandle !== undefined ? String(source.requireClosedCandle) !== 'false' && source.requireClosedCandle !== false : DEFAULT_STRATEGY_SETTINGS.requireClosedCandle,
-    gradeMode: ['a-and-aplus', 'aplus-only', 'off'].includes(String(source.gradeMode)) ? String(source.gradeMode) as StrategySettings['gradeMode'] : DEFAULT_STRATEGY_SETTINGS.gradeMode,
-    maxGradeTradesPerDay: Math.min(12, Math.max(1, num(source.maxGradeTradesPerDay ?? DEFAULT_STRATEGY_SETTINGS.maxGradeTradesPerDay, 3))),
-    useRetestEntries: source.useRetestEntries !== undefined ? String(source.useRetestEntries) !== 'false' && source.useRetestEntries !== false : DEFAULT_STRATEGY_SETTINGS.useRetestEntries,
-    retestExpiryBars: Math.min(48, Math.max(1, num(source.retestExpiryBars ?? DEFAULT_STRATEGY_SETTINGS.retestExpiryBars, 6))),
-    timeStopBars: Math.min(200, Math.max(2, num(source.timeStopBars ?? DEFAULT_STRATEGY_SETTINGS.timeStopBars, 16)))
+    trailingStopAtrMult: Math.min(6, Math.max(0.5, Number(source.trailingStopAtrMult || source.trailMult || DEFAULT_STRATEGY_SETTINGS.trailingStopAtrMult))),
+    tpPercent: Math.min(200, Math.max(0, Number(source.tpPercent || 0))),
+    slPercent: Math.min(50, Math.max(0, Number(source.slPercent || 0))),
+    rsiPeriod: Math.min(50, Math.max(4, Number(source.rsiPeriod || DEFAULT_STRATEGY_SETTINGS.rsiPeriod))),
+    adxPeriod: Math.min(50, Math.max(5, Number(source.adxPeriod || DEFAULT_STRATEGY_SETTINGS.adxPeriod))),
+    bbPeriod: Math.min(60, Math.max(5, Number(source.bbPeriod || DEFAULT_STRATEGY_SETTINGS.bbPeriod))),
+    bbStdDev: Math.min(4, Math.max(1, Number(source.bbStdDev || DEFAULT_STRATEGY_SETTINGS.bbStdDev))),
+    supertrendPeriod: Math.min(50, Math.max(5, Number(source.supertrendPeriod || DEFAULT_STRATEGY_SETTINGS.supertrendPeriod))),
+    supertrendMultiplier: Math.min(6, Math.max(1, Number(source.supertrendMultiplier || DEFAULT_STRATEGY_SETTINGS.supertrendMultiplier))),
+    initialBalance: Math.max(100, Number(source.initialBalance || DEFAULT_STRATEGY_SETTINGS.initialBalance)),
+    feeBps: Math.min(200, Math.max(0, Number(source.feeBps ?? DEFAULT_STRATEGY_SETTINGS.feeBps))),
+    slippageBps: Math.min(200, Math.max(0, Number(source.slippageBps ?? DEFAULT_STRATEGY_SETTINGS.slippageBps))),
+    spreadBps: Math.min(100, Math.max(0, Number(source.spreadBps ?? DEFAULT_STRATEGY_SETTINGS.spreadBps))),
+    maxDailyLossPercent: Math.min(20, Math.max(0.5, Number(source.maxDailyLossPercent ?? DEFAULT_STRATEGY_SETTINGS.maxDailyLossPercent))),
+    maxDailyTrades: Math.min(5000, Math.max(1, Number(source.maxDailyTrades ?? DEFAULT_STRATEGY_SETTINGS.maxDailyTrades))),
+    maxConsecutiveLosses: Math.min(15, Math.max(1, Number(source.maxConsecutiveLosses ?? DEFAULT_STRATEGY_SETTINGS.maxConsecutiveLosses))),
+    dailyProfitTargetPercent: Math.min(50, Math.max(0, Number(source.dailyProfitTargetPercent ?? DEFAULT_STRATEGY_SETTINGS.dailyProfitTargetPercent))),
+    maxOpenPositions: Math.min(15, Math.max(1, Number(source.maxOpenPositions ?? DEFAULT_STRATEGY_SETTINGS.maxOpenPositions))),
+    lossCooldownMinutes: Math.min(1440, Math.max(0, Number(source.lossCooldownMinutes ?? DEFAULT_STRATEGY_SETTINGS.lossCooldownMinutes))),
+    minRiskRewardRatio: Math.min(10, Math.max(1.0, Number(source.minRiskRewardRatio ?? DEFAULT_STRATEGY_SETTINGS.minRiskRewardRatio))),
+    minSetupConfidence: Math.min(95, Math.max(25, Number(source.minSetupConfidence ?? DEFAULT_STRATEGY_SETTINGS.minSetupConfidence))),
+    maxPortfolioHeatPercent: Math.min(20, Math.max(0.5, Number(source.maxPortfolioHeatPercent ?? DEFAULT_STRATEGY_SETTINGS.maxPortfolioHeatPercent))),
+    partialTpEnabled: source.partialTpEnabled !== undefined ? String(source.partialTpEnabled) !== 'false' && source.partialTpEnabled !== false : DEFAULT_STRATEGY_SETTINGS.partialTpEnabled
   };
-  // Any non-numeric input fell back to 0 above; restore safe defaults for
-  // fields where 0 would disable a protection.
-  if (!(parsed.riskPerTradePercent > 0)) parsed.riskPerTradePercent = DEFAULT_STRATEGY_SETTINGS.riskPerTradePercent;
-  if (!((parsed.maxDailyTrades ?? 0) >= 1)) parsed.maxDailyTrades = DEFAULT_STRATEGY_SETTINGS.maxDailyTrades;
-  if (!((parsed.maxOpenPositions ?? 0) >= 1)) parsed.maxOpenPositions = DEFAULT_STRATEGY_SETTINGS.maxOpenPositions;
-  if (!((parsed.minRiskRewardRatio ?? 0) >= 1.5)) parsed.minRiskRewardRatio = DEFAULT_STRATEGY_SETTINGS.minRiskRewardRatio;
-  if (!(parsed.initialBalance >= 100)) parsed.initialBalance = DEFAULT_STRATEGY_SETTINGS.initialBalance;
-  return parsed;
 }
 
 function classifyRegime(adx: number, close: number, ema200: number | null) {
@@ -1261,9 +671,28 @@ function computeMarketAnalytics(
     ? signal
     : new EmaVwapLiquidityStrategy(settings).analyze(candles);
   const baseDiag = signal.diagnostics || liquidityDiagSignal.diagnostics || confluence.signal.diagnostics;
+
+  const liveOrderFlow = orderFlowConnector.getCachedOrRefresh(symbol);
+  let councilVotes = baseDiag?.councilVotes;
+  if ((!councilVotes || councilVotes.length === 0) && candles.length >= 48) {
+    try {
+      const pState = paperTrader.getState();
+      const councilRes = new MultiAgentTradingCouncil(settings).evaluate(candles, symbol, null, null, true, {
+        equity: pState.cashBalance || settings.initialBalance || 10000,
+        availableCash: pState.cashBalance || settings.initialBalance || 10000,
+        openPositions: pState.positions || [],
+        orderFlow: liveOrderFlow
+      });
+      councilVotes = councilRes.votes;
+    } catch {
+      councilVotes = undefined;
+    }
+  }
+
   const mergedDiagnostics = baseDiag
     ? {
         ...baseDiag,
+        councilVotes,
         verdict: baseDiag.verdict || confluence.verdict,
         redFlags: baseDiag.redFlags?.length ? baseDiag.redFlags : confluence.redFlags,
         caps: baseDiag.caps?.length ? baseDiag.caps : confluence.caps,
@@ -1338,7 +767,112 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     return true;
   }
 
+  const tgInitData = req.headers['x-telegram-init-data'];
+  if (typeof tgInitData === 'string' && tgInitData.trim().length > 0) {
+    const botToken = telegramCommandCenter.getBotToken();
+    const check = verifyTelegramWebAppInitData(tgInitData, botToken);
+    if (!check.valid) {
+      sendJson(res, 401, { error: `Telegram Mini App auth failed: ${check.reason}` });
+      return true;
+    }
+    const authUser = telegramCommandCenter.security.isAuthorized({ userId: check.userId });
+    if (!authUser.ok) {
+      sendJson(res, 403, { error: `Unauthorized Telegram user: ${authUser.reason}` });
+      return true;
+    }
+  }
+
   try {
+    if (url.pathname === '/api/instruments' && req.method === 'GET') {
+      sendJson(res, 200, { instruments: listCanonicalInstruments() });
+      return true;
+    }
+
+    if (url.pathname === '/api/data/parity-check' && req.method === 'GET') {
+      const rawSymbol = url.searchParams.get('symbol') || 'BTC/USDT';
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const inst = resolveInstrument(rawSymbol);
+      const t0 = Date.now();
+      const candles = await exchange.fetchCandles(inst.displaySymbol, timeframe, 120).catch(() => []);
+      const latencyMs = Date.now() - t0;
+      if (candles.length > 0) {
+        sharedCandleSync.recordFeedSample(inst.displaySymbol, latencyMs, Date.now());
+      }
+      const report = sharedCandleSync.buildParityReport({
+        symbol: inst.displaySymbol,
+        timeframe,
+        candles,
+        fetchLatencyMs: latencyMs
+      });
+      sendJson(res, 200, report);
+      return true;
+    }
+
+    if (url.pathname === '/api/brain/vortex-state' && req.method === 'GET') {
+      const symbol = url.searchParams.get('symbol') || paperTrader.getState().symbol || 'BTC/USDT';
+      const timeframe = url.searchParams.get('timeframe') || paperTrader.getState().timeframe || '1h';
+      const t0 = performance.now();
+      const [candles, orderFlow] = await Promise.all([
+        exchange.fetchCandles(symbol, timeframe, 260).catch(() => []),
+        orderFlowConnector.fetchSnapshot(symbol).catch(() => null)
+      ]);
+      const workerState = paperTrader.getState();
+      const analytics = candles.length >= 20
+        ? computeMarketAnalytics(candles, symbol, timeframe, workerState.strategyId, workerState.settings)
+        : null;
+      const snap = sharedVortexTelemetry.buildSnapshot({
+        symbol,
+        timeframe,
+        candles,
+        signal: analytics?.signal ?? null,
+        diagnostics: analytics?.diagnostics ?? null,
+        metrics: analytics?.metrics ?? null,
+        riskState: paperTrader.getRiskSnapshot(),
+        orderFlow,
+        latencyMs: performance.now() - t0
+      });
+      sendJson(res, 200, snap);
+      return true;
+    }
+
+    if (url.pathname === '/api/brain/history' && req.method === 'GET') {
+      const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+      sendJson(res, 200, { cycles: sharedBrainTelemetry.getHistory(limit) });
+      return true;
+    }
+
+    if (url.pathname === '/api/brain/simulate' && req.method === 'POST') {
+      const body = (await readJsonBody(req).catch(() => ({}))) as Record<string, any>;
+      const sym = String(body.symbol || 'BTC/USDT');
+      const cid = sharedBrainTelemetry.nextCycleId(sym);
+      const emit = (sourceNode: any, targetNode: any, signalType: any, weight: number, confidence: number, reason: string) =>
+        sharedBrainTelemetry.emitPulse({ cycleId: cid, sourceNode, targetNode, signalType, weight, confidence, latencyMs: 1.4, symbol: sym, reason });
+      emit('FEED_EXCHANGE', 'AGENT_TREND', 'DATA_INGEST', 0.9, 100, `TEST SIM: ${sym} tick ingested`);
+      emit('FEED_ORDERFLOW', 'AGENT_LIQUIDITY', 'DATA_INGEST', 0.85, 100, 'TEST SIM: CVD +2.4M delta shift');
+      emit('AGENT_TREND', 'COUNCIL_DEBATE', 'AGENT_VOTE', 0.85, 82, 'TEST SIM: EMA 9/20 bullish alignment');
+      emit('AGENT_LIQUIDITY', 'COUNCIL_DEBATE', 'AGENT_VOTE', 0.9, 88, 'TEST SIM: SSL sweep reclaimed');
+      emit('AGENT_ICT', 'COUNCIL_DEBATE', 'AGENT_VOTE', 0.75, 79, 'TEST SIM: Bullish FVG retest');
+      emit('COUNCIL_DEBATE', 'RISK_SHIELD', 'CONSENSUS_LONG', 0.92, 84, 'TEST SIM: 84% Bullish Consensus');
+      const vetoed = Boolean(body.veto);
+      if (vetoed) {
+        emit('RISK_SHIELD', 'EXECUTION_CORE', 'RISK_VETO', 1, 100, 'TEST SIM: BLOCKED R:R 1.85 < 2.20');
+      } else {
+        emit('RISK_SHIELD', 'EXECUTION_CORE', 'ORDER_FIRED', 1, 84, `TEST SIM: LONG ${sym} approved`);
+      }
+      const cycle = sharedBrainTelemetry.completeCycle({
+        cycleId: cid,
+        symbol: sym,
+        regime: 'TRENDING_BULL',
+        outcome: vetoed ? 'VETOED' : 'APPROVED',
+        bullForce: 84,
+        bearForce: 16,
+        totalLatencyMs: 3.2,
+        vetoReason: vetoed ? 'TEST SIM: R:R < 2.20' : null
+      });
+      sendJson(res, 200, { ok: true, cycle });
+      return true;
+    }
+
     if (url.pathname === '/api/health' && req.method === 'GET') {
       sendJson(res, 200, {
         ok: true,
@@ -1351,67 +885,16 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
-
-    if (url.pathname === '/api/quant/expectancy' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, ...paperTrader.getExpectancyStats() });
-      return true;
-    }
-
-    if (url.pathname === '/api/instruments' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, ...instrumentsPublicJson() });
-      return true;
-    }
-
-    if (url.pathname === '/api/data/parity-check' && req.method === 'GET') {
-      const symbol = url.searchParams.get('symbol') || paperTrader.getState().symbol || 'XAU/USD';
-      const timeframe = url.searchParams.get('timeframe') || '1h';
-      const inst = resolveInstrument(symbol);
-      if (!inst) {
-        sendJson(res, 400, { ok: false, error: `Unknown instrument: ${symbol}` });
-        return true;
-      }
-      const startedAt = Date.now();
-      let source = 'candleSync-ws';
-      if (inst.marketType === 'binance_spot' || inst.marketType === 'binance_futures') {
-        candleSync.ensureStream(symbol, timeframe);
-      }
-      let candle = candleSync.getLatest(symbol, timeframe);
-      let lastPrice: number | null = null;
-      try {
-        lastPrice = await exchange.fetchFastPrice(symbol);
-      } catch { lastPrice = null; }
-      if (!candle) {
-        try {
-          const klines = await exchange.fetchFastKlines(symbol, timeframe, 2);
-          if (klines && klines.length) {
-            candleSync.seed(symbol, timeframe, klines);
-            candle = candleSync.getLatest(symbol, timeframe);
-            source = 'rest-klines';
-          }
-        } catch { /* explicit unavailable below */ }
-      }
-      if (!candle && lastPrice === null) source = 'unavailable';
-      const snap = orderFlowConnector.getCachedOrRefresh(symbol);
-      const report = buildParityReport(inst, symbol, timeframe, {
-        candle,
-        lastPrice,
-        spreadBps: snap ? snap.spreadBps : null,
-        latencyMs: Date.now() - startedAt,
-        health: candleSync.health(inst, symbol, timeframe),
-        sessionOpen: isSessionOpen(inst),
-        source
-      });
-      sendJson(res, 200, { ...report, sync: candleSync.stats(symbol, timeframe) });
-      return true;
-    }
-
     if (url.pathname === '/api/system/performance' && req.method === 'GET') {
       sendJson(res, 200, globalPerfMonitor.getReport());
       return true;
     }
 
     if (url.pathname === '/api/orderflow/status' && req.method === 'GET') {
-      sendJson(res, 200, await getOrderflowStatus());
+      sendJson(res, 200, {
+        ...(await getOrderflowStatus()),
+        mcp: sharedOrderFlowMcpBridge.getStatus()
+      });
       return true;
     }
 
@@ -1422,10 +905,59 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/orderflow/terminal' && req.method === 'GET') {
+      const symbol = url.searchParams.get('symbol') || paperTrader.getState().symbol || 'BTC/USDT';
+      const timeframe = url.searchParams.get('timeframe') || '15m';
+      const limit = Math.min(200, Math.max(48, Number(url.searchParams.get('limit') || 96)));
+      const terminal = await orderFlowConnector.fetchTerminalAnalysis(symbol, timeframe, limit);
+      sendJson(res, terminal ? 200 : 404, {
+        ok: Boolean(terminal),
+        symbol,
+        timeframe,
+        terminal,
+        error: terminal ? null : `Unable to load Order Flow terminal data for ${symbol}`
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/orderflow/symbols' && req.method === 'GET') {
+      const globalAssets = [
+        { symbol: 'XAU/USD', name: 'Gold Spot/Perp', group: 'COMMODITIES' },
+        { symbol: 'BTC/USDT', name: 'Bitcoin', group: 'CRYPTO' },
+        { symbol: 'ETH/USDT', name: 'Ethereum', group: 'CRYPTO' },
+        { symbol: 'SOL/USDT', name: 'Solana', group: 'CRYPTO' },
+        { symbol: 'BNB/USDT', name: 'BNB', group: 'CRYPTO' },
+        { symbol: 'XRP/USDT', name: 'XRP', group: 'CRYPTO' },
+        { symbol: 'DOGE/USDT', name: 'Dogecoin', group: 'CRYPTO' },
+        { symbol: 'AVAX/USDT', name: 'Avalanche', group: 'CRYPTO' },
+        { symbol: 'ADA/USDT', name: 'Cardano', group: 'CRYPTO' },
+        { symbol: 'LINK/USDT', name: 'Chainlink', group: 'CRYPTO' },
+        { symbol: 'SUI/USDT', name: 'Sui', group: 'CRYPTO' },
+        { symbol: 'NEAR/USDT', name: 'NEAR Protocol', group: 'CRYPTO' }
+      ];
+      sendJson(res, 200, {
+        ok: true,
+        global: globalAssets,
+        india: INDIAN_INDEX_CATALOG
+      });
+      return true;
+    }
+
     if (url.pathname === '/api/orderflow/screener' && req.method === 'GET') {
-      const watchlist = paperTrader.getState().watchlist || ['XAU/USD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'];
+      const marketFilter = (url.searchParams.get('market') || 'all').toLowerCase();
+      const globalList = paperTrader.getState().watchlist?.filter(s => !isIndianMarketSymbol(s))
+        || ['XAU/USD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'];
+      const indiaKeySet = INDIAN_INDEX_CATALOG
+        .filter(i => i.isCore || ['NIFTYIT', 'NIFTYAUTO', 'NIFTYPHARMA', 'NIFTYMETAL', 'NIFTYPSUBANK', 'BANKEX'].includes(i.symbol))
+        .map(i => i.symbol);
+      const indiaFull = INDIAN_INDEX_CATALOG.map(i => i.symbol);
+      const watchlist = marketFilter === 'india'
+        ? (url.searchParams.get('scope') === 'full' ? indiaFull : indiaKeySet)
+        : marketFilter === 'global'
+          ? globalList
+          : [...globalList, ...indiaKeySet];
       const snapshots = await orderFlowConnector.fetchScreenerBatch(watchlist);
-      sendJson(res, 200, { ok: true, count: snapshots.length, snapshots });
+      sendJson(res, 200, { ok: true, market: marketFilter, count: snapshots.length, snapshots });
       return true;
     }
 
@@ -1533,19 +1065,54 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if ((url.pathname === '/api/agents/mtf-autonomous' || url.pathname === '/api/agents/mtf-autonomous/reevaluate') && (req.method === 'GET' || req.method === 'POST')) {
+      const state = paperTrader.getState();
+      const body = (req.method === 'POST' ? await readJsonBody(req).catch(() => ({})) : {}) as Record<string, any>;
+      const symbol = url.searchParams.get('symbol') || body.symbol || state.symbol || 'BTC/USDT';
+      const forceReeval = url.pathname.endsWith('/reevaluate') || url.searchParams.get('force') === 'true' || Boolean(body.forceReeval);
+
+      const entries = await Promise.all(
+        ALL_MTF_TIMEFRAMES.map(async (tf) => {
+          const candles = await exchange.fetchCandles(symbol, tf, 200).catch(() => []);
+          return [tf, candles] as [MtfTimeframe, typeof candles];
+        })
+      );
+      const candlesByTimeframe = Object.fromEntries(entries) as Partial<Record<MtfTimeframe, any[]>>;
+      const riskSnap = paperTrader.getRiskSnapshot();
+      const report = autonomousMtfCoordinator.evaluate({
+        symbol,
+        candlesByTimeframe,
+        baseSettings: state.settings,
+        openPositions: state.positions || [],
+        dailyPnlPercent: riskSnap.dailyPnlPercent || 0,
+        forceReeval
+      });
+      sendJson(res, 200, { ok: true, report });
+      return true;
+    }
+
+    if (url.pathname === '/api/agents/mtf-autonomous/config' && req.method === 'POST') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const updated = autonomousMtfCoordinator.updateRiskConfig(body || {});
+      sendJson(res, 200, { ok: true, riskConfig: updated });
+      return true;
+    }
+
     if (url.pathname === '/api/market' && req.method === 'GET') {
       const symbol = url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = url.searchParams.get('timeframe') || '1h';
       const strategyId = (url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(numParam(url.searchParams.get('limit'), 350), 1500);
+      const limit = Math.min(Number(url.searchParams.get('limit') || 2500), 5000);
       const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
 
+      const tMarket0 = performance.now();
       const [candles, ticker] = await Promise.all([
         exchange.fetchCandles(symbol, timeframe, limit),
         exchange.fetchTicker(symbol)
       ]);
 
       const analytics = computeMarketAnalytics(candles, symbol, timeframe, strategyId, settings);
+      const calcMs = Number((performance.now() - tMarket0).toFixed(1));
       const latestCandle = candles[candles.length - 1];
 
       sendJson(res, 200, {
@@ -1555,6 +1122,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         strategyId,
         strategyName: analytics.strategyName,
         marketStatus: getMarketSessionStatus(symbol, Date.now()),
+        calcMs,
+        computedAt: Date.now(),
         settings,
         candles: candles.map(c => ({
           time: Math.floor(c.timestamp / 1000),
@@ -1587,7 +1156,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const cacheKey = `${symbol}:${timeframe}:${strategyId}`;
 
       let entry = liveTickStateCache.get(cacheKey);
-      const needsKlineRefresh = !entry || !entry.lastKlineAt || (Date.now() - entry.lastKlineAt > 1800);
+      const needsKlineRefresh = !entry || !entry.lastKlineAt || (Date.now() - entry.lastKlineAt > 3000);
       const [recentCandles, fastPrice] = await Promise.all([
         needsKlineRefresh ? exchange.fetchFastKlines(symbol, timeframe, 2).catch(() => null) : Promise.resolve(null),
         exchange.fetchFastPrice(symbol).catch(() => null)
@@ -1618,6 +1187,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       if (recentCandles && recentCandles.length > 0) {
         entry.candles = mergeLatestCandles(entry.candles, recentCandles);
       }
+      if (!entry.candles || entry.candles.length === 0) {
+        sendJson(res, 503, { error: `No candle data available for ${symbol}` });
+        return true;
+      }
       const latest = entry.candles[entry.candles.length - 1];
       const livePrice = fastPrice ?? latest.close;
 
@@ -1637,14 +1210,15 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       };
 
       const tTick0 = performance.now();
-      const priceMovedEnough = !entry.lastAnalyticsPrice || Math.abs(livePrice - entry.lastAnalyticsPrice) / entry.lastAnalyticsPrice >= 0.0005;
-      const analyticsExpired = !entry.lastAnalytics || !entry.lastAnalyticsAt || (Date.now() - entry.lastAnalyticsAt > 1200);
-      const analytics = (needsKlineRefresh || priceMovedEnough || analyticsExpired)
+      const priceMovedEnough = !entry.lastAnalyticsPrice || Math.abs(livePrice - entry.lastAnalyticsPrice) / entry.lastAnalyticsPrice >= 0.002;
+      const analyticsExpired = !entry.lastAnalytics || !entry.lastAnalyticsAt || (Date.now() - entry.lastAnalyticsAt > 5000);
+      const analyticsUpdated = Boolean(needsKlineRefresh || priceMovedEnough || analyticsExpired);
+      const analytics = analyticsUpdated
         ? globalPerfMonitor.measureSync('calculation', `LiveTickAnalytics(${symbol})`, () =>
             computeMarketAnalytics(entry.candles, symbol, timeframe, strategyId, settings)
           )
         : entry.lastAnalytics!;
-      if (needsKlineRefresh || priceMovedEnough || analyticsExpired) {
+      if (analyticsUpdated) {
         entry.lastAnalytics = analytics;
         entry.lastAnalyticsAt = Date.now();
         entry.lastAnalyticsPrice = livePrice;
@@ -1655,12 +1229,16 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
       const workerState = paperTrader.getState();
       const liveStats = await computeLivePortfolioStats(workerState, symbol, livePrice);
-      globalPerfMonitor.record('httpApi', performance.now() - tTick0, `GET /api/live-tick (${symbol})`);
+      const calcMs = Number((performance.now() - tTick0).toFixed(1));
+      globalPerfMonitor.record('httpApi', calcMs, `GET /api/live-tick (${symbol})`);
 
       sendJson(res, 200, {
         symbol,
         timeframe,
         timestamp: Date.now(),
+        computedAt: entry.lastAnalyticsAt ?? Date.now(),
+        calcMs,
+        analyticsUpdated,
         candle: liveCandle,
         ticker: {
           last: livePrice,
@@ -1669,7 +1247,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           low: liveCandle.low,
           volume: liveCandle.volume
         },
-        tail: {
+        tail: analyticsUpdated ? {
           emaFast: analytics.indicators.emaFast[analytics.indicators.emaFast.length - 1] || null,
           emaSlow: analytics.indicators.emaSlow[analytics.indicators.emaSlow.length - 1] || null,
           emaMacro: analytics.indicators.emaMacro[analytics.indicators.emaMacro.length - 1] || null,
@@ -1685,7 +1263,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           macdLine: analytics.indicators.macdLine[analytics.indicators.macdLine.length - 1] || null,
           macdSignal: analytics.indicators.macdSignal[analytics.indicators.macdSignal.length - 1] || null,
           macdHist: analytics.indicators.macdHist[analytics.indicators.macdHist.length - 1] || null
-        },
+        } : null,
         metrics: analytics.metrics,
         signal: analytics.signal,
         diagnostics: analytics.diagnostics,
@@ -1725,8 +1303,44 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       res.write(': connected\n\n');
 
       let closed = false;
-      let cachedCandles = await exchange.fetchCandles(symbol, timeframe, 260);
-      let cachedAnalytics = computeMarketAnalytics(cachedCandles, symbol, timeframe, strategyId, settings);
+      let timer: NodeJS.Timeout | null = null;
+      const onBrainPulse = (pulse: any) => {
+        if (!closed) {
+          try { res.write(`event: brain_pulse\ndata: ${JSON.stringify(pulse)}\n\n`); } catch {}
+        }
+      };
+      const onVortexPulse = (pulse: any) => {
+        if (!closed) {
+          try { res.write(`event: vortex_pulse\ndata: ${JSON.stringify(pulse)}\n\n`); } catch {}
+        }
+      };
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        sharedBrainTelemetry.off('brain_pulse', onBrainPulse);
+        sharedVortexTelemetry.off('vortex_pulse', onVortexPulse);
+      };
+      sharedBrainTelemetry.on('brain_pulse', onBrainPulse);
+      sharedVortexTelemetry.on('vortex_pulse', onVortexPulse);
+      req.on('close', cleanup);
+
+      let cachedCandles: Candle[] = [];
+      let cachedAnalytics: ReturnType<typeof computeMarketAnalytics> | null = null;
+      try {
+        cachedCandles = await exchange.fetchCandles(symbol, timeframe, 260);
+        if (closed) return true;
+        if (cachedCandles.length > 0) {
+          cachedAnalytics = computeMarketAnalytics(cachedCandles, symbol, timeframe, strategyId, settings);
+        }
+      } catch {
+        if (closed) return true;
+      }
+      if (closed) return true;
+
       let isBusy = false;
       let tickCount = 0;
 
@@ -1735,12 +1349,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         isBusy = true;
         try {
           const prevLen = cachedCandles.length;
-          const recentCandles = (await exchange.fetchFastKlines(symbol, timeframe, 2))
-            || (await exchange.fetchCandles(symbol, timeframe, 2));
+          const recentCandles = (await exchange.fetchFastKlines(symbol, timeframe, 5))
+            || (await exchange.fetchCandles(symbol, timeframe, 5));
           cachedCandles = mergeLatestCandles(cachedCandles, recentCandles);
+          if (!cachedCandles || cachedCandles.length === 0) return;
           const barRolled = cachedCandles.length !== prevLen;
 
-          if (tickCount % 6 === 0 || barRolled) {
+          if (!cachedAnalytics || tickCount % 6 === 0 || barRolled) {
             cachedAnalytics = computeMarketAnalytics(cachedCandles, symbol, timeframe, strategyId, settings);
           }
           tickCount += 1;
@@ -1772,7 +1387,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
               low: latest.low,
               volume: latest.volume
             },
-            tail: (tickCount % 6 === 1 || barRolled)
+            tail: (tickCount % 6 === 1 || barRolled) && cachedAnalytics
               ? {
                   emaFast: cachedAnalytics.indicators.emaFast[cachedAnalytics.indicators.emaFast.length - 1] || null,
                   emaSlow: cachedAnalytics.indicators.emaSlow[cachedAnalytics.indicators.emaSlow.length - 1] || null,
@@ -1791,12 +1406,14 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
                   macdHist: cachedAnalytics.indicators.macdHist[cachedAnalytics.indicators.macdHist.length - 1] || null
                 }
               : null,
-            metrics: cachedAnalytics.metrics,
-            signal: cachedAnalytics.signal,
-            diagnostics: cachedAnalytics.diagnostics,
+            metrics: cachedAnalytics?.metrics ?? null,
+            signal: cachedAnalytics?.signal ?? null,
+            diagnostics: cachedAnalytics?.diagnostics ?? null,
             workerLive: {
               running: workerState.running,
+              paused: Boolean(workerState.paused),
               symbol: workerState.symbol,
+              strategyId: workerState.strategyId,
               equity: liveStats.liveEquity,
               cashBalance: workerState.cashBalance,
               realizedPnl: workerState.realizedPnl,
@@ -1806,7 +1423,12 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
               markPrice: liveStats.markPrice,
               position: workerState.position,
               positions: liveStats.positions,
+              maxConcurrentPositions: workerState.maxConcurrentPositions,
               priceBySymbol: liveStats.priceBySymbol,
+              circuitBreakerTriggered: workerState.circuitBreakerTriggered,
+              riskState: workerState.riskState,
+              riskConfig: workerState.riskConfig,
+              pendingProposals: workerState.pendingProposals,
               tradesCount: workerState.trades.length
             }
           };
@@ -1822,14 +1444,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       };
 
       void pushTick();
-      const timer = setInterval(() => {
+      timer = setInterval(() => {
         void pushTick();
       }, 1500);
-
-      req.on('close', () => {
-        closed = true;
-        clearInterval(timer);
-      });
       return true;
     }
 
@@ -1886,7 +1503,11 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const marketFilter = (url.searchParams.get('market') || 'all').toLowerCase();
       const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
       const globalPairs = ['XAU/USD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT', 'XRP/USDT'];
-      const indiaPairs = INDIAN_INDEX_CATALOG.map(i => i.symbol);
+      const indiaPairs = marketFilter === 'india' || url.searchParams.get('scope') === 'full'
+        ? INDIAN_INDEX_CATALOG.map(i => i.symbol)
+        : INDIAN_INDEX_CATALOG
+            .filter(i => i.isCore || ['NIFTYIT', 'NIFTYAUTO', 'NIFTYPHARMA', 'NIFTYMETAL', 'NIFTYPSUBANK', 'BANKEX'].includes(i.symbol))
+            .map(i => i.symbol);
       const pairs = marketFilter === 'india'
         ? indiaPairs
         : marketFilter === 'global'
@@ -1934,6 +1555,58 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const refresh = url.searchParams.get('refresh') === 'true';
       const snapshot = await economicNewsEngine.getMacroSnapshot(refresh);
       sendJson(res, 200, snapshot);
+      return true;
+    }
+
+    if (url.pathname === '/api/news/macro-intel' && req.method === 'GET') {
+      const refresh = url.searchParams.get('refresh') === 'true';
+      const state = paperTrader.getState();
+      const report = refresh
+        ? await paperTrader.getMacroIntelBridge().fetchReport({
+            trackedAssets: state.watchlist,
+            currentPrices: state.priceBySymbol,
+            forceRefresh: true
+          })
+        : (paperTrader.getMacroIntelBridge().getCachedReport() ||
+            (await sharedMacroIntelBridge.fetchReport({
+              trackedAssets: state.watchlist,
+              currentPrices: state.priceBySymbol,
+              forceRefresh: false
+            })));
+      sendJson(res, 200, {
+        shadowMode: paperTrader.getMacroIntelBridge().isShadowMode(),
+        report
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/news/macro-intel' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const state = paperTrader.getState();
+      const report = await paperTrader.getMacroIntelBridge().fetchReport({
+        trackedAssets: Array.isArray(body.trackedAssets) ? body.trackedAssets : state.watchlist,
+        technicalSignals: Array.isArray(body.technicalSignals) ? body.technicalSignals : undefined,
+        currentPrices: body.currentPrices || state.priceBySymbol,
+        injectedArticles: Array.isArray(body.injectedArticles) ? body.injectedArticles : undefined,
+        injectedCalendar: Array.isArray(body.injectedCalendar) ? body.injectedCalendar : undefined,
+        forceRefresh: body.forceRefresh !== false,
+        disableLlm: Boolean(body.disableLlm),
+        includeLiveFeeds: body.includeLiveFeeds !== false,
+        shadowMode: typeof body.shadowMode === 'boolean' ? body.shadowMode : undefined,
+        simulateFailure: Boolean(body.simulateFailure)
+      });
+      sendJson(res, 200, {
+        shadowMode: paperTrader.getMacroIntelBridge().isShadowMode(),
+        report
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/news/macro-intel/replay' && (req.method === 'GET' || req.method === 'POST')) {
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const scenario = url.searchParams.get('scenario') || body.scenario || undefined;
+      const replayRes = await runPythonQuantBridge('macro_news_replay', { scenario }, 35000);
+      sendJson(res, replayRes.ok ? 200 : 500, replayRes);
       return true;
     }
 
@@ -1988,24 +1661,251 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (url.pathname === '/api/india/indices' && req.method === 'GET') {
-      const indices = await Promise.all(
-        INDIAN_INDEX_CATALOG.map(async idx => {
+      const cat = url.searchParams.get('category') as any;
+      const report = await fetchAllIndianIndices(cat || undefined);
+      // Preserve backward-compatible `indices` array shape while returning full catalog
+      const indices = report.indices.map(i => ({
+        ...i,
+        symbol: i.id,
+        displayName: i.name,
+        price: i.value,
+        changePercent: i.changePercent ?? 0,
+        high: i.dayHigh,
+        low: i.dayLow,
+        currency: 'INR'
+      }));
+      sendJson(res, 200, { ...report, indices });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/overview' && req.method === 'GET') {
+      sendJson(res, 200, await buildIndianMarketOverview());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/nifty50' && req.method === 'GET') {
+      sendJson(res, 200, await buildNifty50Explorer());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/contributions' && req.method === 'GET') {
+      const idx = (url.searchParams.get('index') || 'NIFTY50').toUpperCase() as 'NIFTY50' | 'SENSEX' | 'BANKNIFTY' | 'FINNIFTY';
+      sendJson(res, 200, await calculateIndexContribution(idx));
+      return true;
+    }
+
+    if (url.pathname === '/api/india/sectors' && req.method === 'GET') {
+      sendJson(res, 200, await analyzeSectorRotation());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/banking' && req.method === 'GET') {
+      sendJson(res, 200, await analyzeBankingIntelligence());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/breadth' && req.method === 'GET') {
+      sendJson(res, 200, await analyzeMarketBreadth());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/institutional' && req.method === 'GET') {
+      sendJson(res, 200, await fetchInstitutionalActivity());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/derivatives' && req.method === 'GET') {
+      const sym = (url.searchParams.get('symbol') || 'NIFTY').toUpperCase() as 'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'SENSEX';
+      const expiry = url.searchParams.get('expiry') || undefined;
+      sendJson(res, 200, await analyzeDerivatives(sym, expiry));
+      return true;
+    }
+
+    if (url.pathname === '/api/india/global' && req.method === 'GET') {
+      sendJson(res, 200, await analyzeGlobalMarkets());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/economic' && req.method === 'GET') {
+      sendJson(res, 200, await fetchIndianEconomicAndNews());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/technicals' && req.method === 'GET') {
+      const sym = url.searchParams.get('symbol') || 'NIFTY50';
+      const tf = url.searchParams.get('timeframe') || '1h';
+      sendJson(res, 200, await analyzeIndianTechnicals(sym, tf));
+      return true;
+    }
+
+    if (url.pathname === '/api/india/regime' && req.method === 'GET') {
+      sendJson(res, 200, await detectIndianMarketRegime());
+      return true;
+    }
+
+    if (url.pathname === '/api/india/ai/ask' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const question = String(body.question || 'Why is NIFTY moving today?');
+      sendJson(res, 200, await askIndianMarketIntelligenceAgent(question));
+      return true;
+    }
+
+    if (url.pathname === '/api/india/agent-context' && req.method === 'GET') {
+      const force = url.searchParams.get('refresh') === 'true';
+      sendJson(res, 200, await getAgentIndianIntelligenceContext(force));
+      return true;
+    }
+
+    if (url.pathname === '/api/india/alerts' && req.method === 'GET') {
+      sendJson(res, 200, {
+        alerts: indiaStore.getRecentAlerts(60),
+        thresholds: indianMonitor.getThresholds()
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/alerts/scan' && req.method === 'POST') {
+      const alerts = await indianMonitor.runScanCycle(true);
+      sendJson(res, 200, { generated: alerts.length, alerts });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/alerts/config' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, { thresholds: indianMonitor.updateThresholds(body) });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/watchlist' && req.method === 'GET') {
+      sendJson(res, 200, { symbols: indiaStore.getWatchlist() });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/watchlist' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const symbols = Array.isArray(body.symbols) ? body.symbols : [];
+      sendJson(res, 200, { symbols: indiaStore.saveWatchlist(symbols) });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/audit' && req.method === 'GET') {
+      sendJson(res, 200, { entries: indiaStore.getAuditLog(60) });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/nifty-intelligence' && req.method === 'GET') {
+      const force = url.searchParams.get('refresh') === 'true';
+      const persist = url.searchParams.get('persist') !== 'false';
+      sendJson(res, 200, await niftyIntelligenceSynthesizer.synthesize(force, persist));
+      return true;
+    }
+
+    if (url.pathname === '/api/india/nifty-intelligence/history' && req.method === 'GET') {
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 60)));
+      const datePrefix = url.searchParams.get('date') || undefined;
+      sendJson(res, 200, { snapshots: indiaStore.getNiftySnapshots(limit, datePrefix) });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/nifty-intelligence/confirm' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const assessment = await getNiftySignalConfirmation({
+        signalType: String(body.signalType || 'GENERAL').toUpperCase() as any,
+        direction: String(body.direction || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+        sector: body.sector ? String(body.sector) : undefined,
+        independentlyConfirmed: Boolean(body.independentlyConfirmed)
+      });
+      sendJson(res, 200, assessment);
+      return true;
+    }
+
+    if (url.pathname === '/api/india/nifty-intelligence/universe' && req.method === 'GET') {
+      const asOf = url.searchParams.get('asOf');
+      const constituents = asOf ? niftyUniverseManager.getUniverseAsOf(asOf) : niftyUniverseManager.getActiveUniverse();
+      sendJson(res, 200, {
+        asOf: asOf || 'LIVE',
+        count: constituents.length,
+        constituents,
+        revisions: niftyUniverseManager.getRevisions()
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/india/nifty-intelligence/backtest' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const report = runNiftyIntelligenceResearchBacktest(body);
+      sendJson(res, 200, report);
+      return true;
+    }
+
+    if (url.pathname === '/api/intelligence/center' && req.method === 'GET') {
+      const refresh = url.searchParams.get('refresh') === 'true';
+      const symbol = url.searchParams.get('symbol') || 'NIFTY50';
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const intel = await buildMarketIntelligenceCenterSnapshot(refresh);
+      const discoverySymbols = [symbol, 'NIFTY50', 'BANKNIFTY', 'XAU/USD', 'BTC/USDT'].filter(
+        (v, idx, arr) => arr.indexOf(v) === idx
+      );
+      const opportunities = await Promise.all(
+        discoverySymbols.slice(0, 4).map(async sym => {
           try {
-            const ticker = await exchange.fetchTicker(idx.symbol);
-            return {
-              ...idx,
-              price: ticker.last,
-              changePercent: Number((ticker.percentage || 0).toFixed(2)),
-              high: ticker.high,
-              low: ticker.low,
-              currency: 'INR'
-            };
+            const candles = await exchange.fetchCandles(sym, timeframe, 240);
+            return TradeDiscoveryEngine.evaluateInstrument({ symbol: sym, timeframe, candles, intel });
           } catch {
-            return { ...idx, price: null, changePercent: 0, high: null, low: null, currency: 'INR' };
+            return TradeDiscoveryEngine.evaluateInstrument({ symbol: sym, timeframe, candles: [], intel });
           }
         })
       );
-      sendJson(res, 200, { indices, updatedAt: Date.now() });
+      sendJson(res, 200, {
+        intel,
+        opportunities,
+        primaryAgentCouncil: opportunities[0]?.councilAssessment ?? null
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/intelligence/discover' && req.method === 'GET') {
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const raw = url.searchParams.get('symbols');
+      const symbols = raw
+        ? raw.split(',').map(s => s.trim()).filter(Boolean)
+        : ['NIFTY50', 'BANKNIFTY', 'XAU/USD', 'BTC/USDT', 'ETH/USDT', 'SOL/USDT'];
+      const intel = await buildMarketIntelligenceCenterSnapshot(false);
+      const opportunities = await Promise.all(
+        symbols.map(async sym => {
+          try {
+            const candles = await exchange.fetchCandles(sym, timeframe, 240);
+            return TradeDiscoveryEngine.evaluateInstrument({ symbol: sym, timeframe, candles, intel });
+          } catch {
+            return TradeDiscoveryEngine.evaluateInstrument({ symbol: sym, timeframe, candles: [], intel });
+          }
+        })
+      );
+      opportunities.sort((a, b) => b.compositeScore - a.compositeScore);
+      sendJson(res, 200, { timeframe, generatedAt: Date.now(), opportunities });
+      return true;
+    }
+
+    if (url.pathname === '/api/intelligence/memory' && req.method === 'GET') {
+      sendJson(res, 200, {
+        summary: sharedIntelligenceMemory.getSummary(),
+        state: sharedIntelligenceMemory.queryAsOf(Date.now())
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/intelligence/ab-evaluate' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const symbol = parseTradingViewInput(String(body.symbol || 'BTC/USDT')).symbol;
+      const timeframe = String(body.timeframe || '1h');
+      const candles = await exchange.fetchCandles(symbol, timeframe, 500);
+      const report = evaluateIntelligenceImpactAB({
+        candles,
+        symbol,
+        timeframe,
+        memory: sharedIntelligenceMemory
+      });
+      sendJson(res, 200, report);
       return true;
     }
 
@@ -2078,12 +1978,102 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/webhook/agent-lens' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const parsedLens = parseAgentLensWebhook(body);
+      const parsedSymbol = parseTradingViewInput(parsedLens.symbol);
+      const workerState = await paperTrader.executeTradingViewSignal({
+        symbol: parsedSymbol.symbol,
+        action: parsedLens.action,
+        timeframe: parsedLens.timeframe || parsedSymbol.timeframe,
+        source: parsedLens.source,
+        stopLoss: parsedLens.stopLoss,
+        takeProfit: parsedLens.takeProfit
+      });
+      sendJson(res, 200, {
+        ok: true,
+        lens: parsedLens,
+        workerState
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/lens' && req.method === 'GET') {
+      const symbol = url.searchParams.get('symbol') || 'XAU/USD';
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const threshold = Number(url.searchParams.get('threshold') || 65);
+      const candles = await exchange.fetchCandles(symbol, timeframe, 260);
+      const packet = buildAgentLensPacket(candles, symbol, timeframe, threshold);
+      sendJson(res, 200, packet);
+      return true;
+    }
+
+    if (url.pathname === '/api/debate' && req.method === 'GET') {
+      const symbol = url.searchParams.get('symbol') || 'XAU/USD';
+      const timeframe = url.searchParams.get('timeframe') || '1h';
+      const candles = await exchange.fetchCandles(symbol, timeframe, 260);
+      const debate = runBullBearDebate(candles, symbol, timeframe);
+      sendJson(res, 200, debate);
+      return true;
+    }
+
+    if (url.pathname === '/api/quant/gate' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await runPythonQuantBridge('robustness_gate', body, 25000);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/fundamentals/edgar' && req.method === 'GET') {
+      const ticker = url.searchParams.get('ticker') || 'AAPL';
+      const limit = Number(url.searchParams.get('limit') || 8);
+      const result = await runPythonQuantBridge('edgar_filings', { ticker, limit }, 25000);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/hyperliquid/markets' && req.method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') || 25);
+      const result = await runPythonQuantBridge('hyperliquid_markets', { limit }, 20000);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/repos/status' && req.method === 'GET') {
+      const result = await runPythonQuantBridge('repo_status', {}, 15000);
+      sendJson(res, result.ok ? 200 : 500, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/quant/backtest-py' && (req.method === 'GET' || req.method === 'POST')) {
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const symbol = String(body.symbol || url.searchParams.get('symbol') || 'XAU/USD');
+      const timeframe = String(body.timeframe || url.searchParams.get('timeframe') || '1h');
+      const fast = Number(body.fast || url.searchParams.get('fast') || 9);
+      const slow = Number(body.slow || url.searchParams.get('slow') || 21);
+      const candles = Array.isArray(body.candles) ? body.candles : await exchange.fetchCandles(symbol, timeframe, 300).catch(() => []);
+      const result = await runPythonQuantBridge('backtest_py', { symbol, fast, slow, candles }, 30000);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/quant/alphalens-ic' && (req.method === 'GET' || req.method === 'POST')) {
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const symbol = String(body.symbol || url.searchParams.get('symbol') || 'XAU/USD');
+      const timeframe = String(body.timeframe || url.searchParams.get('timeframe') || '1h');
+      const horizon = Number(body.horizon || url.searchParams.get('horizon') || 5);
+      const candles = Array.isArray(body.candles) ? body.candles : await exchange.fetchCandles(symbol, timeframe, 300).catch(() => []);
+      const result = await runPythonQuantBridge('alphalens_ic', { symbol, horizon, candles }, 30000);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
     if (url.pathname === '/api/backtest' && (req.method === 'GET' || req.method === 'POST')) {
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
       const strategyId = (body.strategy || url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 500), 1000);
+      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 1500), 5000);
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
 
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
@@ -2093,8 +2083,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         settings.initialBalance,
         settings.riskPerTradePercent,
         settings.useTrailingStop,
-        { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
-        settings
+        { feeBps: settings.feeBps, slippageBps: settings.slippageBps }
       );
       const result = engine.run(candles, symbol);
 
@@ -2120,8 +2109,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
       const strategyId = (body.strategy || url.searchParams.get('strategy') || 'alpha_quant') as StrategyId;
-      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 600), 1000);
-      const folds = Math.min(6, Math.max(2, numParam(body.folds || url.searchParams.get('folds'), 4)));
+      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 1500), 5000);
+      const folds = Math.min(6, Math.max(2, Number(body.folds || url.searchParams.get('folds') || 4)));
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
 
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
@@ -2143,7 +2132,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
-      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 350), 1000);
+      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 350), 1000);
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
       const arena = runStrategyArena(candles, symbol, timeframe, settings);
@@ -2162,6 +2151,20 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         ordersCount: (state.orders || []).length,
         rejectionsCount: (state.rejectedSetups || []).length
       });
+      return true;
+    }
+
+    if (url.pathname === '/api/analytics/loss-audit' && req.method === 'GET') {
+      const state = paperTrader.getState();
+      const symbolFilter = url.searchParams.get('symbol') || undefined;
+      const strategyFilter = url.searchParams.get('strategy') || undefined;
+      const timeframeFilter = url.searchParams.get('timeframe') || undefined;
+      const audit = LossAnalyzer.audit(state.trades || [], {
+        symbol: symbolFilter,
+        strategyId: strategyFilter,
+        timeframe: timeframeFilter
+      });
+      sendJson(res, 200, { audit });
       return true;
     }
 
@@ -2382,13 +2385,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (url.pathname === '/api/worker/orders' && req.method === 'GET') {
-      const limit = Math.min(200, Math.max(10, numParam(url.searchParams.get('limit'), 50)));
+      const limit = Math.min(200, Math.max(10, Number(url.searchParams.get('limit') || 50)));
       sendJson(res, 200, { orders: paperTrader.getOrders(limit) });
       return true;
     }
 
     if (url.pathname === '/api/worker/rejections' && req.method === 'GET') {
-      const limit = Math.min(150, Math.max(10, numParam(url.searchParams.get('limit'), 50)));
+      const limit = Math.min(150, Math.max(10, Number(url.searchParams.get('limit') || 50)));
       sendJson(res, 200, { rejections: paperTrader.getRejectedSetups(limit) });
       return true;
     }
@@ -2398,8 +2401,8 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const symbol = body.symbol || url.searchParams.get('symbol') || 'XAU/USD';
       const timeframe = body.timeframe || url.searchParams.get('timeframe') || '1h';
       const strategyId = (body.strategy || url.searchParams.get('strategy') || 'ema_vwap_liquidity') as StrategyId;
-      const limit = Math.min(numParam(body.limit || url.searchParams.get('limit'), 600), 1000);
-      const folds = Math.min(6, Math.max(2, numParam(body.folds || url.searchParams.get('folds'), 4)));
+      const limit = Math.min(Number(body.limit || url.searchParams.get('limit') || 1500), 5000);
+      const folds = Math.min(6, Math.max(2, Number(body.folds || url.searchParams.get('folds') || 4)));
       const settings = parseSettings(body.settings ? { ...body, ...body.settings } : { ...Object.fromEntries(url.searchParams.entries()), ...body });
 
       const candles = await exchange.fetchCandles(symbol, timeframe, limit);
@@ -2409,8 +2412,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         settings.initialBalance,
         settings.riskPerTradePercent,
         settings.useTrailingStop,
-        { feeBps: settings.feeBps, slippageBps: settings.slippageBps, spreadBps: settings.spreadBps },
-        settings
+        { feeBps: settings.feeBps, slippageBps: settings.slippageBps }
       );
       const report = engine.runWalkForward(candles, symbol, folds);
       sendJson(res, 200, report);
@@ -2433,7 +2435,7 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (url.pathname === '/api/dex/radar' && req.method === 'GET') {
-      const limit = Math.min(25, Math.max(5, numParam(url.searchParams.get('limit'), 16)));
+      const limit = Math.min(25, Math.max(5, Number(url.searchParams.get('limit') || 16)));
       const tokens = await dexPoolAggregator.fetchTrendingSolanaRadar(limit);
       sendJson(res, 200, { tokens, updatedAt: Date.now() });
       return true;
@@ -2480,6 +2482,17 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         ...result,
         config: telegramNotifier.getPublicConfig()
       });
+      return true;
+    }
+
+    if (url.pathname === '/api/telegram/status' && req.method === 'GET') {
+      sendJson(res, 200, telegramCommandCenter.getStatus());
+      return true;
+    }
+
+    if (url.pathname === '/api/telegram/audit' && req.method === 'GET') {
+      const limit = Math.min(200, Math.max(5, Number(url.searchParams.get('limit') || 50)));
+      sendJson(res, 200, { entries: telegramCommandCenter.security.readAuditLog(limit) });
       return true;
     }
 
@@ -2594,11 +2607,32 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         return true;
       }
 
+      const existingInflight = brainInflightMap.get(cacheKey);
+      if (existingInflight) {
+        const data = await existingInflight;
+        sendJson(res, 200, data);
+        return true;
+      }
+
+      const buildBrainPromise = (async () => {
       const tStart = Date.now();
       const liveStats = await computeLivePortfolioStats(state);
-      const [rawCandles, fastMark] = await Promise.all([
+      const cachedOf = orderFlowConnector.getCachedOrRefresh(targetSymbol);
+      const macroPromise = brainMacroCache && brainMacroCache.expiresAt > Date.now()
+        ? Promise.resolve(brainMacroCache.snap)
+        : withTimeout(economicNewsEngine.getMacroSnapshot(), 550, brainMacroCache?.snap ?? null).then(snap => {
+            if (snap) brainMacroCache = { snap, expiresAt: Date.now() + 60_000 };
+            return snap;
+          });
+
+      const [rawCandles, fastMark, liveOfSnap, mtfCtx, macroSnap] = await Promise.all([
         exchange.fetchCandles(targetSymbol, targetTf, 260).catch(() => []),
-        resolveFastMarkPrice(targetSymbol, 0).catch(() => 0)
+        resolveFastMarkPrice(targetSymbol, 0).catch(() => 0),
+        cachedOf
+          ? Promise.resolve(cachedOf)
+          : withTimeout(orderFlowConnector.fetchSnapshot(targetSymbol), 600, null),
+        resolveBrainMtfContext(targetSymbol, targetTf),
+        macroPromise
       ]);
       const candles = rawCandles.slice();
       if (candles.length > 0 && fastMark > 0) {
@@ -2614,13 +2648,28 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         ? computeMarketAnalytics(candles, targetSymbol, targetTf, state.strategyId, state.settings)
         : null;
       const kalman = computeKalmanSeries(candles.slice(-60));
-      const orderFlowSnap = orderFlowConnector.getCachedOrRefresh(targetSymbol);
+      const orderFlowSnap = liveOfSnap || (candles.length >= 5 ? orderFlowConnector.buildFromCandles(targetSymbol, candles) : null);
+      const sbBridge = paperTrader.getSuperBrainBridge();
+      if (candles.length >= 30) {
+        sbBridge.scheduleRefresh(targetSymbol, targetTf, candles);
+      }
+      const superBrainSnap = sbBridge.getCachedDecision(targetSymbol, targetTf);
+      const hyperliquidCoin = sbBridge.getCachedHyperliquidCoin(targetSymbol);
+      const alphalensIc = sbBridge.getCachedAlphalens(targetSymbol, targetTf);
+      const backtestPy = sbBridge.getCachedBacktestPy(targetSymbol, targetTf);
+      const edgarFilings = sbBridge.getCachedEdgar(targetSymbol);
+
       const council = candles.length >= 48
-        ? new MultiAgentTradingCouncil(state.settings).evaluate(candles, targetSymbol, null, null, true, {
+        ? new MultiAgentTradingCouncil(state.settings).evaluate(candles, targetSymbol, mtfCtx, macroSnap, true, {
             equity: liveStats.liveEquity,
             availableCash: state.cashBalance,
             openPositions: liveStats.positions,
-            orderFlow: orderFlowSnap
+            orderFlow: orderFlowSnap,
+            superBrain: superBrainSnap,
+            hyperliquidCoin,
+            alphalensIc,
+            backtestPy,
+            edgarFilings
           })
         : (state.lastCouncilDecision || null);
 
@@ -2628,7 +2677,14 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       await Promise.all(
         watchlistSyms.map(async s => {
           if (!liveStats.priceBySymbol[s]) {
-            liveStats.priceBySymbol[s] = await resolveFastMarkPrice(s, 0);
+            const wc = brainWatchlistPriceCache.get(s);
+            if (wc && wc.expiresAt > Date.now()) {
+              liveStats.priceBySymbol[s] = wc.price;
+            } else {
+              const px = await withTimeout(resolveFastMarkPrice(s, 0), 450, wc?.price ?? 0);
+              if (px > 0) brainWatchlistPriceCache.set(s, { price: px, expiresAt: Date.now() + 3000 });
+              liveStats.priceBySymbol[s] = px;
+            }
           }
         })
       );
@@ -2800,7 +2856,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           };
         }),
         macro: macroSnapshot,
+        macroIntelligence: paperTrader.getMacroIntelBridge().getCachedReport() || sharedMacroIntelBridge.getCachedReport(),
         council,
+        orderFlow: orderFlowSnap,
+        mcpOrderFlow: sharedOrderFlowMcpBridge.getStatus(),
         quant: buildQuantIntelligence({
           symbol: targetSymbol,
           timeframe: targetTf,
@@ -2811,13 +2870,23 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
           maxDailyLossPct: riskCfg.maxDailyLossPercent,
           kalmanZScore: council?.kalmanZScore ?? (recentKalman?.zScore || 0),
           kalmanFairPrice: fairPrice,
-          maxDrawdownPct: PerformanceAnalyticsEngine.analyze(trades, state.initialBalance || 10000).maxDrawdownPercent
+          maxDrawdownPct: PerformanceAnalyticsEngine.analyze(trades, state.initialBalance || 10000).maxDrawdownPercent,
+          orderFlow: orderFlowSnap
         }),
         decisionLogs: (state.logs || []).slice(0, 24)
       };
 
-      brainPayloadCache.set(cacheKey, { data: brainData, expiresAt: Date.now() + 500 });
-      sendJson(res, 200, brainData);
+      brainPayloadCache.set(cacheKey, { data: brainData, expiresAt: Date.now() + 1200 });
+      return brainData;
+      })();
+
+      brainInflightMap.set(cacheKey, buildBrainPromise);
+      try {
+        const brainData = await buildBrainPromise;
+        sendJson(res, 200, brainData);
+      } finally {
+        brainInflightMap.delete(cacheKey);
+      }
       return true;
     }
 
@@ -3037,6 +3106,166 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/worker/position/close' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const symbol = String(body.symbol || 'PRIMARY');
+      const ratio = body.ratio !== undefined ? Number(body.ratio) : 1.0;
+      const reason = String(body.reason || 'Closed via Telegram Control');
+      const result = paperTrader.closePositionInteractive(symbol, ratio, reason);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/position/breakeven' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const symbol = String(body.symbol || 'PRIMARY');
+      const result = paperTrader.moveStopToBreakeven(symbol);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/position/trail' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const symbol = String(body.symbol || 'PRIMARY');
+      const trailPct = body.trailPct !== undefined ? Number(body.trailPct) : 0.5;
+      const result = paperTrader.trailStopLoss(symbol, trailPct);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/close-all' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = paperTrader.closeAllPositions(String(body.reason || 'Close All via Telegram Control'));
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/kill-switch' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const reason = String(body.reason || 'Telegram Emergency Kill Switch');
+      const closed = paperTrader.closeAllPositions(`Kill Switch: ${reason}`);
+      const state = paperTrader.triggerEmergencyShutdown(reason);
+      sendJson(res, 200, { ok: true, closedCount: closed.closedCount, state });
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/mode' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (typeof body.shadowMode === 'boolean') {
+        paperTrader.setShadowMode(body.shadowMode);
+      }
+      if (typeof body.approvalMode === 'boolean') {
+        paperTrader.setApprovalMode(body.approvalMode);
+      }
+      sendJson(res, 200, paperTrader.getState());
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/pause-for' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const minutes = Number(body.minutes || 60);
+      const reason = String(body.reason || `Paused for ${minutes}m via Telegram Control`);
+      sendJson(res, 200, paperTrader.pauseForMinutes(minutes, reason));
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/instrument-toggle' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const symbol = String(body.symbol || '').trim();
+      if (!symbol) {
+        sendJson(res, 400, { error: 'symbol is required' });
+        return true;
+      }
+      const enabled = typeof body.enabled === 'boolean' ? body.enabled : undefined;
+      sendJson(res, 200, paperTrader.toggleInstrument(symbol, enabled));
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/hitl/pending' && req.method === 'GET') {
+      sendJson(res, 200, { proposals: paperTrader.getPendingHitlProposals() });
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/hitl/resolve' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const proposalId = String(body.proposalId || '').trim();
+      const decision = String(body.decision || 'SKIP').toUpperCase() as 'FULL' | 'HALF' | 'SKIP';
+      if (!proposalId || !['FULL', 'HALF', 'SKIP'].includes(decision)) {
+        sendJson(res, 400, { error: 'Valid proposalId and decision (FULL|HALF|SKIP) required' });
+        return true;
+      }
+      const result = paperTrader.resolveHitlProposal(proposalId, decision);
+      sendJson(res, result.ok || result.expired ? 200 : 400, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/chart-data' && req.method === 'GET') {
+      const st = paperTrader.getState();
+      const sym = String(url.searchParams.get('symbol') || st.symbol || 'XAU/USD').trim();
+      const tf = String(url.searchParams.get('timeframe') || st.timeframe || '15m').trim();
+      const candles = await exchange.fetchCandles(sym, tf, 120).catch(() => []);
+      const analytics = candles.length >= 25
+        ? computeMarketAnalytics(candles, sym, tf, st.strategyId, st.settings)
+        : null;
+      const openPos = (st.positions || []).find(p => p.symbol === sym) || null;
+      sendJson(res, 200, {
+        symbol: sym,
+        timeframe: tf,
+        candles: candles.slice(-70),
+        regime: analytics?.metrics?.regime || st.lastMarketRegime?.regime || 'UNKNOWN',
+        signal: analytics?.signal || null,
+        diagnostics: analytics?.diagnostics || null,
+        position: openPos
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/chat' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const message = String(body.message || '').trim();
+      const chatId = String(body.chatId || 'tg-ctrl');
+      if (!message) {
+        sendJson(res, 400, { error: 'message is required' });
+        return true;
+      }
+      const ctx = buildTelegramCommandContext();
+      const replyObj = await ctx.askChatAgent(message, chatId);
+      sendJson(res, 200, replyObj);
+      return true;
+    }
+
+    if (url.pathname === '/api/superbrain/evaluate' && (req.method === 'GET' || req.method === 'POST')) {
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const st = paperTrader.getState();
+      const sym = String(body.symbol || url.searchParams.get('symbol') || st.symbol || 'XAU/USD');
+      const tf = String(body.timeframe || url.searchParams.get('timeframe') || st.timeframe || '1h');
+      const offline = url.searchParams.get('offline') === 'true' || Boolean(body.offline);
+      const candles = await exchange.fetchCandles(sym, tf, 220).catch(() => []);
+      const riskSnap = paperTrader.getRiskSnapshot();
+      const result = await runPythonQuantBridge('superbrain_eval', {
+        dataDir: DATA_DIR,
+        symbol: sym,
+        timeframe: tf,
+        candles,
+        offline,
+        disableLlm: body.disableLlm !== false,
+        openPositionsCount: (st.positions || []).length,
+        currentDailyLossPct: Math.max(0, -(riskSnap?.dailyPnlPercent || 0)),
+        currentHeatPct: riskSnap?.portfolioHeatPercent || 0
+      }, 35000);
+      sendJson(res, result.ok ? 200 : 500, result);
+      return true;
+    }
+
+    if (url.pathname === '/api/superbrain/validate' && (req.method === 'GET' || req.method === 'POST')) {
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const sym = String(body.symbol || url.searchParams.get('symbol') || 'XAU/USD');
+      const offline = url.searchParams.get('offline') !== 'false' && body.offline !== false;
+      const result = await runPythonQuantBridge('superbrain_validate', { symbol: sym, offline }, 45000);
+      sendJson(res, result.ok ? 200 : 500, result);
+      return true;
+    }
+
     sendJson(res, 404, { error: 'API endpoint not found' });
     return true;
   } catch (error: any) {
@@ -3047,9 +3276,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
 function serveStatic(res: http.ServerResponse, url: URL): void {
   const safePath = path.normalize(url.pathname === '/' ? '/index.html' : url.pathname).replace(/^(\.\.[/\\])+/, '');
-  let filePath = path.join(WEB_DIR, safePath);
-
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  let filePath = path.resolve(WEB_DIR, safePath.replace(/^[/\\]+/, ''));
+  const rel = path.relative(WEB_DIR, filePath);
+  if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
     filePath = path.join(WEB_DIR, 'index.html');
   }
 
@@ -3073,10 +3302,40 @@ function serveStatic(res: http.ServerResponse, url: URL): void {
 
 export function startServer(port = PORT): http.Server {
   const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    const handled = await handleApi(req, res, reqUrl);
-    if (!handled) {
-      serveStatic(res, reqUrl);
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const auth = authorizeDashboardRequest(req, reqUrl);
+      if (!auth.allowed) {
+        if (reqUrl.pathname.startsWith('/api/')) {
+          sendJson(res, 401, { error: 'Unauthorized: open dashboard from your authorized Telegram bot (/dashboard).' });
+        } else {
+          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(
+            '<!doctype html><html><body style="font-family:sans-serif;background:#0b0f17;color:#e2e8f0;padding:32px;text-align:center;">' +
+            '<h2>🔒 AetherQuant Mobile Access Protected</h2>' +
+            '<p>Open this dashboard directly from your authorized Telegram bot using <code>/dashboard</code> or <code>/panel</code>.</p>' +
+            '</body></html>'
+          );
+        }
+        return;
+      }
+      if (auth.setAuthCookieToken) {
+        const isHttps = String(req.headers['x-forwarded-proto'] || '').includes('https');
+        res.setHeader(
+          'Set-Cookie',
+          `aq_mobile_auth=${encodeURIComponent(auth.setAuthCookieToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200${isHttps ? '; Secure' : ''}`
+        );
+      }
+      const handled = await handleApi(req, res, reqUrl);
+      if (!handled) {
+        serveStatic(res, reqUrl);
+      }
+    } catch (err: any) {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: err?.message || 'Internal server error' });
+      } else {
+        try { res.end(); } catch {}
+      }
     }
   });
 
@@ -3103,7 +3362,10 @@ export function startServer(port = PORT): http.Server {
       console.log(`======================================================\n`);
       if (require.main === module) {
         void paperTrader.autoStartIfEnabled();
-        telegramNotifier.startCommandPolling(buildTelegramCommandContext());
+        telegramCommandCenter.setDeps(buildTelegramCommandCenterDeps());
+        void telegramCommandCenter.start().then(r => {
+          if (!r.ok) telegramNotifier.startCommandPolling(buildTelegramCommandContext());
+        });
         marketOpenNotifier.startScheduler();
       }
     });

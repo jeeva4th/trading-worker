@@ -688,7 +688,7 @@
     });
 
     const fsBtn = document.getElementById('btn-shell-fullscreen');
-    const ws = document.getElementById('shell-workspace');
+    const ws = document.getElementById('shell-workspace') || document.getElementById('view-shell');
     if (fsBtn && ws) {
       fsBtn.addEventListener('click', async () => {
         if (document.fullscreenElement === ws) {
