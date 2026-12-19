@@ -123,7 +123,7 @@ test('backtest: B grade is shadow-only, never opens', () => {
 
 test('backtest: time stop exits a flat A+ market entry', () => {
   const data = candles(120, () => ({ open: 100, high: 100.4, low: 99.6, close: 100 }));
-  const bt = new BacktestEngine(gradedStrategy('A+', false), 10000, 0.5, true, {}, { timeStopBars: 8, useRetestEntries: false });
+  const bt = new BacktestEngine(gradedStrategy('A+', false), 10000, 0.5, true, {}, { minRiskRewardRatio: 1.9 }, { timeStopBars: 8, useRetestEntries: false });
   const res = bt.run(data, 'BTC/USDT');
   assert.ok(res.totalTrades >= 1);
   assert.match(res.trades[0].exitReason, /TIME_STOP/);

@@ -261,6 +261,7 @@ async function loadMarket() {
 
     setText('exec-signal', data.signal?.type || 'HOLD');
     setText('exec-score', diag.score != null ? `${diag.score}% (${diag.entryQuality || '—'})` : '—');
+    updatePreTradeRiskPreview(data.signal);
   } catch (err) {
     setText('exec-signal', `ERR: ${err.message}`);
   }
@@ -747,7 +748,41 @@ function renderEquityCurve(curve) {
 
 async function runLossAutopsy() {
   try {
-    const data = await api('/api/analytics/loss-audit');
+    const [data, expData, mlData] = await Promise.all([
+      api('/api/analytics/loss-audit'),
+      api('/api/analytics/expectancy-autopsy').catch(() => null),
+      api('/api/ml/status').catch(() => null)
+    ]);
+    if (expData) {
+      const st = expData.stats || {};
+      const sh = expData.shadows || {};
+      const armed = (expData.armedRetestOrders || []).filter(o => o.symbol === state.symbol);
+      state.chartEngine?.setArmedZones(armed);
+      setText('exec-retest-count', String((expData.armedRetestOrders || []).length));
+      const ov = sh.overall || {};
+      setText('exp-badge', `${st.totals?.trades ?? 0} TRADES | ${sh.total ?? 0} SHADOW`);
+      setText('exp-shadow-summary', `Shadow Counterfactuals: Open ${sh.open ?? 0} | Resolved ${sh.resolved ?? 0} | TP ${ov.tp ?? 0} | SL ${ov.sl ?? 0} | Expired ${ov.expired ?? 0} | Avg Shadow R: ${ov.avgR != null ? Number(ov.avgR).toFixed(2) + 'R' : '—'}`);
+      const eb = document.getElementById('exp-buckets-tbody');
+      if (eb) {
+        const rows = st.buckets || [];
+        eb.innerHTML = rows.length === 0
+          ? '<tr><td colspan="6" class="muted">No graded closed trades logged yet.</td></tr>'
+          : rows.map(b => `
+            <tr>
+              <td class="mono">${b.key}</td>
+              <td class="num mono">${b.trades}</td>
+              <td class="num mono">${(Number(b.winRate || 0) * 100).toFixed(1)}%</td>
+              <td class="num mono ${Number(b.avgR) >= 0 ? 'bull' : 'bear'}">${Number(b.avgR || 0).toFixed(2)}R</td>
+              <td class="num mono">${b.profitFactor != null ? Number(b.profitFactor).toFixed(2) : '—'}</td>
+              <td>${b.disabled ? `<span class="tag bear">DISABLED</span> <button class="btn-xs" onclick="window.__reEnableBucket && window.__reEnableBucket('${b.key.replace(/'/g, '')}')">Enable</button>` : '<span class="tag bull">ACTIVE</span>'}</td>
+            </tr>
+          `).join('');
+      }
+    }
+    if (mlData) {
+      const d = mlData.lastDecision;
+      setText('exec-ml-gate', mlData.enabled ? (mlData.healthy ? (d ? `${d.approve ? 'OK' : 'VETO'} ${(d.winProbability * 100).toFixed(0)}%` : 'ONLINE') : 'OFFLINE') : 'STANDBY');
+    }
     const a = data.audit || {};
     setText('autopsy-badge', `${a.losingTrades ?? 0} LOSSES / ${a.totalTrades ?? 0} TRADES`);
     setText('autopsy-summary', `Expectancy: ${Number(a.expectancyR ?? 0).toFixed(2)}R ($${Number(a.expectancyUsd ?? 0).toFixed(2)}) | Cost Drag: $${Number(a.totalCostDrag ?? 0).toFixed(2)} | ${(a.recommendations || [])[0] || ''}`);
@@ -770,6 +805,33 @@ async function runLossAutopsy() {
         `).join('');
     }
   } catch {}
+}
+
+window.__reEnableBucket = async key => {
+  await api('/api/analytics/expectancy-reenable', { method: 'POST', body: JSON.stringify({ key }) }).catch(() => {});
+  void runLossAutopsy();
+};
+
+function updatePreTradeRiskPreview(sig) {
+  const el = document.getElementById('exec-risk-preview');
+  if (!el) return;
+  const riskPct = Number(document.getElementById('entry-plan-risk')?.value || 0.5);
+  const eqText = document.getElementById('exec-equity')?.textContent || '$10000';
+  const eq = Number(eqText.replace(/[^0-9.]/g, '')) || 10000;
+  const riskUsd = eq * (riskPct / 100);
+  const entry = Number(sig?.price || state.lastPrice || 0);
+  const sl = Number(sig?.stopLoss || 0);
+  const tp = Number(sig?.takeProfit || 0);
+  if (!(entry > 0) || !(sl > 0)) {
+    el.textContent = `Risk Preview (${riskPct}% = $${riskUsd.toFixed(2)}): waiting for active SL/TP`;
+    return;
+  }
+  const stopDist = Math.abs(entry - sl);
+  const qty = stopDist > 0 ? riskUsd / stopDist : 0;
+  const feeEst = qty * entry * 0.0014;
+  const rawRr = tp > 0 && stopDist > 0 ? Math.abs(tp - entry) / stopDist : 0;
+  const netRr = stopDist > 0 && tp > 0 ? (Math.abs(tp - entry) * qty - feeEst) / (riskUsd + feeEst) : 0;
+  el.textContent = `Risk ${riskPct}% ($${riskUsd.toFixed(2)}) · Qty ${qty.toFixed(4)} · Est Fee $${feeEst.toFixed(2)} · Gross ${rawRr.toFixed(2)}R / Net ${netRr.toFixed(2)}R`;
 }
 
 async function loadSystemHealth() {

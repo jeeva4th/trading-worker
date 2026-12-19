@@ -11,5 +11,9 @@ order-flow-mcp/
 repos/
 .venv/
 integrations/external_repos/
+integrations/.venvs/
+integrations/__pycache__/
+Microsoft/
+QuantOrb/
 __pycache__/
 *.pyc

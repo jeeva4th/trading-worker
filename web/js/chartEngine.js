@@ -17,6 +17,7 @@ export class ProChartEngine {
     this.ema20Series = null;
     this.vwapSeries = null;
     this.priceLines = [];
+    this.armedZoneLines = [];
     this.pendingTicks = new Map();
     this.rafId = null;
     this.paused = false;
@@ -319,6 +320,36 @@ export class ProChartEngine {
         title: lv.title || ''
       });
       this.priceLines.push(line);
+    }
+  }
+
+  setArmedZones(zones = []) {
+    if (!this.candleSeries) return;
+    for (const line of this.armedZoneLines) {
+      try { this.candleSeries.removePriceLine(line); } catch {}
+    }
+    this.armedZoneLines = [];
+    for (const z of zones) {
+      const plan = z?.order?.plan;
+      if (!plan) continue;
+      const isLong = plan.direction === 'LONG';
+      const specs = [
+        { price: plan.limitPrice, color: isLong ? '#0ECB81' : '#F6465D', style: 0, width: 2, title: `LIMIT ${z.grade || ''} ${plan.direction}` },
+        { price: plan.invalidation, color: '#F0B90B', style: 2, width: 1, title: `INV (${z.order.barsWaited}/${plan.expiryBars}b)` },
+        { price: plan.stopLoss, color: '#F6465D', style: 3, width: 1, title: 'SL' },
+        { price: plan.takeProfit, color: '#2962FF', style: 3, width: 1, title: `TP ${Number(plan.riskRewardRatio || 0).toFixed(1)}R` }
+      ];
+      for (const s of specs) {
+        if (!Number.isFinite(s.price) || s.price <= 0) continue;
+        this.armedZoneLines.push(this.candleSeries.createPriceLine({
+          price: s.price,
+          color: s.color,
+          lineWidth: s.width,
+          lineStyle: s.style,
+          axisLabelVisible: true,
+          title: s.title
+        }));
+      }
     }
   }
 

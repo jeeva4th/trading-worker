@@ -298,6 +298,9 @@
               <div class="kv-row"><span class="sec">Confluence</span><span id="exec-score" class="mono">—</span></div>
               <div class="kv-row"><span class="sec">Portfolio Heat</span><span id="exec-heat" class="mono">0.00%</span></div>
               <div class="kv-row"><span class="sec">Consec Losses</span><span id="exec-losses" class="mono">0 / 2</span></div>
+              <div class="kv-row"><span class="sec">ML Entry Gate</span><span id="exec-ml-gate" class="tag">STANDBY</span></div>
+              <div class="kv-row"><span class="sec">Armed Retests</span><span id="exec-retest-count" class="mono">0</span></div>
+              <div id="exec-risk-preview" class="mono sec" style="font-size:10px;border:1px solid var(--border);padding:5px 6px;border-radius:2px;margin-top:4px;line-height:1.45;">Risk Preview: —</div>
 
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px;">
                 <button id="btn-buy-paper" class="btn btn-bull">BUY / LONG</button>
@@ -528,6 +531,14 @@
             <table class="pro-table">
               <thead><tr><th>Symbol / TF</th><th>Strategy</th><th>Session / Regime</th><th>Cause</th><th class="num">Net PnL (R)</th><th class="num">Cost</th><th class="num">MFE / MAE</th><th>Diagnosis</th></tr></thead>
               <tbody id="autopsy-tbody"></tbody>
+            </table>
+          </div>
+          <div class="panel">
+            <div class="pane-head"><span>Expectancy Buckets &amp; Shadow Counterfactuals</span><span id="exp-badge" class="tag">LIVE</span></div>
+            <div id="exp-shadow-summary" class="panel-pad mono sec" style="border-bottom:1px solid var(--border);font-size:11px;">Loading expectancy tracker &amp; shadow counterfactuals...</div>
+            <table class="pro-table">
+              <thead><tr><th>Bucket (Family | Grade | Session)</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Avg R</th><th class="num">PF</th><th>Status</th></tr></thead>
+              <tbody id="exp-buckets-tbody"></tbody>
             </table>
           </div>
           <div class="panel panel-pad">

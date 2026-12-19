@@ -43,6 +43,16 @@ import { ContinuousLearningCoordinator } from '../learning/learningCoordinator';
 import { getMarketSessionStatus, MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
 import { ConfluenceEntryEngine, MtfContext } from './confluenceEngine';
 import { runBullBearDebate } from '../agents/bullBearDebate';
+import { gradeCandidate, retestZoneFromDiagnostics, sessionLabelFor } from './gradeGate';
+import {
+  createPendingLimitOrder,
+  entryModeForGrade,
+  evaluatePendingOrder,
+  PendingLimitOrder,
+  planRetestEntry
+} from './retestEntry';
+import { ExpectancyTracker, TradeGrade, TradeTag } from './expectancyTracker';
+import { validateNoAverageLoser, validateStopChange } from './exitAutopsy';
 
 export interface WorkerLog {
   timestamp: number;
@@ -80,6 +90,23 @@ export interface PendingHitlProposal {
   status: 'PENDING' | 'EXECUTED_FULL' | 'EXECUTED_HALF' | 'SKIPPED' | 'EXPIRED';
 }
 
+export interface ArmedRetestOrder {
+  id: string;
+  symbol: string;
+  timeframe: string;
+  strategyId: StrategyId;
+  order: PendingLimitOrder;
+  atr: number;
+  grade: TradeGrade;
+  setupScore: number;
+  regime: string;
+  reason: string;
+  placedAt: number;
+  lastBarTimestamp: number;
+  barSequence: number;
+  bucketTag?: TradeTag;
+}
+
 export interface PaperWorkerState {
   running: boolean;
   paused?: boolean;
@@ -89,6 +116,8 @@ export interface PaperWorkerState {
   dryRun?: boolean;
   disabledInstruments?: string[];
   pendingProposals?: PendingHitlProposal[];
+  armedRetestOrders?: ArmedRetestOrder[];
+  lastMlGateDecision?: MlEntryPrediction | null;
   autoRotateMarkets: boolean;
   newsTradingEnabled: boolean;
   autoSelectStrategy?: boolean;
@@ -179,6 +208,8 @@ export class PaperTrader {
   private superBrainBridge: SuperBrainBridge;
   private htfBiasEngine = new HtfBiasVetoEngine();
   private setupDatasetLogger: SetupDatasetLogger;
+  private expectancyTracker: ExpectancyTracker;
+  private lastPositionBarTs = new Map<string, number>();
   private lastMacroShadowLogAt = new Map<string, number>();
   private tgOutboundQueuePath: string;
 
@@ -194,6 +225,7 @@ export class PaperTrader {
     this.journalPath = path.join(stateDir, 'trade_journal.jsonl');
     this.logger = new StructuredLogger('PaperTrader', stateDir);
     this.setupDatasetLogger = new SetupDatasetLogger(stateDir);
+    this.expectancyTracker = new ExpectancyTracker(path.join(stateDir, 'expectancy.json'));
     this.executionEngine = new ExecutionEngine(60_000);
     this.tradeIntelligence = new TradeIntelligenceEngine(stateDir);
     this.macroIntelBridge = new MacroIntelBridge(stateDir);
@@ -1031,12 +1063,26 @@ export class PaperTrader {
     const refPrice = this.state.priceBySymbol[pos.symbol] || this.state.lastPrice || pos.entryPrice;
 
     if (opts.stopLoss !== undefined && Number(opts.stopLoss) > 0) {
-      pos.stopLoss = Number(opts.stopLoss);
+      const nextSl = Number(opts.stopLoss);
+      if (pos.stopLoss !== undefined && pos.stopLoss > 0) {
+        const stopCheck = validateStopChange(pos.stopLoss, nextSl, side);
+        if (!stopCheck.allowed) {
+          throw new Error(stopCheck.reason);
+        }
+      }
+      pos.stopLoss = nextSl;
       pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
     } else if (opts.slPercent !== undefined && Number(opts.slPercent) > 0) {
-      pos.stopLoss = side === 'LONG'
+      const nextSl = side === 'LONG'
         ? refPrice * (1 - Number(opts.slPercent) / 100)
         : refPrice * (1 + Number(opts.slPercent) / 100);
+      if (pos.stopLoss !== undefined && pos.stopLoss > 0) {
+        const stopCheck = validateStopChange(pos.stopLoss, nextSl, side);
+        if (!stopCheck.allowed) {
+          throw new Error(stopCheck.reason);
+        }
+      }
+      pos.stopLoss = nextSl;
       pos.manualTargetsLocked = opts.useTrailingStop === true ? false : true;
     }
 
@@ -1177,6 +1223,13 @@ export class PaperTrader {
       orderFlow?: OrderFlowSnapshot | null;
       macroNews?: MacroNewsSnapshot | null;
       mlGateDecision?: MlEntryPrediction | null;
+      diagnostics?: TradeSignal['diagnostics'];
+      regimeReport?: MarketRegimeReport | null;
+      mtf?: MtfContext | null;
+      isManual?: boolean;
+      grade?: TradeGrade;
+      bucketTag?: TradeTag;
+      bypassRetestArm?: boolean;
     }
   ): boolean {
     if (this.state.paused) {
@@ -1185,6 +1238,25 @@ export class PaperTrader {
     }
     if (!(price > 0) || !Number.isFinite(price)) {
       this.appendLog('WARN', `Invalid entry price (${price}) for ${side} ${symbol} — blocked.`);
+      return false;
+    }
+
+    // Never average into an existing losing position in the same symbol + direction
+    const avgCheck = validateNoAverageLoser(this.state.positions, { symbol, direction: side });
+    if (!avgCheck.allowed) {
+      this.appendLog('RISK', `Blocked ${side} ${symbol}: ${avgCheck.reason}`);
+      this.recordRejection({
+        timestamp: Date.now(),
+        symbol,
+        timeframe: meta?.timeframe || this.state.timeframe,
+        strategyId: this.state.strategyId,
+        side: side === 'LONG' ? 'BUY' : 'SELL',
+        price,
+        score: meta?.setupScore ?? 0,
+        reasons: [avgCheck.reason],
+        regime: meta?.regime,
+        riskCheckPassed: false
+      });
       return false;
     }
 
@@ -1308,10 +1380,27 @@ export class PaperTrader {
       }
       if (mlGateDecision && !mlGateDecision.approve) {
         const mlReason = mlGateDecision.rejectionReason || `ML Gate Veto (prob=${mlGateDecision.winProbability}, regime=${mlGateDecision.regimeState})`;
+        this.state.lastMlGateDecision = mlGateDecision;
         if (setupVec) {
           setupVec.skipReason = mlReason;
           this.setupDatasetLogger.log(setupVec);
         }
+        try {
+          this.expectancyTracker.recordShadow({
+            id: `mlsh:${symbol}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+            recordedAt: Date.now(),
+            setupFamily: String(this.state.strategyId || 'unknown'),
+            grade: meta?.grade || 'A',
+            session: sessionLabelFor(symbol, Date.now()),
+            regime: mlGateDecision.regimeState || meta?.regime || 'UNKNOWN',
+            symbol,
+            direction: side,
+            entry: price,
+            stopLoss: sl,
+            takeProfit: tp,
+            reason: `ML_VETO: ${mlReason}`
+          });
+        } catch { /* non-blocking shadow log */ }
         this.appendLog('RISK', `Blocked ${side} ${symbol}: ${mlReason}`);
         this.recordRejection({
           timestamp: Date.now(),
@@ -1335,6 +1424,147 @@ export class PaperTrader {
       this.setupDatasetLogger.log(setupVec);
     }
 
+    if (mlGateDecision) {
+      this.state.lastMlGateDecision = mlGateDecision;
+    }
+
+    // 6-pillar Setup Grading Gate (A+ / A / B / C) + Expectancy Bucket Auto-Disable
+    let gradeSizeMult = 1.0;
+    let resolvedGrade: TradeGrade | undefined = meta?.grade;
+    let resolvedTag: TradeTag | undefined = meta?.bucketTag;
+    if (!meta?.isManual && (this.state.settings.gradeMode ?? 'off') !== 'off') {
+      const gradeRes = gradeCandidate({
+        symbol,
+        side,
+        price,
+        atr: safeAtr,
+        stopLoss: sl,
+        takeProfit: tp,
+        diagnostics: meta?.diagnostics ?? null,
+        regime: meta?.regimeReport ?? null,
+        mtf: meta?.mtf ?? null,
+        orderFlow: meta?.orderFlow ?? null,
+        settings: this.state.settings,
+        highImpactEventInMinutes: meta?.macroNews ? null : null
+      });
+      resolvedGrade = gradeRes.grade;
+      resolvedTag = {
+        setupFamily: String(this.state.strategyId || 'unknown'),
+        grade: gradeRes.grade,
+        session: sessionLabelFor(symbol, Date.now()),
+        regime: meta?.regime || meta?.regimeReport?.regime || 'UNKNOWN',
+        symbol,
+        pillarsPassed: Object.entries(gradeRes.pillars).filter(([, p]) => p.pass).map(([k]) => k)
+      };
+
+      const recordShadowSkip = (skipReason: string) => {
+        try {
+          this.expectancyTracker.recordShadow({
+            ...resolvedTag!,
+            id: `sh:${symbol}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+            recordedAt: Date.now(),
+            direction: side,
+            entry: price,
+            stopLoss: sl,
+            takeProfit: tp,
+            reason: skipReason
+          });
+        } catch { /* non-blocking shadow log */ }
+      };
+
+      if (!gradeRes.canOpen) {
+        const gReason = `[Grade ${gradeRes.grade}] ${gradeRes.reasons.join(' | ') || 'Below configured grade threshold'}`;
+        recordShadowSkip(gReason);
+        this.appendLog('RISK', `Shadowed ${side} ${symbol}: ${gReason}`);
+        this.recordRejection({
+          timestamp: Date.now(),
+          symbol,
+          timeframe: meta?.timeframe || this.state.timeframe,
+          strategyId: this.state.strategyId,
+          side: side === 'LONG' ? 'BUY' : 'SELL',
+          price,
+          score: meta?.setupScore ?? 0,
+          reasons: [gReason],
+          regime: meta?.regime,
+          riskCheckPassed: true
+        });
+        return false;
+      }
+
+      if (this.expectancyTracker.isDisabled(resolvedTag)) {
+        const expReason = this.expectancyTracker.explain(resolvedTag).reason;
+        recordShadowSkip(expReason);
+        this.appendLog('RISK', `Bucket disabled — shadowed ${side} ${symbol}: ${expReason}`);
+        return false;
+      }
+      gradeSizeMult = gradeRes.sizeMultiplier;
+    } else if (!meta?.isManual && mlGateDecision === null && !resolvedTag) {
+      resolvedTag = {
+        setupFamily: String(this.state.strategyId || 'unknown'),
+        grade: 'B',
+        session: sessionLabelFor(symbol, Date.now()),
+        regime: meta?.regime || 'UNKNOWN',
+        symbol
+      };
+    }
+
+    // Optional Retest Limit Planning (arms limit order on FVG/VWAP zone instead of chasing)
+    if (
+      !meta?.isManual &&
+      !meta?.bypassRetestArm &&
+      this.state.settings.useRetestLimit &&
+      resolvedGrade &&
+      meta?.candles &&
+      meta.candles.length >= 20
+    ) {
+      const zone = retestZoneFromDiagnostics(meta?.diagnostics ?? null, safeAtr);
+      if (entryModeForGrade(resolvedGrade, Boolean(zone)).mode === 'RETEST_LIMIT' && zone) {
+        const roundTripCostFrac = (costRates.feeBps * 2 + costRates.slippageBps * 2 + costRates.spreadBps) / 10_000;
+        const barIdx = meta.candles.length - 1;
+        const planned = planRetestEntry({
+          direction: side,
+          currentPrice: price,
+          zone,
+          atr: safeAtr,
+          stopLoss: sl,
+          takeProfit: tp,
+          grade: resolvedGrade,
+          placedBarIndex: barIdx,
+          expiryBars: 6,
+          minRiskRewardRatio: Math.max(2.0, this.state.settings.minRiskRewardRatio ?? 2.2),
+          roundTripCostFrac
+        });
+        if (planned.plan) {
+          this.state.armedRetestOrders = this.state.armedRetestOrders || [];
+          if (!this.state.armedRetestOrders.some(o => o.symbol === symbol && o.order.status === 'PENDING')) {
+            const lastBar = meta.candles[barIdx];
+            this.state.armedRetestOrders.push({
+              id: `ret:${symbol}:${Date.now()}`,
+              symbol,
+              timeframe: meta?.timeframe || this.state.timeframe,
+              strategyId: this.state.strategyId,
+              order: createPendingLimitOrder(planned.plan),
+              atr: safeAtr,
+              grade: resolvedGrade,
+              setupScore: meta?.setupScore ?? 0,
+              regime: meta?.regime || 'UNKNOWN',
+              reason: reason || 'Retest limit',
+              placedAt: Date.now(),
+              lastBarTimestamp: lastBar.timestamp,
+              barSequence: barIdx,
+              bucketTag: resolvedTag
+            });
+            this.appendLog(
+              'SIGNAL',
+              `[RETEST ARMED] ${side} ${symbol} Grade ${resolvedGrade} limit @ ${planned.plan.limitPrice.toFixed(4)} | Inv ${planned.plan.invalidation.toFixed(4)} | SL ${planned.plan.stopLoss.toFixed(4)} | TP ${planned.plan.takeProfit.toFixed(4)} (${planned.plan.riskRewardRatio.toFixed(2)}R)`
+            );
+            this.saveState(false);
+            return false;
+          }
+        }
+      }
+    }
+
     const sizing = this.riskManager.calculatePositionSize({
       equity: this.state.equity,
       availableCash: this.state.cashBalance,
@@ -1343,7 +1573,7 @@ export class PaperTrader {
       openPositions: this.state.positions,
       feeBps: costRates.feeBps,
       slippageBps: costRates.slippageBps + (costRates.spreadBps / 2),
-      convictionMultiplier: (meta?.convictionMultiplier ?? 1.0) * (mlGateDecision?.recommendedSizeMultiplier ?? 1.0)
+      convictionMultiplier: (meta?.convictionMultiplier ?? 1.0) * (mlGateDecision?.recommendedSizeMultiplier ?? 1.0) * gradeSizeMult
     });
 
     if (sizing.quantity <= 0 || sizing.notionalUsd < 20) {
@@ -1393,6 +1623,10 @@ export class PaperTrader {
       });
       return false;
     }
+
+    if (resolvedGrade) execResult.position.grade = resolvedGrade;
+    if (resolvedTag) execResult.position.setupBucketTag = resolvedTag;
+    execResult.position.barsHeld = 0;
 
     this.state.cashBalance += execResult.cashDelta;
     this.state.priceBySymbol[symbol] = execResult.position.entryPrice;
@@ -1506,6 +1740,33 @@ export class PaperTrader {
           `⚠️ <b>${escapeTelegramHtml(qCheck.record.strategyId)} Auto-Disabled</b>\n${escapeTelegramHtml(qCheck.record.reason)}`
         );
       }
+      // Record closed trade into ExpectancyTracker for bucket auto-disable & MFE/MAE autopsy
+      try {
+        const tag = pos.setupBucketTag || {
+          setupFamily: String(pos.strategyId || this.state.strategyId || 'unknown'),
+          grade: pos.grade || 'B',
+          session: sessionLabelFor(pos.symbol, pos.entryTime || Date.now()),
+          regime: pos.regime || 'UNKNOWN',
+          symbol: pos.symbol
+        };
+        const initRisk = pos.initialRisk || Math.abs(pos.entryPrice - (pos.stopLoss || pos.entryPrice));
+        const mfeR = (pos.mfePrice !== undefined && initRisk > 0)
+          ? (side === 'LONG' ? (pos.mfePrice - pos.entryPrice) / initRisk : (pos.entryPrice - pos.mfePrice) / initRisk)
+          : undefined;
+        const maeR = (pos.maePrice !== undefined && initRisk > 0)
+          ? (side === 'LONG' ? (pos.maePrice - pos.entryPrice) / initRisk : (pos.entryPrice - pos.maePrice) / initRisk)
+          : undefined;
+        this.expectancyTracker.recordClosed({
+          ...tag,
+          id: closeRes.trade.id || `${pos.symbol}:${closeRes.trade.exitTime}`,
+          closedAt: closeRes.trade.exitTime || Date.now(),
+          realizedR: Number(closeRes.trade.rMultiple ?? 0),
+          pnl: combinedTradePnl,
+          won: combinedTradePnl > 0,
+          mfeR: Number.isFinite(mfeR) ? Number((mfeR as number).toFixed(3)) : undefined,
+          maeR: Number.isFinite(maeR) ? Number((maeR as number).toFixed(3)) : undefined
+        });
+      } catch { /* non-blocking expectancy tracking */ }
     }
 
     const pnl = closeRes.trade.pnl;
@@ -2435,8 +2696,16 @@ export class PaperTrader {
             this.state.lastPrice = latest.close;
             this.state.lastSignal = sig;
           }
+          const prevBarTs = this.lastPositionBarTs.get(pos.id || pos.symbol);
+          if (prevBarTs === undefined || latest.timestamp > prevBarTs) {
+            this.lastPositionBarTs.set(pos.id || pos.symbol, latest.timestamp);
+            pos.barsHeld = (pos.barsHeld ?? 0) + 1;
+          }
           this.evaluateOpenPositionBar(pos, latest, currentAtr, sig);
         }
+
+        // 1b. Evaluate armed retest limit orders & resolve open shadow counterfactuals
+        await this.evaluateArmedRetestOrders();
 
         // 2. Evaluate primary viewed symbol if not holding and not paused
         const primaryDisabled = (this.state.disabledInstruments || []).includes(this.state.symbol);
@@ -2484,6 +2753,9 @@ export class PaperTrader {
                         orderFlow: evalRes.orderFlowSnap,
                         macroNews: evalRes.macroSnap,
                         mlGateDecision: evalRes.mlGateDecision,
+                        diagnostics: evalRes.signal.diagnostics,
+                        regimeReport: evalRes.regime,
+                        mtf: evalRes.mtf,
                         idempotencyKey: `${this.state.symbol}:${side}:${evalRes.closedBar.timestamp}`
                       }
                     );
@@ -2571,6 +2843,9 @@ export class PaperTrader {
                     orderFlow: opp.orderFlowSnap,
                     macroNews: opp.macroSnap,
                     mlGateDecision: opp.mlGateDecision,
+                    diagnostics: opp.signal.diagnostics,
+                    regimeReport: opp.regime,
+                    mtf: opp.mtf,
                     idempotencyKey: `${opp.sym}:${opp.timeframe}:${side}:${opp.closedBar.timestamp}`
                   }
                 );
@@ -2663,5 +2938,151 @@ export class PaperTrader {
 
       return this.getState();
     });
+  }
+
+  getExpectancyStats() {
+    const st = this.expectancyTracker.stats();
+    const sh = this.expectancyTracker.shadowStats();
+    return {
+      gradeMode: this.state.settings.gradeMode || 'a-and-aplus',
+      buckets: st.buckets,
+      disabledBuckets: st.disabledBuckets,
+      totals: st.totals,
+      autopsy: st.autopsy,
+      pendingLimitOrders: (this.state.armedRetestOrders || []).filter(o => o.order.status === 'PENDING'),
+      shadows: sh
+    };
+  }
+
+  getExpectancyAutopsy() {
+    return {
+      stats: this.expectancyTracker.stats(),
+      shadows: this.expectancyTracker.shadowStats(),
+      armedRetestOrders: (this.state.armedRetestOrders || []).filter(o => o.order.status === 'PENDING'),
+      lastMlGateDecision: this.state.lastMlGateDecision || null
+    };
+  }
+
+  reEnableExpectancyBucket(key: string): boolean {
+    const rec = this.expectancyTracker.reEnableBucket(key);
+    if (rec) {
+      this.appendLog('INFO', `Re-enabled expectancy bucket: ${key}`);
+      this.saveState(false);
+      return true;
+    }
+    return false;
+  }
+
+  cancelArmedRetestOrder(orderId: string): boolean {
+    const list = this.state.armedRetestOrders || [];
+    const target = list.find(o => o.id === orderId && o.order.status === 'PENDING');
+    if (!target) return false;
+    target.order = { ...target.order, status: 'INVALIDATED', reason: 'Cancelled manually' };
+    this.state.armedRetestOrders = list.filter(o => o.order.status === 'PENDING');
+    this.saveState(false);
+    return true;
+  }
+
+  private async evaluateArmedRetestOrders(): Promise<void> {
+    const armed = (this.state.armedRetestOrders || []).filter(o => o.order.status === 'PENDING');
+    const openShadows = this.expectancyTracker.getShadows().filter(s => !s.outcome || s.outcome.status === 'OPEN');
+    const openShadowSyms = new Set(
+      openShadows.length > 0 ? openShadows.map(s => s.symbol) : []
+    );
+    const symbolsToFetch = new Set<string>([...armed.map(a => a.symbol), ...openShadowSyms]);
+    if (symbolsToFetch.size === 0) return;
+
+    const candlesBySym = new Map<string, Candle[]>();
+    for (const sym of symbolsToFetch) {
+      const tf = armed.find(a => a.symbol === sym)?.timeframe || this.state.timeframe;
+      const c = await this.exchange.fetchCandles(sym, tf, 80).catch(() => []);
+      if (c.length >= 2) candlesBySym.set(sym, c);
+    }
+
+    // 1. Evaluate pending armed retest orders strictly against new bars
+    if (armed.length > 0) {
+      const remaining: ArmedRetestOrder[] = [];
+      for (const item of armed) {
+        const candles = candlesBySym.get(item.symbol);
+        if (!candles || candles.length < 2) {
+          remaining.push(item);
+          continue;
+        }
+        const newBars = candles.filter(b => b.timestamp > item.lastBarTimestamp).sort((a, b) => a.timestamp - b.timestamp);
+        if (newBars.length === 0) {
+          remaining.push(item);
+          continue;
+        }
+        let curOrder = item.order;
+        let seq = item.barSequence;
+        let lastTs = item.lastBarTimestamp;
+        let filled = false;
+        const costRates = resolveSymbolCostRates(item.symbol, this.state.settings);
+        const roundTripCostFrac = (costRates.feeBps * 2 + costRates.slippageBps * 2 + costRates.spreadBps) / 10_000;
+
+        for (const bar of newBars) {
+          seq += 1;
+          lastTs = bar.timestamp;
+          const ev = evaluatePendingOrder(
+            curOrder,
+            { index: seq, open: bar.open, high: bar.high, low: bar.low, close: bar.close },
+            { costRate: roundTripCostFrac }
+          );
+          curOrder = ev.order;
+          if (ev.status === 'FILLED' && ev.fillPrice !== undefined) {
+            filled = true;
+            const opened = this.openPosition(
+              item.symbol,
+              item.order.plan.direction,
+              ev.fillPrice,
+              item.atr,
+              item.order.plan.stopLoss,
+              item.order.plan.takeProfit,
+              `[RETEST FILL ${item.grade}] ${item.reason}`,
+              {
+                setupScore: item.setupScore,
+                regime: item.regime,
+                timeframe: item.timeframe,
+                grade: item.grade,
+                bucketTag: item.bucketTag,
+                bypassRetestArm: true,
+                isManual: false,
+                idempotencyKey: `retest:${item.id}`
+              }
+            );
+            this.appendLog(
+              opened ? 'TRADE' : 'WARN',
+              `[RETEST ${opened ? 'FILLED' : 'BLOCKED'}] ${item.order.plan.direction} ${item.symbol} @ ${ev.fillPrice.toFixed(4)} (${ev.reason})`
+            );
+            break;
+          }
+          if (ev.status !== 'PENDING') {
+            this.appendLog('SIGNAL', `[RETEST ${ev.status}] ${item.symbol}: ${ev.reason}`);
+            break;
+          }
+        }
+        if (!filled && curOrder.status === 'PENDING') {
+          remaining.push({ ...item, order: curOrder, barSequence: seq, lastBarTimestamp: lastTs });
+        }
+      }
+      this.state.armedRetestOrders = remaining;
+    }
+
+    // 2. Resolve open shadow counterfactual trades (Triple-Barrier style against post-signal bars)
+    try {
+      if (openShadows.length > 0) {
+        for (const rec of openShadows) {
+          const candles = candlesBySym.get(rec.symbol);
+          if (!candles || candles.length === 0) continue;
+          const recAt = typeof rec.recordedAt === 'number' ? rec.recordedAt : Date.parse(String(rec.recordedAt));
+          const postBars = candles.filter(b => Number.isFinite(recAt) && b.timestamp > recAt);
+          if (postBars.length === 0) continue;
+          const outcome = this.expectancyTracker.scoreShadow(rec, postBars, { maxBars: 24 });
+          if (outcome.status !== 'OPEN') {
+            this.expectancyTracker.resolveShadow(rec.id, outcome);
+          }
+        }
+      }
+    } catch { /* non-blocking shadow scoring */ }
   }
 }

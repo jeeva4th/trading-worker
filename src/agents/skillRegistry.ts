@@ -34,13 +34,13 @@ export interface AgentSkillBinding {
 const DEFAULT_AGENT_SKILL_BINDINGS: AgentSkillBinding[] = [
   {
     agent: 'Market Structure Analyst',
-    skills: ['smc', 'technical-analyst', 'channel-trading', 'triangle-patterns', 'wedge-patterns'],
+    skills: ['smc', 'smc-ict-liquidity', 'technical-analyst', 'channel-trading', 'triangle-patterns', 'wedge-patterns'],
     capabilities: ['BOS/CHoCH structure', 'Channel boundaries', 'Triangle & wedge breakouts', 'Trend classification']
   },
   {
     agent: 'Liquidity Intelligence',
-    skills: ['smc', 'double-top-bottom', 'head-and-shoulders'],
-    capabilities: ['Order blocks & FVG zones', 'Liquidity sweeps', 'Double top/bottom & H&S traps']
+    skills: ['smc', 'smc-ict-liquidity', 'liquidation-heatmap', 'market-microstructure', 'double-top-bottom', 'head-and-shoulders'],
+    capabilities: ['Order blocks & FVG zones', 'Liquidity sweeps & heatmaps', 'Double top/bottom & H&S traps']
   },
   {
     agent: 'Technical Analyst',
@@ -117,8 +117,8 @@ const DEFAULT_AGENT_SKILL_BINDINGS: AgentSkillBinding[] = [
   },
   {
     agent: 'Volume & Order Flow',
-    skills: ['technical-analyst', 'market-top-detector', 'smc'],
-    capabilities: ['Volume confirmation & divergence', 'Distribution day & climax detection', 'Institutional absorption']
+    skills: ['market-microstructure', 'liquidation-heatmap', 'technical-analyst', 'market-top-detector', 'smc'],
+    capabilities: ['Volume & microstructure delta confirmation', 'Distribution day & liquidation clusters', 'Institutional absorption']
   },
   {
     agent: 'Multi-Timeframe Analyst',
@@ -127,8 +127,8 @@ const DEFAULT_AGENT_SKILL_BINDINGS: AgentSkillBinding[] = [
   },
   {
     agent: 'Market Regime Detector',
-    skills: ['exposure-coach', 'market-breadth-analyzer', 'uptrend-analyzer', 'market-top-detector', 'breadth-chart-analyst'],
-    capabilities: ['Market breadth health & exposure posture', 'Uptrend participation & sector rotation', 'Distribution-day top risk']
+    skills: ['crypto-regime-analyzer', 'exposure-coach', 'market-breadth-analyzer', 'uptrend-analyzer', 'market-top-detector', 'breadth-chart-analyst'],
+    capabilities: ['Market breadth & crypto regime posture', 'Uptrend participation & sector rotation', 'Distribution-day top risk']
   },
   {
     agent: 'Trade Opportunity Scanner',
@@ -150,13 +150,13 @@ const DEFAULT_AGENT_SKILL_BINDINGS: AgentSkillBinding[] = [
   },
   {
     agent: 'Trade Exit Specialist',
-    skills: ['trailing-stops', 'stop-loss-strategies', 'risk-reward-ratio'],
-    capabilities: ['ATR/Chandelier/structure trailing stops', 'Partial TP & break-even management']
+    skills: ['exit-manager', 'trailing-stops', 'stop-loss-strategies', 'risk-reward-ratio'],
+    capabilities: ['ATR/Chandelier/structure trailing stops', 'Partial TP, time-stops & break-even management']
   },
   {
     agent: 'Self-Improvement Intel',
-    skills: ['ml4t-walk-forward-cv', 'ml4t-cost-model', 'mit-trader'],
-    capabilities: ['Temporal walk-forward validation', 'Net-of-cost expectancy audits']
+    skills: ['quant-backtest-guard', 'execution-model', 'ml4t-walk-forward-cv', 'ml4t-cost-model', 'mit-trader'],
+    capabilities: ['Temporal walk-forward & lookahead validation', 'Net-of-cost expectancy & slippage audits']
   },
   {
     agent: 'QuantChatAgent',
@@ -201,23 +201,23 @@ const DEFAULT_AGENT_SKILL_BINDINGS: AgentSkillBinding[] = [
 function classifySkill(name: string, description: string): SkillCategory {
   const n = name.toLowerCase();
   const text = `${name} ${description}`.toLowerCase();
-  if (/(pre-trade-discipline-gate|position-sizer|position-sizing|stop-loss-strategies|trailing-stops|risk-reward-ratio|drawdown-circuit-breaker|exposure-coach|vcp-screener|fibonacci-trading|nse-trading-toolkit)/.test(n)) {
+  if (/(pre-trade-discipline-gate|position-sizer|position-sizing|stop-loss-strategies|trailing-stops|exit-manager|risk-reward-ratio|drawdown-circuit-breaker|exposure-coach|vcp-screener|fibonacci-trading|nse-trading-toolkit)/.test(n)) {
     return 'TRADE_ENTRY';
   }
-  if (/(^smc$|smart money|order block|fair-value gap|liquidity)/.test(text)) {
+  if (/(smc-ict-liquidity|liquidation-heatmap|market-microstructure|^smc$|smart money|order block|fair-value gap|liquidity)/.test(text)) {
     return 'SMC_LIQUIDITY';
   }
   if (/(candlestick|channel|cup-and-handle|double-top|flag-pennant|head-and-shoulders|triangle|wedge|rsi-divergence|pattern)/.test(text)) {
     return 'PATTERN_ANALYSIS';
+  }
+  if (/(walk-forward|cost-model|backtest|execution-model)/.test(text)) {
+    return 'QUANT_VALIDATION';
   }
   if (/(technical-analyst|technical-analysis|multi-timeframe|breadth|uptrend|market-top|regime|mit-trader|market)/.test(text)) {
     return 'MARKET_ANALYSIS';
   }
   if (/(kill-switch|risk)/.test(text)) {
     return 'RISK_MANAGEMENT';
-  }
-  if (/(walk-forward|cost-model|backtest)/.test(text)) {
-    return 'QUANT_VALIDATION';
   }
   return 'ENGINEERING';
 }

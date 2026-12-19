@@ -88,6 +88,57 @@ export function reconcileCandles(
 export class CandleSyncService {
   private lastFeedLatency = new Map<string, number>();
   private lastFeedUpdate = new Map<string, number>();
+  private candlesBySeries = new Map<string, { candles: Candle[]; seededAt: number; lastWsAt: number }>();
+
+  private seriesKey(symbol: string, timeframe: string): string {
+    const inst = resolveInstrument(symbol);
+    return `${inst.canonicalId}:${timeframe}`;
+  }
+
+  seedCandles(symbol: string, timeframe: string, candles: Candle[], maxBars = 1500): Candle[] {
+    if (!Array.isArray(candles) || candles.length === 0) return [];
+    const key = this.seriesKey(symbol, timeframe);
+    const { candles: clean } = reconcileCandles(candles, timeframe);
+    const sliced = clean.slice(-maxBars);
+    const now = Date.now();
+    this.candlesBySeries.set(key, { candles: sliced, seededAt: now, lastWsAt: now });
+    this.recordFeedSample(symbol, 0, now);
+    return sliced;
+  }
+
+  upsertLiveCandle(symbol: string, timeframe: string, bar: Candle, maxBars = 1500): void {
+    if (!bar || !Number.isFinite(bar.timestamp) || !Number.isFinite(bar.close) || bar.close <= 0) return;
+    const key = this.seriesKey(symbol, timeframe);
+    const series = this.candlesBySeries.get(key);
+    const now = Date.now();
+    if (!series || series.candles.length === 0) {
+      this.candlesBySeries.set(key, { candles: [bar], seededAt: 0, lastWsAt: now });
+      this.recordFeedSample(symbol, 0, now);
+      return;
+    }
+    const list = series.candles;
+    const last = list[list.length - 1];
+    if (bar.timestamp === last.timestamp) {
+      list[list.length - 1] = bar;
+    } else if (bar.timestamp > last.timestamp) {
+      list.push(bar);
+      if (list.length > maxBars) list.splice(0, list.length - maxBars);
+    } else {
+      const idx = list.findIndex(c => c.timestamp === bar.timestamp);
+      if (idx >= 0) list[idx] = bar;
+    }
+    series.lastWsAt = now;
+    this.recordFeedSample(symbol, Math.max(0, now - series.lastWsAt), now);
+  }
+
+  getCandles(symbol: string, timeframe: string, limit: number, maxSeedAgeMs = 15 * 60_000): Candle[] | null {
+    const key = this.seriesKey(symbol, timeframe);
+    const series = this.candlesBySeries.get(key);
+    if (!series || series.seededAt === 0 || series.candles.length < Math.min(limit, 30)) return null;
+    const now = Date.now();
+    if (now - series.lastWsAt > maxSeedAgeMs && now - series.seededAt > maxSeedAgeMs) return null;
+    return series.candles.slice(-limit);
+  }
 
   recordFeedSample(symbol: string, latencyMs: number, updatedAt = Date.now()): void {
     const inst = resolveInstrument(symbol);

@@ -60,7 +60,8 @@ export class TelegramCommandCenter {
     this.botToken = process.env.TELEGRAM_BOT_TOKEN || cfg.botToken || '';
     this.defaultChatId = process.env.ALLOWED_CHAT_ID || cfg.chatId || '';
     if (this.defaultChatId) {
-      this.security.updateWhitelists([], [this.defaultChatId]);
+      const autoUsers = /^\d+$/.test(this.defaultChatId.trim()) ? [this.defaultChatId.trim()] : [];
+      this.security.updateWhitelists(autoUsers, [this.defaultChatId]);
     }
   }
 

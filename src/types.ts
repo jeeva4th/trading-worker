@@ -47,6 +47,8 @@ export interface StrategySettings {
   breakEvenR?: number;
   requireClosedCandle?: boolean;
   gradeMode?: 'aplus-only' | 'a-and-aplus' | 'off';
+  timeStopBars?: number;
+  useRetestLimit?: boolean;
 }
 
 export const DEFAULT_STRATEGY_SETTINGS: StrategySettings = {
@@ -163,6 +165,8 @@ export interface SetupDiagnostics {
   };
   councilVotes?: CouncilAgentVote[];
   suggestedRiskMultiplier?: number;
+  grade?: 'A+' | 'A' | 'B' | 'C';
+  gradeSizeMultiplier?: number;
   suggestedEntry: number;
   suggestedStopLoss: number;
   suggestedTakeProfit: number;
@@ -206,6 +210,16 @@ export interface Position {
   orderId?: string;
   maePrice?: number;
   mfePrice?: number;
+  grade?: 'A+' | 'A' | 'B' | 'C';
+  setupBucketTag?: {
+    setupFamily: string;
+    grade: 'A+' | 'A' | 'B' | 'C';
+    session: string;
+    regime: string;
+    symbol: string;
+    pillarsPassed?: string[];
+  };
+  barsHeld?: number;
 }
 
 export interface TradeRecord {
@@ -236,6 +250,7 @@ export interface TradeRecord {
   partialExit?: boolean;
   maePercent?: number;
   mfePercent?: number;
+  grade?: 'A+' | 'A' | 'B' | 'C';
 }
 
 export type OrderStatus = 'CREATED' | 'PENDING' | 'PARTIAL' | 'FILLED' | 'REJECTED' | 'CANCELLED';
@@ -324,6 +339,15 @@ export interface BacktestResult {
   bySession?: Record<string, { trades: number; wins: number; winRate: number; netPnl: number }>;
   totalFeesPaid: number;
   totalSlippageCost: number;
+  shadowSetups?: number;
+  autopsy?: {
+    sampleSize: number;
+    avgMfeR: number | null;
+    avgMaeR: number | null;
+    captureRatio: number | null;
+    avgMfeRWinners?: number | null;
+    avgMfeRLosers?: number | null;
+  };
   trades: TradeRecord[];
   equityCurve: EquityPoint[];
 }

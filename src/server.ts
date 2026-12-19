@@ -16,6 +16,8 @@ import { PaperTrader } from './engine/paperTrader';
 import { runStrategyArena } from './engine/strategyArena';
 import { PerformanceAnalyticsEngine } from './analytics/performanceEngine';
 import { LossAnalyzer } from './engine/lossAnalyzer';
+import { createBrokerRouter } from './engine/brokerAdapter';
+import { sharedMlSupervisor } from './intelligence/mlEntryGate';
 import { listCanonicalInstruments, resolveInstrument } from './config/instruments';
 import { sharedCandleSync } from './connectors/candleSync';
 import { AiConfigStore } from './analyst/aiConfig';
@@ -222,6 +224,10 @@ const telegramNotifier = new TelegramNotifier(DATA_DIR);
 const telegramCommandCenter = new TelegramCommandCenter(DATA_DIR);
 const economicNewsEngine = new EconomicNewsEngine();
 const paperTrader = new PaperTrader('binance', DATA_DIR, telegramNotifier, economicNewsEngine);
+const brokerRouter = createBrokerRouter(() => {
+  const s = paperTrader.getState();
+  return { equity: s.equity, cashBalance: s.cashBalance, positions: s.positions, trades: s.trades };
+});
 const autonomousMtfCoordinator = new AutonomousMtfCoordinator(DATA_DIR);
 const assetPredictor = new AssetPredictor(exchange, economicNewsEngine, paperTrader.getState().settings);
 const marketOpenNotifier = new MarketOpenNotifier(assetPredictor, telegramNotifier, DATA_DIR);
@@ -1141,8 +1147,12 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
         accountEquity: Number.isFinite(equity) && equity > 0 ? equity : 10000,
         riskPercent: Number.isFinite(riskPercent) && riskPercent > 0 ? riskPercent : 0.5,
         dailyPnlPercent: riskSnap.dailyPnlPercent || 0,
+        maxDailyLossPercent: state.settings?.maxDailyLossPercent ?? 2.0,
         consecutiveLosses: riskSnap.consecutiveLosses || 0,
+        maxConsecutiveLosses: state.settings?.maxConsecutiveLosses ?? 3,
         openPositions: state.positions || [],
+        maxOpenPositions: state.maxConcurrentPositions || state.settings?.maxOpenPositions || 6,
+        minRiskReward: state.settings?.minRiskRewardRatio ?? 2.0,
         customEntryPrice: body.entryPrice ? Number(body.entryPrice) : undefined,
         customStopLoss: body.stopLoss ? Number(body.stopLoss) : undefined,
         customTakeProfit: body.takeProfit ? Number(body.takeProfit) : undefined
@@ -3343,6 +3353,47 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       return true;
     }
 
+    if (url.pathname === '/api/analytics/expectancy-autopsy' && req.method === 'GET') {
+      sendJson(res, 200, paperTrader.getExpectancyAutopsy());
+      return true;
+    }
+
+    if (url.pathname === '/api/analytics/expectancy-reenable' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const key = String(body.key || '').trim();
+      if (!key) {
+        sendJson(res, 400, { error: 'key is required' });
+        return true;
+      }
+      sendJson(res, 200, { ok: paperTrader.reEnableExpectancyBucket(key), key });
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/retest/cancel' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const orderId = String(body.orderId || '').trim();
+      if (!orderId) {
+        sendJson(res, 400, { error: 'orderId is required' });
+        return true;
+      }
+      sendJson(res, 200, { ok: paperTrader.cancelArmedRetestOrder(orderId), orderId });
+      return true;
+    }
+
+    if (url.pathname === '/api/ml/status' && req.method === 'GET') {
+      const health = await sharedMlSupervisor.checkHealth();
+      sendJson(res, 200, {
+        ...health,
+        lastDecision: paperTrader.getState().lastMlGateDecision || null
+      });
+      return true;
+    }
+
+    if (url.pathname === '/api/worker/broker' && req.method === 'GET') {
+      sendJson(res, 200, await brokerRouter.getStatus());
+      return true;
+    }
+
     if (url.pathname === '/api/worker/chart-data' && req.method === 'GET') {
       const st = paperTrader.getState();
       const sym = String(url.searchParams.get('symbol') || st.symbol || 'XAU/USD').trim();
@@ -3505,11 +3556,19 @@ export function startServer(port = PORT): http.Server {
       console.log(`🔗 TV Webhook:    http://localhost:${targetPort}/api/webhook/tradingview`);
       console.log(`======================================================\n`);
       if (require.main === module) {
+        sharedMlSupervisor.startIfEnabled();
+        process.once('SIGINT', () => sharedMlSupervisor.stop());
+        process.once('SIGTERM', () => sharedMlSupervisor.stop());
         void paperTrader.autoStartIfEnabled();
         telegramCommandCenter.setDeps(buildTelegramCommandCenterDeps());
-        void telegramCommandCenter.start().then(r => {
-          if (!r.ok) telegramNotifier.startCommandPolling(buildTelegramCommandContext());
-        });
+        const tgController = String(process.env.TELEGRAM_CONTROL_CENTER || 'node').trim().toLowerCase();
+        if (tgController === 'python') {
+          console.log('ℹ️  Telegram getUpdates owned by Python telegram_ctrl (TELEGRAM_CONTROL_CENTER=python); skipping duplicate Node poller.');
+        } else {
+          void telegramCommandCenter.start().then(r => {
+            if (!r.ok) telegramNotifier.startCommandPolling(buildTelegramCommandContext());
+          });
+        }
         marketOpenNotifier.startScheduler();
       }
     });

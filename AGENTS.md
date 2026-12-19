@@ -35,6 +35,9 @@
 - `exposure-coach` — Net exposure posture (`FULL_ENTRY` / `REDUCED_EXPOSURE` / `CASH_PRIORITY`) (`tradermonty/claude-trading-skills`)
 - `vcp-screener` — Volatility Contraction Pattern (VCP) breakout entry screening (`tradermonty/claude-trading-skills`)
 - `stop-loss-strategies`, `trailing-stops`, `risk-reward-ratio`, `position-sizing`, `fibonacci-trading`, `multi-timeframe-analysis`, `rsi-divergence`, `nse-trading-toolkit`, `technical-analysis` (`Bhala-Srinivash/nse-trading-skills`)
+- `smc-ict-liquidity`, `market-microstructure`, `liquidation-heatmap`, `execution-model` (`HKUDS/Vibe-Trading`)
+- `crypto-regime-analyzer`, `exit-manager` (`tradermonty/claude-trading-skills`)
+- `quant-backtest-guard` (`Tomsabay/quant-backtest-guard`)
 
 > Runtime integration: `src/agents/skillRegistry.ts` dynamically loads `.agents/skills/*/SKILL.md` and binds market, pattern, and trade-entry skills to `MultiAgentTradingCouncil`, `PatternAnalyzer`, `TradeEntryToolkit` (`src/engine/tradeEntryToolkit.ts`), `QuantChatAgent`, `GET /api/skills`, and `GET/POST /api/trade/entry-plan`.
 

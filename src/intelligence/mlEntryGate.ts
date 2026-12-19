@@ -1,4 +1,7 @@
 import { SetupFeatureVector } from '../engine/setupDatasetLogger';
+import { ChildProcess, spawn } from 'child_process';
+import path from 'path';
+import fs from 'fs';
 
 export interface MlPredictionDriver {
   feature: string;
@@ -143,3 +146,110 @@ export class MlEntryGate {
 }
 
 export const sharedMlEntryGate = new MlEntryGate();
+
+export interface MlSupervisorStatus {
+  enabled: boolean;
+  running: boolean;
+  managedPid: number | null;
+  serviceUrl: string;
+  healthy: boolean;
+  lastError: string | null;
+  lastCheckAt: number;
+  cachedSymbols: number;
+  minWinProbability: number;
+  maxConformalUncertainty: number;
+}
+
+/**
+ * Optional local process supervisor for `quant-ml/server.py`.
+ * Only spawns when `ML_GATE_ENABLED=true` and target URL is localhost.
+ */
+export class MlProcessSupervisor {
+  private child: ChildProcess | null = null;
+  private lastError: string | null = null;
+  private lastHealthy = false;
+  private lastCheckAt = 0;
+
+  constructor(private gate: MlEntryGate = sharedMlEntryGate) {}
+
+  private isLocalUrl(urlStr: string): boolean {
+    try {
+      const u = new URL(urlStr);
+      return u.hostname === '127.0.0.1' || u.hostname === 'localhost';
+    } catch {
+      return false;
+    }
+  }
+
+  startIfEnabled(): boolean {
+    const cfg = this.gate.getConfig();
+    if (!cfg.enabled || !this.isLocalUrl(cfg.serviceUrl) || this.child) return false;
+    const serverScript = path.join(process.cwd(), 'quant-ml', 'server.py');
+    if (!fs.existsSync(serverScript)) {
+      this.lastError = `Missing ${serverScript}`;
+      return false;
+    }
+    const venvPy = path.join(process.cwd(), 'quant-ml', '.venv', 'Scripts', 'python.exe');
+    const pythonBin = fs.existsSync(venvPy) ? venvPy : (process.env.PYTHON_BIN || 'python');
+    try {
+      const u = new URL(cfg.serviceUrl);
+      const port = u.port || '4570';
+      const proc = spawn(pythonBin, [serverScript], {
+        cwd: path.join(process.cwd(), 'quant-ml'),
+        env: { ...process.env, ML_PORT: port, PORT: port },
+        stdio: 'ignore',
+        detached: false
+      });
+      this.child = proc;
+      proc.on('exit', code => {
+        this.child = null;
+        if (code !== 0 && code !== null) this.lastError = `quant-ml exited with code ${code}`;
+      });
+      proc.on('error', err => {
+        this.child = null;
+        this.lastError = err.message;
+      });
+      return true;
+    } catch (err: any) {
+      this.lastError = err?.message || String(err);
+      return false;
+    }
+  }
+
+  async checkHealth(): Promise<MlSupervisorStatus> {
+    const cfg = this.gate.getConfig();
+    this.lastCheckAt = Date.now();
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1200);
+      const res = await fetch(`${cfg.serviceUrl}/health`, { signal: ctrl.signal });
+      clearTimeout(t);
+      this.lastHealthy = res.ok;
+      if (res.ok) this.lastError = null;
+    } catch (err: any) {
+      this.lastHealthy = false;
+      this.lastError = cfg.enabled ? (err?.message || 'unreachable') : null;
+    }
+    return {
+      enabled: cfg.enabled,
+      running: Boolean(this.child && !this.child.killed),
+      managedPid: this.child?.pid ?? null,
+      serviceUrl: cfg.serviceUrl,
+      healthy: this.lastHealthy,
+      lastError: this.lastError,
+      lastCheckAt: this.lastCheckAt,
+      cachedSymbols: 0,
+      minWinProbability: cfg.minWinProbability,
+      maxConformalUncertainty: cfg.maxConformalUncertainty
+    };
+  }
+
+  stop(): void {
+    if (this.child && !this.child.killed) {
+      try { this.child.kill(); } catch { /* ignore */ }
+    }
+    this.child = null;
+  }
+}
+
+export const sharedMlSupervisor = new MlProcessSupervisor(sharedMlEntryGate);

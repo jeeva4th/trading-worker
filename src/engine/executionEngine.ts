@@ -4,6 +4,7 @@ import { computeRoundTripCostFrac, ExecutionCostModel, resolveSymbolCostRates } 
 import { MlEntryGate, MlEntryPrediction, sharedMlEntryGate } from '../intelligence/mlEntryGate';
 import { SetupFeatureVector } from './setupDatasetLogger';
 import { sharedBrainTelemetry } from '../intelligence/brainTelemetry';
+import { timeStopDecision } from './exitAutopsy';
 
 /**
  * Quantizes a numeric value to an exchange step/tick size without floating-point drift.
@@ -410,7 +411,8 @@ export class ExecutionEngine {
       partialExit: isPartial,
       positionId: pos.id,
       maePercent: Number(maePercent.toFixed(2)),
-      mfePercent: Number(mfePercent.toFixed(2))
+      mfePercent: Number(mfePercent.toFixed(2)),
+      ...(pos.grade ? { grade: pos.grade } : {})
     };
 
     const cashDelta = entryCost + netPnl;
@@ -548,6 +550,15 @@ export class ExecutionEngine {
           updatedStopLoss
         };
       }
+
+      // 6. Optional Time-Stop Exit (only if bestR < 0.5R after maxBars)
+      if (settings.timeStopBars && settings.timeStopBars > 0 && Number.isFinite(pos.barsHeld)) {
+        const bestR = pos.mfePrice !== undefined && initRisk > 0 ? (pos.mfePrice - pos.entryPrice) / initRisk : undefined;
+        const ts = timeStopDecision({ barsHeld: pos.barsHeld as number, maxBars: settings.timeStopBars, bestR });
+        if (ts.exit) {
+          return { action: 'CLOSE', exitReason: `TIME_STOP: ${ts.reason}`, exitPrice: bar.close, updatedStopLoss };
+        }
+      }
     } else {
       if (!pos.lowestSinceEntry || bar.low < pos.lowestSinceEntry) pos.lowestSinceEntry = bar.low;
       if (!pos.mfePrice || bar.low < pos.mfePrice) pos.mfePrice = bar.low;
@@ -629,6 +640,15 @@ export class ExecutionEngine {
           exitPrice: bar.close,
           updatedStopLoss
         };
+      }
+
+      // 6. Optional Time-Stop Exit (only if bestR < 0.5R after maxBars)
+      if (settings.timeStopBars && settings.timeStopBars > 0 && Number.isFinite(pos.barsHeld)) {
+        const bestR = pos.mfePrice !== undefined && initRisk > 0 ? (pos.entryPrice - pos.mfePrice) / initRisk : undefined;
+        const ts = timeStopDecision({ barsHeld: pos.barsHeld as number, maxBars: settings.timeStopBars, bestR });
+        if (ts.exit) {
+          return { action: 'CLOSE', exitReason: `TIME_STOP: ${ts.reason}`, exitPrice: bar.close, updatedStopLoss };
+        }
       }
     }
 

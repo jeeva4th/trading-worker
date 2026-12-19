@@ -1,5 +1,6 @@
 import { Candle } from '../types';
 import { resolveBinanceTarget } from '../config/instruments';
+import { sharedCandleSync } from './candleSync';
 
 interface WsPriceEntry {
   price: number;
@@ -118,6 +119,7 @@ export class BinanceWsStreamManager {
         const pKey = `${isFuture ? 'fut' : 'spot'}:${restSymbol}`;
         this.prices.set(pKey, { price: candle.close, updatedAt: Date.now() });
         this.klines.set(`${pKey}:${timeframe}`, { candle, updatedAt: Date.now() });
+        sharedCandleSync.upsertLiveCandle(symbol, timeframe, candle);
       }
     });
   }
@@ -151,6 +153,10 @@ export class BinanceWsStreamManager {
 
     this.ensureAggTradeChannel(restSymbol, isFuture);
     this.ensureDepthChannel(restSymbol, isFuture);
+    // Automatic Bybit v5 public WebSocket failover for L2 depth & trades if Binance stalls/418s
+    if (restSymbol !== 'XAUUSDT') {
+      this.ensureBybitFailoverChannels(restSymbol, isFuture);
+    }
 
     // Companion market @aggTrade for real Spot vs Perp CVD comparison
     if (!isFuture) {
@@ -268,6 +274,106 @@ export class BinanceWsStreamManager {
       list.push(item);
       if (list.length > 200) list.splice(0, list.length - 200);
     });
+  }
+
+  private ensureBybitFailoverChannels(restSymbol: string, isFuture: boolean): void {
+    const key = `bybit:${isFuture ? 'linear' : 'spot'}:${restSymbol}`;
+    const existing = this.streams.get(key);
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return;
+    }
+    const url = isFuture ? 'wss://stream.bybit.com/v5/public/linear' : 'wss://stream.bybit.com/v5/public/spot';
+    const market = isFuture ? 'fut' : 'spot';
+    const depthTopic = `orderbook.50.${restSymbol}`;
+    const tradeTopic = `publicTrade.${restSymbol}`;
+    const stream: ActiveStream = {
+      key,
+      url,
+      ws: null,
+      reconnectAttempts: 0,
+      reconnectTimer: null,
+      lastUsedAt: Date.now(),
+      closedByOwner: false
+    };
+    this.streams.set(key, stream);
+    const connect = () => {
+      if (stream.closedByOwner) return;
+      try {
+        const ws = new WebSocket(url);
+        stream.ws = ws;
+        ws.addEventListener('open', () => {
+          stream.reconnectAttempts = 0;
+          try {
+            ws.send(JSON.stringify({ op: 'subscribe', args: [depthTopic, tradeTopic] }));
+          } catch { /* ignore */ }
+        });
+        ws.addEventListener('message', ev => {
+          try {
+            const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data));
+            const topic = String(msg?.topic || '');
+            // Only populate fallback cache if Binance primary data is stale/missing
+            if (topic.startsWith('orderbook.')) {
+              const cur = this.depths.get(`${market}:${restSymbol}`);
+              if (!cur || Date.now() - cur.updatedAt > 4000) {
+                const bids = Array.isArray(msg?.data?.b)
+                  ? msg.data.b.map((r: any) => [Number(r[0]), Number(r[1])] as [number, number]).filter((r: [number, number]) => r[0] > 0 && r[1] > 0)
+                  : [];
+                const asks = Array.isArray(msg?.data?.a)
+                  ? msg.data.a.map((r: any) => [Number(r[0]), Number(r[1])] as [number, number]).filter((r: [number, number]) => r[0] > 0 && r[1] > 0)
+                  : [];
+                if (bids.length && asks.length) {
+                  this.depths.set(`${market}:${restSymbol}`, { bids, asks, updatedAt: Date.now() });
+                }
+              }
+            } else if (topic.startsWith('publicTrade.') && Array.isArray(msg?.data)) {
+              const dKey = `${market}:${restSymbol}`;
+              let list = this.aggTrades.get(dKey);
+              const primaryFresh = list && list.length > 0 && Date.now() - list[list.length - 1].time < 4000;
+              if (!primaryFresh) {
+                if (!list) {
+                  list = [];
+                  this.aggTrades.set(dKey, list);
+                }
+                for (const t of msg.data) {
+                  const p = Number(t?.p);
+                  const q = Number(t?.v);
+                  const time = Number(t?.T || Date.now());
+                  if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) {
+                    const isMakerBuyer = String(t?.S) === 'Sell';
+                    list.push({
+                      id: Number(t?.i || time),
+                      price: p,
+                      qty: q,
+                      usd: p * q,
+                      side: isMakerBuyer ? 'SELL' : 'BUY',
+                      time,
+                      isMakerBuyer
+                    });
+                    this.prices.set(dKey, { price: p, updatedAt: Date.now() });
+                  }
+                }
+                if (list.length > 2500) list.splice(0, list.length - 2500);
+              }
+            }
+          } catch { /* ignore malformed frame */ }
+        });
+        ws.addEventListener('close', () => {
+          stream.ws = null;
+          if (!stream.closedByOwner) {
+            const delay = Math.min(30_000, 1500 * Math.pow(2, stream.reconnectAttempts++));
+            stream.reconnectTimer = setTimeout(connect, delay);
+            stream.reconnectTimer.unref?.();
+          }
+        });
+        ws.addEventListener('error', () => { try { ws.close(); } catch { /* ignore */ } });
+      } catch {
+        const delay = Math.min(30_000, 2000 * Math.pow(2, stream.reconnectAttempts++));
+        stream.reconnectTimer = setTimeout(connect, delay);
+        stream.reconnectTimer.unref?.();
+      }
+    };
+    connect();
   }
 
   getRecentAggTrades(symbol: string, market?: 'spot' | 'fut', maxAgeMs = 15 * 60_000): WsAggTradeItem[] {

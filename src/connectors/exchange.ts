@@ -248,8 +248,18 @@ export class ExchangeConnector {
       const candles = await this.indianMarket.fetchCandles(symbol, timeframe, limit);
       if (limit >= 50) {
         this.candleCache.set(cacheKey, { expiresAt: Date.now() + 5000, data: candles });
+        sharedCandleSync.seedCandles(symbol, timeframe, candles, Math.max(limit, 500));
       }
       return candles;
+    }
+
+    // WS-first sliding candle store: serve seeded bars + live WS @kline updates without REST polling
+    if (this.wsManager) {
+      this.wsManager.ensureKlineStream(symbol, timeframe);
+      const wsSeeded = sharedCandleSync.getCandles(symbol, timeframe, limit, 10 * 60_000);
+      if (wsSeeded && wsSeeded.length >= Math.min(limit, 30)) {
+        return wsSeeded;
+      }
     }
 
     let candles = await this.fetchFastKlines(symbol, timeframe, limit).catch(() => null);
@@ -303,6 +313,7 @@ export class ExchangeConnector {
 
     // Cache full historical queries briefly (15s) to avoid redundant REST calls & 418 bans
     if (limit >= 50 && candles.length > 0) {
+      sharedCandleSync.seedCandles(symbol, timeframe, candles, Math.max(limit, 500));
       this.candleCache.set(cacheKey, {
         expiresAt: Date.now() + 15000,
         data: candles
