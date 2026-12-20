@@ -42,11 +42,13 @@ from telegram_ctrl.ui import (
     build_confirmation_card,
     build_dashboard_card,
     build_dex_view,
+    build_history_view,
     build_hitl_trade_card,
     build_india_view,
     build_learning_view,
     build_master_panel,
     build_orderflow_view,
+    build_pause_menu,
     build_perf_view,
     build_positions_view,
     build_predictions_view,
@@ -121,6 +123,7 @@ class TelegramControlRouter:
         app.add_handler(CommandHandler("mute", self.cmd_toggle_symbol))
         app.add_handler(CommandHandler("unmute", self.cmd_toggle_symbol))
         app.add_handler(CommandHandler("ai", self.cmd_ai_status))
+        app.add_handler(CommandHandler("history", self.cmd_history))
         app.add_handler(CommandHandler("hitl", self.cmd_hitl))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_free_text))
@@ -686,15 +689,42 @@ class TelegramControlRouter:
         except Exception:
             pass
         await update.message.reply_text(
+            self._build_ai_status_text(),
+            parse_mode=ParseMode.HTML,
+        )
+        self.audit.record("COMMAND", uid, cid, raw, "AI_STATUS", "OK")
+
+    def _build_ai_status_text(self) -> str:
+        cfg_path = self.config.data_dir / "ai_config.json"
+        provider = model = base_url = "unknown"
+        try:
+            import json
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            provider = str(data.get("provider") or "auto")
+            model = str(data.get("model") or "default")
+            base_url = str(data.get("baseUrl") or "default")
+        except Exception:
+            pass
+        return (
             "🤖 <b>AI Brain Config</b>\n"
             "────────────────────────\n"
             f"• <b>Provider:</b> <code>{_esc(provider)}</code>\n"
             f"• <b>Model:</b> <code>{_esc(model)}</code>\n"
             f"• <b>Endpoint:</b> <code>{_esc(base_url)}</code>\n"
-            "<i>Tip: Send any plain message to chat directly with this model.</i>",
-            parse_mode=ParseMode.HTML,
+            "<i>Tip: Send any plain message to chat directly with this model.</i>"
         )
-        self.audit.record("COMMAND", uid, cid, raw, "AI_STATUS", f"{provider}:{model}")
+
+    async def cmd_history(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Show the 10 most recent closed trades with PnL and exit reasons."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/history"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        hist = await self.bus.get_history()
+        st = await self.bus.get_status()
+        text, kb = build_history_view(hist, st)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        self.audit.record("COMMAND", uid, cid, raw, "HISTORY_VIEW", "OK")
 
     async def handle_free_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid, cid = self._ids(update)
@@ -892,6 +922,18 @@ class TelegramControlRouter:
             await self._handle_hub_and_tool_callback(query, context, data, uid, cid)
             return
 
+        if data.startswith("pause:dur:"):
+            mins = int(data.split(":", 2)[2])
+            if mins > 0:
+                await self.bus.pause_for_minutes(mins, f"Timed pause {mins}m via Telegram")
+            else:
+                await self.bus.pause_bot("Indefinite pause via Telegram")
+            state = await self.bus.get_status()
+            text, kb = build_pause_menu(state)
+            await self._safe_edit(query, text, kb)
+            self.audit.record("CALLBACK", uid, cid, data, "PAUSE_DURATION", f"{mins}m")
+            return
+
         if data.startswith("pos:"):
             await self._handle_position_callback(query, data, uid, cid)
             return
@@ -1065,6 +1107,19 @@ class TelegramControlRouter:
             await self._safe_edit(query, text, kb)
         elif data == "hub:learn":
             text, kb = build_learning_view(await self.bus.get_learning_status())
+            await self._safe_edit(query, text, kb)
+        elif data == "hub:history":
+            hist = await self.bus.get_history()
+            st = await self.bus.get_status()
+            text, kb = build_history_view(hist, st)
+            await self._safe_edit(query, text, kb)
+        elif data == "hub:ai":
+            st = await self.bus.get_status()
+            _, kb = build_tools_hub(st)
+            await self._safe_edit(query, self._build_ai_status_text(), kb)
+        elif data == "hub:pause_menu":
+            st = await self.bus.get_status()
+            text, kb = build_pause_menu(st)
             await self._safe_edit(query, text, kb)
         elif data == "hub:hitl":
             pending = await self.bus.list_hitl_pending()

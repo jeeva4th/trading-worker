@@ -23,8 +23,9 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("alert", "Set custom Price Alert (/alert XAU/USD 2680)"),
     BotCommand("predict", "Multi-Agent Asset Forecasts (/predict BTC/USDT)"),
     BotCommand("dex", "Solana DEX Risk & Pool Rug Scorer (/dex <MINT>)"),
+    BotCommand("history", "Recent closed trades with PnL, R-multiple & win/loss"),
     BotCommand("risk", "View & adjust Risk %, Daily Max Loss & Instrument filters"),
-    BotCommand("pause", "Pause new entries (existing SL/TP remains active)"),
+    BotCommand("pause", "Pause entries (/pause [15m|30m|1h|2h] or menu)"),
     BotCommand("resume", "Resume new trade entries"),
     BotCommand("approval", "Toggle HITL Approval Mode (AUTO vs ASK_ME_FIRST)"),
     BotCommand("live", "Switch Shadow -> Live mode with security PIN (/live <PIN>)"),
@@ -325,6 +326,7 @@ def build_risk_view(risk_payload: dict[str, Any], state: dict[str, Any]) -> tupl
             _btn("MaxPos 8", callback_data="risk:set_mpos:8"),
         ],
         [_inst_btn("XAU/USD"), _inst_btn("NIFTY50"), _inst_btn("BTC/USDT")],
+        [_inst_btn("BANKNIFTY"), _inst_btn("CRUDEOIL"), _inst_btn("ETH/USDT")],
         [_btn("🔙 Back to Panel", callback_data="panel:refresh")],
     ])
     return text, kb
@@ -409,11 +411,87 @@ def build_tools_hub(state: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
             _btn("🛡️ HITL Queue", callback_data="hub:hitl"),
         ],
         [
+            _btn("📋 Recent Trades", callback_data="hub:history"),
             _btn("🧬 Self-Learn", callback_data="hub:learn"),
+            _btn("🤖 AI Brain", callback_data="hub:ai"),
+        ],
+        [
+            _btn("⏸️ Timed Pause", callback_data="hub:pause_menu"),
             _btn("🔙 Back to Main Panel", callback_data="panel:refresh"),
         ],
     ])
     return text, kb
+
+
+def build_pause_menu(state: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build quick timed-pause selector (SL/TP protection stays active)."""
+    paused = bool(state.get("paused", False))
+    status = "⏸️ Currently PAUSED" if paused else "▶️ Currently ACTIVE"
+    text = (
+        f"⏸️ <b>Timed Pause Control</b>\n"
+        f"────────────────────────\n"
+        f"• <b>Status:</b> {status}\n"
+        f"• Pauses <i>new</i> entries only — existing SL/TP guards remain active."
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            _btn("15 min", callback_data="pause:dur:15"),
+            _btn("30 min", callback_data="pause:dur:30"),
+            _btn("1 hour", callback_data="pause:dur:60"),
+        ],
+        [
+            _btn("2 hours", callback_data="pause:dur:120"),
+            _btn("4 hours", callback_data="pause:dur:240"),
+            _btn("Indefinite", callback_data="pause:dur:0"),
+        ],
+        [
+            _btn("▶️ Resume Now", callback_data="panel:resume", style="success"),
+            _btn("🔙 Back to Panel", callback_data="panel:refresh"),
+        ],
+    ])
+    return text, kb
+
+
+def build_history_view(history_payload: dict[str, Any], state: dict[str, Any] | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """Render the most recent closed trades with PnL ($ and INR) and exit reasons."""
+    trades = list(history_payload.get("trades") or (state or {}).get("trades") or [])
+    recent = list(reversed(trades[-10:]))
+    wins = sum(1 for t in trades if float(t.get("pnl") or t.get("realizedPnl") or 0.0) > 0)
+    losses = sum(1 for t in trades if float(t.get("pnl") or t.get("realizedPnl") or 0.0) < 0)
+    total_pnl = sum(float(t.get("pnl") or t.get("realizedPnl") or 0.0) for t in trades)
+    wr = (wins / max(1, wins + losses)) * 100.0 if (wins + losses) else 0.0
+
+    lines = [
+        "📋 <b>Recent Closed Trades</b>",
+        "────────────────────────",
+        f"• <b>Total:</b> <code>{len(trades)}</code> ({wins}W / {losses}L · WR <code>{wr:.1f}%</code>)",
+        f"• <b>Cumulative PnL:</b> <b>{total_pnl:+,.2f}</b> (<code>₹{total_pnl * 84.0:+,.0f}</code>)",
+    ]
+    if not recent:
+        lines.append("\n<i>No closed trades recorded yet.</i>")
+    else:
+        lines.append("")
+        for idx, t in enumerate(recent, 1):
+            sym = _esc(t.get("symbol") or "ASSET")
+            side = _esc(str(t.get("side") or t.get("direction") or "LONG").upper())
+            pnl = float(t.get("pnl") or t.get("realizedPnl") or 0.0)
+            r_mult = t.get("rMultiple")
+            r_txt = f" · <code>{float(r_mult):+.2f}R</code>" if r_mult is not None else ""
+            reason = _esc(str(t.get("exitReason") or t.get("reason") or "Exit")[:32])
+            icon = "🟢" if pnl >= 0 else "🔴"
+            lines.append(f"{icon} <b>{idx}. {side} {sym}</b>: <b>{pnl:+,.2f}</b>{r_txt} <i>({reason})</i>")
+
+    kb = InlineKeyboardMarkup([
+        [
+            _btn("📊 Equity Curve PNG", callback_data="tool:eq_curve"),
+            _btn("🔄 Refresh", callback_data="hub:history"),
+        ],
+        [
+            _btn("🧭 Tools Hub", callback_data="panel:hub"),
+            _btn("🔙 Panel", callback_data="panel:refresh"),
+        ],
+    ])
+    return "\n".join(lines), kb
 
 
 def build_scan_view(scan_payload: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
