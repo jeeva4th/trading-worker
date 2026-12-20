@@ -220,7 +220,8 @@ class LiveBotControlBus(ControlBusProtocol):
         return await self._post("/api/worker/instrument-toggle", {"symbol": symbol, "enabled": enabled})
 
     async def ask_brain_chat(self, message: str, chat_id: str) -> dict[str, Any]:
-        return await self._post("/api/worker/chat", {"message": message, "chatId": chat_id}, timeout=15.0)
+        # Allow enough headroom for local Ollama (chatAgent.ts uses a 35s LLM timeout)
+        return await self._post("/api/worker/chat", {"message": message, "chatId": chat_id}, timeout=45.0)
 
     async def list_hitl_pending(self) -> list[dict[str, Any]]:
         res = await self._get("/api/worker/hitl/pending")

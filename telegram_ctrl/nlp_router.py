@@ -95,11 +95,12 @@ def classify_natural_language_intent(text: str, state: dict[str, Any] | None = N
             confidence=0.98,
         )
 
-    # 1. Interactive panel / capabilities / help phrases ("what can we do now", "show menu", etc.)
+    # 1. Interactive panel / menu phrases ("what can we do now", "show menu", etc.)
+    # Greetings & "what can you do" go straight to the AI Brain chat so the model replies naturally.
     if re.search(
-        r"\b(what can (?:we|i|you) do|open panel|show panel|control panel|main menu|show menu|commands|capabilities|what options)\b",
+        r"\b(what can (?:we|i) do|open panel|show panel|control panel|main menu|show menu|commands|what options)\b",
         low,
-    ) or low in {"help", "menu", "panel", "hi", "hello", "hey"}:
+    ) or low in {"help", "menu", "panel"}:
         return BotControlIntent(
             lane="READ_ONLY",
             action_type="NONE",
