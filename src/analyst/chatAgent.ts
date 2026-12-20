@@ -221,7 +221,7 @@ export class QuantChatAgent {
 
   private buildDeterministicResponse(intent: ParsedUserIntent, r: ChatResearchContext): string {
     if (intent.isGreeting) {
-      return `Hello! I am the **AetherQuant Financial Market Intelligence Assistant**. Currently tracking **${r.primary.symbol} (${r.primary.timeframe})**${r.primary.dataAvailable ? ` @ **$${fmt(r.primary.price)}** (${r.primary.council?.regime.detailedRegime})` : ''}. Ask me in your own words to analyze any asset, explain what the 6 agents are doing, review trade performance/learning, or check macro news.`;
+      return `Hello! I am the **AetherQuant Financial Market Intelligence Assistant**. My job is to help you analyze markets, explain what your trading agents and risk guards are doing, review trade performance, and track macro news. Ask me in your own words about any asset, setup, or your bot's status.`;
     }
 
     const lines: string[] = [];
@@ -623,15 +623,26 @@ export class QuantChatAgent {
       intent.askedFno ? 'NOTE: Live Options Chain / OI / PCR / IV feeds are NOT connected.' : ''
     ].filter(Boolean).join('\n');
 
-    const activeSkillContext = AgentSkillRegistry.buildSkillPromptContext(userMessage, 1600);
-    const systemPrompt = [
-      'You are AetherQuant, a senior financial market researcher and quantitative trading assistant.',
-      'Strictly base all prices, indicators, agent votes, and system metrics ONLY on the VERIFIED BRIEFING below. Never invent prices, news, or unavailable options data.',
-      'If DataAvailable is false, state clearly that data is unavailable. WAIT is a valid conclusion.',
-      activeSkillContext ? `\n\nINSTALLED ANALYTICAL SKILLS (follow these frameworks when relevant):\n${activeSkillContext}` : ''
-    ].join(' ');
+    const isOpenConversation = intent.isGreeting || (intent.askedConceptOnly && !intent.askedFullAnalysis && !intent.askedPortfolio);
+    const activeSkillContext = isOpenConversation ? '' : AgentSkillRegistry.buildSkillPromptContext(userMessage, 1600);
+    const systemPrompt = isOpenConversation
+      ? [
+          'You are AetherQuant, a personal quantitative trading and market research assistant.',
+          'Answer conversationally, naturally, and directly in your own words.',
+          'Your job is to help the user analyze Indian and global markets (NIFTY 50, equities, gold, crude, crypto), review setups and risk management, explain trading concepts, and monitor their automated trading bot.',
+          'Do NOT dump ticker prices, indicators, NIFTY quotes, or open positions unless the user specifically asks about a market or their portfolio.',
+          'Keep your reply concise and helpful.'
+        ].join(' ')
+      : [
+          'You are AetherQuant, a senior financial market researcher and quantitative trading assistant.',
+          'Strictly base all prices, indicators, agent votes, and system metrics ONLY on the VERIFIED BRIEFING below. Never invent prices, news, or unavailable options data.',
+          'If DataAvailable is false, state clearly that data is unavailable. WAIT is a valid conclusion.',
+          activeSkillContext ? `\n\nINSTALLED ANALYTICAL SKILLS (follow these frameworks when relevant):\n${activeSkillContext}` : ''
+        ].join(' ');
 
-    const userPayload = `VERIFIED BRIEFING:\n${briefing}\n\nUSER QUESTION: ${userMessage}`;
+    const userPayload = isOpenConversation
+      ? userMessage
+      : `VERIFIED BRIEFING:\n${briefing}\n\nUSER QUESTION: ${userMessage}`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), resolved.provider === 'ollama' ? 35000 : 15000);
 
@@ -668,6 +679,30 @@ export class QuantChatAgent {
           const data = (await res.json()) as any;
           const text = data?.choices?.[0]?.message?.content?.trim();
           if (text) return { text, providerLabel: resolved.model };
+        }
+      } else if (resolved.provider === 'ollama') {
+        const res = await fetch(`${resolved.baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: resolved.model,
+            stream: false,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              ...history.slice(-4).map(h => ({ role: h.role, content: h.content })),
+              { role: 'user', content: userPayload }
+            ],
+            options: {
+              temperature: 0.25,
+              num_predict: 900
+            }
+          }),
+          signal: controller.signal
+        });
+        if (res.ok) {
+          const data = (await res.json()) as any;
+          const text = data?.message?.content?.trim();
+          if (text) return { text, providerLabel: `Ollama · ${resolved.model}` };
         }
       }
     } catch {

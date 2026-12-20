@@ -184,18 +184,19 @@ export class MlProcessSupervisor {
   startIfEnabled(): boolean {
     const cfg = this.gate.getConfig();
     if (!cfg.enabled || !this.isLocalUrl(cfg.serviceUrl) || this.child) return false;
-    const serverScript = path.join(process.cwd(), 'quant-ml', 'server.py');
+    const mlDir = path.resolve(__dirname, '..', '..', 'quant-ml');
+    const serverScript = path.join(mlDir, 'server.py');
     if (!fs.existsSync(serverScript)) {
       this.lastError = `Missing ${serverScript}`;
       return false;
     }
-    const venvPy = path.join(process.cwd(), 'quant-ml', '.venv', 'Scripts', 'python.exe');
+    const venvPy = path.join(mlDir, '.venv', 'Scripts', 'python.exe');
     const pythonBin = fs.existsSync(venvPy) ? venvPy : (process.env.PYTHON_BIN || 'python');
     try {
       const u = new URL(cfg.serviceUrl);
       const port = u.port || '4570';
       const proc = spawn(pythonBin, [serverScript], {
-        cwd: path.join(process.cwd(), 'quant-ml'),
+        cwd: mlDir,
         env: { ...process.env, ML_PORT: port, PORT: port },
         stdio: 'ignore',
         detached: false

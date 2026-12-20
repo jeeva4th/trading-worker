@@ -517,6 +517,13 @@ test('TelegramNotifier routes plain messages and /ask to QuantChatAgent with Mar
 });
 
 test('Server API routes and PaperTrader API-failure resilience work end-to-end', async () => {
+  const serverTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-srv-'));
+  const prevDataDir = process.env.DATA_DIR;
+  const prevPolling = process.env.TELEGRAM_POLLING;
+  process.env.DATA_DIR = serverTmpDir;
+  process.env.TELEGRAM_POLLING = 'false';
+  const serverModPath = require.resolve('../dist/server');
+  delete require.cache[serverModPath];
   const { startServer } = require('../dist/server');
   const server = startServer(0);
   await new Promise(resolve => server.once('listening', resolve));
@@ -556,6 +563,10 @@ test('Server API routes and PaperTrader API-failure resilience work end-to-end',
     }
   } finally {
     await new Promise(resolve => server.close(resolve));
+    if (prevDataDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = prevDataDir;
+    if (prevPolling === undefined) delete process.env.TELEGRAM_POLLING; else process.env.TELEGRAM_POLLING = prevPolling;
+    delete require.cache[serverModPath];
+    fs.rmSync(serverTmpDir, { recursive: true, force: true });
   }
 });
 

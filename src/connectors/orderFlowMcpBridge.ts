@@ -110,7 +110,7 @@ export class OrderFlowMcpBridge {
   private canAutoSpawn(): boolean {
     if (process.env.NODE_ENV === 'test' || process.env.DISABLE_MCP_AUTOSPAWN === 'true') return false;
     if (process.env.ORDERFLOW_MCP_URL) return false;
-    const entry = path.join(process.cwd(), 'order-flow-mcp', 'dist', 'index.js');
+    const entry = path.resolve(__dirname, '..', '..', 'order-flow-mcp', 'dist', 'index.js');
     return fs.existsSync(entry);
   }
 
@@ -124,11 +124,12 @@ export class OrderFlowMcpBridge {
     this.lastBootAttemptAt = Date.now();
     this.bootPromise = (async () => {
       try {
-        const entry = path.join(process.cwd(), 'order-flow-mcp', 'dist', 'index.js');
+        const mcpDir = path.resolve(__dirname, '..', '..', 'order-flow-mcp');
+        const entry = path.join(mcpDir, 'dist', 'index.js');
         const port = new URL(this.baseUrl).port || '3333';
         const watch = process.env.ORDERFLOW_WATCH || 'XAU,BTC,ETH,SOL,BNB,XRP';
         const proc = spawn(process.execPath, [entry, '--http', '--port', port, '--host', '127.0.0.1', '--watch', watch], {
-          cwd: path.join(process.cwd(), 'order-flow-mcp'),
+          cwd: mcpDir,
           windowsHide: true,
           stdio: ['ignore', 'ignore', 'pipe']
         });

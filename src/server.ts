@@ -169,7 +169,7 @@ export function authorizeDashboardRequest(
   return { allowed: false };
 }
 const ORDERFLOW_PORT = Number(process.env.ORDERFLOW_PORT || 4568);
-const ORDERFLOW_DIR = path.join(process.cwd(), 'order-flow-screener');
+const ORDERFLOW_DIR = path.join(PROJECT_ROOT, 'order-flow-screener');
 let orderflowProcess: ReturnType<typeof spawn> | null = null;
 let orderflowLastError: string | null = null;
 

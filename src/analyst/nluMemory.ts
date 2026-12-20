@@ -268,7 +268,12 @@ export function parseUserIntent(
   const timeframe = extractNaturalTimeframe(message, memoryState?.activeTimeframe || fallbackTimeframe || '15m');
   const isFnoQuery = /\b(option|options|call|put|strike|expiry|open\s*interest|oi|pcr|put[- ]call|implied\s*vol|iv|futures|chain|greek|delta|theta)\b/i.test(lower);
 
-  const isGreeting = /^(hi|hello|hey|yo|sup|good\s*(morning|afternoon|evening)|how\s*are\s*you)\b[!.?\s]*$/i.test(lower);
+  const hasExplicitMarketTopic =
+    /\b(btc|eth|sol|xau|gold|crude|nifty|banknifty|sensex|finnifty|spy|qqq|aapl|tsla|nvda|eur|usd|gbp|jpy|buy|sell|long|short|trade|trades|signal|analy[sz]e|analysis|price|chart|position|positions|order|orders|risk|pnl|news|macro|agent|agents|council|strategy|backtest|pattern|level|liquidity|option|options|fno|watchlist|scan|equity|balance|drawdown|portfolio)\b/i.test(lower);
+  const isGreeting =
+    /^(hi|hello|hey|yo|sup|good\s*(morning|afternoon|evening)|how\s*are\s*you)\b[!.?\s]*$/i.test(lower) ||
+    (!hasExplicitMarketTopic &&
+      /\b(hi|hello|hey|yo|good\s*(morning|afternoon|evening)|how\s*are\s*you|what(?:'?s|\s+is)\s+your\s+(?:job|role|purpose|name)|who\s+are\s+you|what\s+can\s+you\s+do|how\s+can\s+you\s+help|introduce\s+yourself|thanks?|thank\s+you)\b/i.test(lower));
   const askedBestAsset = /\b(best\s*(asset|coin|stock|market|setup|trade)|which\s*(asset|one|market)|top\s*pick|scan\s*(market|markets|watchlist)?|opportunities|strongest\s*market|other\s*(?:assets|markets|coins)|others\s*too|all\s*(?:assets|markets|coins)|what\s+else|talk\s+about\s+others)\b/i.test(lower);
   const askedCompare = /\b(compare|vs|versus|better\s+than)\b/i.test(lower) && foundSymbols.length >= 2;
   const askedBestAgent = /\b(which\s+agent\s+(?:performed|is|was)\s+best|best\s+agent|top\s+agent|agent\s+ranking)\b/i.test(lower);
