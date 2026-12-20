@@ -55,9 +55,24 @@ export class TrendFollowingStrategy implements Strategy {
       };
     }
 
+    if (isBearishCross && currentRsi < 50 && currentRsi > 25) {
+      const stopLoss = current.close + (1.5 * currentAtr);
+      const takeProfit = current.close - (3.0 * currentAtr);
+      return {
+        type: 'SELL',
+        intent: 'ENTRY',
+        price: current.close,
+        timestamp: current.timestamp,
+        reason: `EMA Death Cross (${this.fastPeriod}/${this.slowPeriod}) with RSI ${currentRsi.toFixed(1)}`,
+        stopLoss,
+        takeProfit
+      };
+    }
+
     if (isBearishCross || currentRsi > 80) {
       return {
         type: 'SELL',
+        intent: 'EXIT',
         price: current.close,
         timestamp: current.timestamp,
         reason: `EMA Death Cross or RSI Overbought (${currentRsi.toFixed(1)})`

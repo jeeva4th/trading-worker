@@ -41,6 +41,9 @@ export interface StrategySettings {
   minRiskRewardRatio?: number;
   minSetupConfidence?: number;
   maxPortfolioHeatPercent?: number;
+  maxGradeTradesPerDay?: number;
+  useRetestEntries?: boolean;
+  retestExpiryBars?: number;
   partialTpEnabled?: boolean;
   partialTpRatio?: number;
   partialTpR?: number;
@@ -96,6 +99,8 @@ export interface TelegramConfig {
   minScore: number;
   cooldownMinutes: number;
   pollingEnabled?: boolean;
+  allowedChatIds?: string[];
+  allowedUserIds?: string[];
 }
 
 export interface FvgZone {
@@ -210,6 +215,8 @@ export interface Position {
   orderId?: string;
   maePrice?: number;
   mfePrice?: number;
+  maeR?: number;
+  mfeR?: number;
   grade?: 'A+' | 'A' | 'B' | 'C';
   setupBucketTag?: {
     setupFamily: string;

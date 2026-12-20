@@ -71,7 +71,7 @@ export class ExchangeConnector {
 
   private resolveTarget(symbol: string): { client: Exchange; marketSymbol: string; isFuture: boolean; restSymbol: string } {
     const inst = resolveInstrument(symbol);
-    if (inst.marketType === 'binance_futures') {
+    if (inst?.marketType === 'binance_futures') {
       return { client: this.futureExchange, marketSymbol: inst.ccxtSymbol, isFuture: true, restSymbol: inst.restSymbol };
     }
     const upper = symbol.trim().toUpperCase();
@@ -79,7 +79,13 @@ export class ExchangeConnector {
       const clean = upper.split(':')[0].replace('/', '');
       return { client: this.futureExchange, marketSymbol: upper, isFuture: true, restSymbol: clean };
     }
-    return { client: this.spotExchange, marketSymbol: inst.ccxtSymbol, isFuture: false, restSymbol: inst.restSymbol };
+    const fallbackRest = upper.replace('/', '');
+    return {
+      client: this.spotExchange,
+      marketSymbol: inst?.ccxtSymbol || upper,
+      isFuture: false,
+      restSymbol: inst?.restSymbol || fallbackRest
+    };
   }
 
   private recordBinanceCooldown(statusOrText: number | string): void {

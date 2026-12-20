@@ -31,20 +31,25 @@ export class MeanReversionStrategy implements Strategy {
 
     // Oversold: Price touches/drops below lower band and RSI < 35
     if (current.close <= currentBand.lower && currentRsi < 35) {
+      const stopLoss = current.close * 0.98;
+      const risk = current.close - stopLoss;
+      const takeProfit = Math.max(currentBand.middle, current.close + risk * 2.1);
       return {
         type: 'BUY',
+        intent: 'ENTRY',
         price: current.close,
         timestamp: current.timestamp,
         reason: `Price below Lower BB (${currentBand.lower.toFixed(2)}) & RSI Oversold (${currentRsi.toFixed(1)})`,
-        stopLoss: current.close * 0.98,
-        takeProfit: currentBand.middle
+        stopLoss,
+        takeProfit
       };
     }
 
-    // Overbought: Price touches/exceeds upper band or middle band target reached with RSI > 65
+    // Overbought: exit signal (never masquerade as a level-less short entry)
     if (current.close >= currentBand.upper || currentRsi > 70) {
       return {
         type: 'SELL',
+        intent: 'EXIT',
         price: current.close,
         timestamp: current.timestamp,
         reason: `Price hit Upper BB (${currentBand.upper.toFixed(2)}) & RSI Overbought (${currentRsi.toFixed(1)})`

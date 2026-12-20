@@ -83,12 +83,27 @@ export function readJsonWithBackup<T>(filePath: string): T | null {
 
 /**
  * Appends a single JSON object as a line to a `.jsonl` audit log.
+ * Rotates to `<filePath>.1` when the file exceeds `maxBytes` (default 15 MB) to prevent unbounded growth.
  */
-export function appendJsonl(filePath: string, record: unknown): void {
+export function appendJsonl(filePath: string, record: unknown, maxBytes = 15 * 1024 * 1024): void {
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
+    }
+    if (maxBytes > 0 && fs.existsSync(filePath)) {
+      try {
+        const stat = fs.statSync(filePath);
+        if (stat.size >= maxBytes) {
+          const rotatedPath = `${filePath}.1`;
+          if (fs.existsSync(rotatedPath)) {
+            fs.unlinkSync(rotatedPath);
+          }
+          fs.renameSync(filePath, rotatedPath);
+        }
+      } catch {
+        // Best-effort rotation; still append below
+      }
     }
     const line = `${JSON.stringify(record)}\n`;
     fs.appendFileSync(filePath, line, 'utf-8');

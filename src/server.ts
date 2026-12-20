@@ -79,8 +79,9 @@ import {
 
 const PORT = Number(process.env.PORT || 5555);
 const HOST = process.env.HOST || '0.0.0.0';
-const WEB_DIR = path.join(process.cwd(), 'web');
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const WEB_DIR = path.join(PROJECT_ROOT, 'web');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(PROJECT_ROOT, 'data'));
 const REMOTE_DB_URL = (process.env.REMOTE_DB_URL || '').trim();
 const SYNC_SECRET = (process.env.SYNC_SECRET || '').trim();
 
@@ -801,6 +802,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       const rawSymbol = url.searchParams.get('symbol') || 'BTC/USDT';
       const timeframe = url.searchParams.get('timeframe') || '1h';
       const inst = resolveInstrument(rawSymbol);
+      if (!inst) {
+        sendJson(res, 400, { ok: false, error: `Invalid symbol: ${rawSymbol}` });
+        return true;
+      }
       const t0 = Date.now();
       const candles = await exchange.fetchCandles(inst.displaySymbol, timeframe, 120).catch(() => []);
       const latencyMs = Date.now() - t0;

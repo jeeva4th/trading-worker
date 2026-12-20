@@ -61,10 +61,12 @@ export interface WorkerLog {
 }
 
 export const DEFAULT_WATCHLIST = [
+  'XAU/USD',
   'BTC/USDT',
   'ETH/USDT',
   'SOL/USDT',
-  'BNB/USDT'
+  'BNB/USDT',
+  'XRP/USDT'
 ];
 
 export const DEFAULT_SCAN_TIMEFRAMES = ['15m', '1h', '4h', '1d'] as const;
@@ -265,8 +267,10 @@ export class PaperTrader {
       this.state.targetEquity = 100000;
     }
 
-    const existingWl = Array.isArray(this.state.watchlist) ? this.state.watchlist : [];
-    this.state.watchlist = [...new Set([...existingWl, ...DEFAULT_WATCHLIST])];
+    const existingWl = Array.isArray(this.state.watchlist)
+      ? this.state.watchlist.filter(s => typeof s === 'string' && s.trim().length > 0)
+      : [];
+    this.state.watchlist = existingWl.length > 0 ? [...new Set(existingWl)] : [...DEFAULT_WATCHLIST];
 
     if (!Array.isArray(this.state.positions)) {
       this.state.positions = this.state.position ? [{ ...this.state.position, side: this.state.position.side || 'LONG' }] : [];
@@ -316,7 +320,7 @@ export class PaperTrader {
     const riskCfg: Partial<RiskConfig> = {
       riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
       maxDailyLossPercent: this.state.maxDailyLossPercent ?? this.state.settings.maxDailyLossPercent ?? 2.0,
-      maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+      maxDailyTrades: this.state.settings.maxDailyTrades ?? 12,
       maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
       dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
       maxOpenPositions: this.state.maxConcurrentPositions,
@@ -438,7 +442,7 @@ export class PaperTrader {
       {
         riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
         maxDailyLossPercent: this.state.maxDailyLossPercent ?? this.state.settings.maxDailyLossPercent ?? 2.0,
-        maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+        maxDailyTrades: this.state.settings.maxDailyTrades ?? 12,
         maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
         dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
         maxOpenPositions: this.state.maxConcurrentPositions,
@@ -711,7 +715,7 @@ export class PaperTrader {
       {
         riskPerTradePercent: this.state.settings.riskPerTradePercent ?? 0.5,
         maxDailyLossPercent: this.state.settings.maxDailyLossPercent ?? 2.0,
-        maxDailyTrades: this.state.settings.maxDailyTrades ?? 1000,
+        maxDailyTrades: this.state.settings.maxDailyTrades ?? 12,
         maxConsecutiveLosses: this.state.settings.maxConsecutiveLosses ?? 3,
         dailyProfitTargetPercent: this.state.settings.dailyProfitTargetPercent ?? 6.0,
         maxOpenPositions: this.state.maxConcurrentPositions,
@@ -849,6 +853,270 @@ export class PaperTrader {
       if (res.ok) closedCount += 1;
     }
     return { ok: true, closedCount, state: this.getState() };
+  }
+
+  private async closePositionManualInternal(
+    symbol: string,
+    reason: string,
+    persist: boolean
+  ): Promise<{ ok: boolean; text: string; pnl?: number }> {
+    const raw = typeof symbol === 'string' ? symbol.trim() : '';
+    if (!raw || !/[A-Za-z0-9]/.test(raw)) {
+      return { ok: false, text: 'No symbol provided. Usage: close <symbol> (e.g. close BTC/USDT).' };
+    }
+    const normalized = normalizeSymbolPair(raw);
+    const pos = this.state.positions.find(p => p.symbol === normalized)
+      || this.state.positions.find(p => normalizeSymbolPair(p.symbol) === normalized);
+    if (!pos) {
+      const open = this.state.positions.map(p => p.symbol);
+      return {
+        ok: false,
+        text: `No open position for ${normalized}.` + (open.length ? ` Open: ${open.join(', ')}.` : ' No positions are open.')
+      };
+    }
+
+    let mark: number | null = null;
+    try {
+      const fetched = await this.exchange.fetchFastPrice(pos.symbol);
+      if (fetched !== null && Number.isFinite(fetched) && fetched > 0) mark = fetched;
+    } catch { /* fall through to stale-price fallback below */ }
+
+    let staleNote = '';
+    if (mark === null) {
+      const lastKnown = this.state.priceBySymbol[pos.symbol];
+      if (Number.isFinite(lastKnown) && lastKnown > 0) {
+        mark = lastKnown;
+        staleNote = ` ⚠️ Stale price: live mark unavailable, closed at last known price ${mark} — PnL may differ from the real market.`;
+      } else {
+        mark = pos.entryPrice;
+        staleNote = ` ⚠️ Stale price: live mark and last known price unavailable, closed at entry price ${mark} — PnL is approximate (costs only).`;
+      }
+    } else {
+      this.state.priceBySymbol[pos.symbol] = mark;
+      if (pos.symbol === this.state.symbol) this.state.lastPrice = mark;
+    }
+
+    const tradesBefore = this.state.trades.length;
+    const side = pos.side || 'LONG';
+    this.closePositionBySymbol(pos.symbol, mark, reason, 1);
+    this.syncPrimaryPosition();
+    if (persist) this.saveState();
+
+    const stillOpen = this.state.positions.some(p => p.symbol === pos.symbol);
+    if (stillOpen) {
+      return { ok: false, text: `Close rejected for ${side} ${pos.symbol} @ ${mark} — position is still open.${staleNote}` };
+    }
+    const trade = this.state.trades.length > tradesBefore ? this.state.trades[0] : undefined;
+    if (trade && trade.symbol === pos.symbol) {
+      const pnlText = `${trade.pnl >= 0 ? '+' : '-'}$${Math.abs(trade.pnl).toFixed(2)} (${trade.pnlPercent.toFixed(2)}%${trade.rMultiple !== undefined ? `, ${trade.rMultiple}R` : ''})`;
+      return {
+        ok: true,
+        pnl: trade.pnl,
+        text: `Closed ${side} ${pos.symbol} @ ${trade.exitPrice} | PnL: ${pnlText} — ${reason}.${staleNote}`
+      };
+    }
+    return { ok: true, text: `Closed ${side} ${pos.symbol} @ ${mark} — ${reason}.${staleNote}` };
+  }
+
+  async closePositionManual(
+    symbol: string,
+    reason = 'Manual close via Telegram'
+  ): Promise<{ ok: boolean; text: string }> {
+    return this.runWithLock(async () => {
+      const { ok, text } = await this.closePositionManualInternal(symbol, reason, true);
+      return { ok, text };
+    });
+  }
+
+  async flattenAll(reason = 'Manual flatten via Telegram'): Promise<{ ok: boolean; text: string }> {
+    return this.runWithLock(async () => {
+      const symbols = this.state.positions.map(p => p.symbol);
+      const pendingCount = (this.state.armedRetestOrders || []).length;
+      if (symbols.length === 0 && pendingCount === 0) {
+        return { ok: true, text: 'Flatten: no positions open and no pending limit orders to cancel.' };
+      }
+      const lines: string[] = [];
+      let closed = 0;
+      let totalPnl = 0;
+      let allOk = true;
+      for (const symbol of symbols) {
+        const res = await this.closePositionManualInternal(symbol, reason, false);
+        lines.push(res.text);
+        if (res.ok) {
+          closed += 1;
+          totalPnl += res.pnl ?? 0;
+        } else {
+          allOk = false;
+        }
+      }
+      const cancelled = this.cancelPendingLimitOrdersInternal('all');
+      this.syncPrimaryPosition();
+      this.saveState();
+      const summary = `Flattened ${closed}/${symbols.length} position(s), cancelled ${cancelled.cancelled} pending limit order(s).`
+        + (symbols.length ? ` Total PnL: ${totalPnl >= 0 ? '+' : '-'}$${Math.abs(totalPnl).toFixed(2)}.` : '');
+      return { ok: allOk, text: [summary, ...lines].join('\n') };
+    });
+  }
+
+  private cancelPendingLimitOrdersInternal(
+    idOrAll?: string
+  ): { ok: boolean; text: string; cancelled: number } {
+    const pending = this.state.armedRetestOrders || [];
+    const describe = (o: ArmedRetestOrder, i: number) =>
+      `${i + 1}. ${o.order.plan.direction} ${o.symbol} grade ${o.grade} limit ${o.order.plan.limitPrice}`;
+    const listText = pending.length ? pending.map(describe).join('\n') : '(none)';
+    const raw = idOrAll === undefined || idOrAll === null ? '' : String(idOrAll).trim();
+
+    let targets: ArmedRetestOrder[];
+    if (raw === '' || raw.toLowerCase() === 'all') {
+      if (pending.length === 0) {
+        return { ok: true, text: 'No pending limit orders to cancel.', cancelled: 0 };
+      }
+      targets = [...pending];
+    } else if (/^\d+$/.test(raw)) {
+      const idx = Number(raw) - 1;
+      if (idx < 0 || idx >= pending.length) {
+        return { ok: false, text: `No pending limit order #${raw}. Pending:\n${listText}`, cancelled: 0 };
+      }
+      targets = [pending[idx]];
+    } else {
+      const match = pending.filter(o => o.id === raw || o.symbol === normalizeSymbolPair(raw));
+      if (match.length === 0) {
+        return { ok: false, text: `No pending limit order matching "${raw}". Pending:\n${listText}`, cancelled: 0 };
+      }
+      targets = match;
+    }
+
+    const cancelSet = new Set(targets);
+    this.state.armedRetestOrders = pending.filter(o => !cancelSet.has(o));
+    return {
+      ok: true,
+      text: `Cancelled ${targets.length} pending limit order(s).`,
+      cancelled: targets.length
+    };
+  }
+
+  cancelPendingLimitOrders(idOrAll?: string): { ok: boolean; text: string; cancelled: number } {
+    const result = this.cancelPendingLimitOrdersInternal(idOrAll);
+    if (result.cancelled > 0) {
+      this.appendLog('INFO', `Operator cancelled ${result.cancelled} pending limit order(s)${idOrAll ? ` (${idOrAll})` : ''}.`);
+      this.saveState();
+    }
+    return result;
+  }
+
+  updateWatchlist(
+    action: 'add' | 'remove',
+    symbol: string
+  ): { ok: boolean; text: string; watchlist: string[] } {
+    const current = [...new Set(
+      (this.state.watchlist || [])
+        .filter(s => typeof s === 'string' && /[A-Za-z0-9]/.test(s))
+        .map(s => normalizeSymbolPair(s))
+    )];
+    const raw = typeof symbol === 'string' ? symbol.trim() : '';
+    if (!raw || !/[A-Za-z0-9]/.test(raw)) {
+      return { ok: false, text: `No symbol provided. Watchlist: ${current.join(', ') || '(empty)'}.`, watchlist: [...current] };
+    }
+    const normalized = normalizeSymbolPair(raw);
+
+    if (action === 'add') {
+      if (current.includes(normalized)) {
+        return { ok: true, text: `${normalized} is already on the watchlist. Watchlist: ${current.join(', ')}.`, watchlist: [...current] };
+      }
+      if (current.length >= 20) {
+        return { ok: false, text: `Watchlist is full (20 symbols max) — remove one before adding ${normalized}.`, watchlist: [...current] };
+      }
+      current.push(normalized);
+      this.state.watchlist = current;
+      this.appendLog('INFO', `Watchlist: added ${normalized} (${current.length} symbols).`);
+      this.saveState();
+      return { ok: true, text: `Added ${normalized} to watchlist. Watchlist: ${current.join(', ')}.`, watchlist: [...current] };
+    }
+
+    if (!current.includes(normalized)) {
+      return { ok: false, text: `${normalized} is not on the watchlist. Watchlist: ${current.join(', ') || '(empty)'}.`, watchlist: [...current] };
+    }
+    const next = current.filter(s => s !== normalized);
+    this.state.watchlist = next;
+    this.appendLog('INFO', `Watchlist: removed ${normalized} (${next.length} symbols).`);
+    this.saveState();
+    return { ok: true, text: `Removed ${normalized} from watchlist. Watchlist: ${next.join(', ') || '(empty)'}.`, watchlist: [...next] };
+  }
+
+  applySettingsPatch(patch: Partial<StrategySettings>): { settings: StrategySettings } {
+    const next: StrategySettings = { ...this.state.settings };
+    const applied: string[] = [];
+    const src = (patch || {}) as Record<string, unknown>;
+    const has = (k: string) => Object.prototype.hasOwnProperty.call(src, k) && src[k] !== undefined;
+
+    const numField = (key: keyof StrategySettings, min: number, max: number, int = false) => {
+      if (!has(key)) return;
+      const n = Number(src[key]);
+      if (!Number.isFinite(n)) return;
+      const clamped = Math.min(max, Math.max(min, int ? Math.round(n) : n));
+      (next as unknown as Record<string, unknown>)[key] = clamped;
+      applied.push(`${key}=${clamped}`);
+    };
+
+    if (has('gradeMode') && ['a-and-aplus', 'aplus-only', 'off'].includes(String(src.gradeMode))) {
+      next.gradeMode = String(src.gradeMode) as StrategySettings['gradeMode'];
+      applied.push(`gradeMode=${next.gradeMode}`);
+    }
+    numField('riskPerTradePercent', 0.05, 2);
+    numField('maxGradeTradesPerDay', 1, 12, true);
+    if (has('useRetestEntries')) {
+      next.useRetestEntries = String(src.useRetestEntries) !== 'false' && src.useRetestEntries !== false;
+      applied.push(`useRetestEntries=${next.useRetestEntries}`);
+    }
+    numField('retestExpiryBars', 1, 48, true);
+    numField('timeStopBars', 2, 200, true);
+    numField('maxDailyTrades', 1, 50, true);
+    numField('maxDailyLossPercent', 0.5, 10);
+    numField('maxOpenPositions', 1, 5, true);
+    numField('minRiskRewardRatio', 1.5, 10);
+    numField('lossCooldownMinutes', 0, 1440);
+    numField('maxConsecutiveLosses', 1, 10);
+    numField('maxPortfolioHeatPercent', 0.5, 10);
+    numField('minSetupConfidence', 25, 95);
+
+    this.state.settings = next;
+
+    const riskKeys = [
+      'riskPerTradePercent', 'maxDailyLossPercent', 'maxDailyTrades',
+      'maxConsecutiveLosses', 'lossCooldownMinutes', 'minRiskRewardRatio',
+      'maxPortfolioHeatPercent', 'maxOpenPositions'
+    ] as const;
+    const riskPatch: Partial<RiskConfig> = {};
+    for (const key of riskKeys) {
+      if (has(key) && Number.isFinite(Number(src[key]))) {
+        riskPatch[key] = next[key];
+      }
+    }
+    if (Object.keys(riskPatch).length > 0) {
+      const cfg = this.riskManager.updateConfig(riskPatch);
+      for (const key of riskKeys) {
+        if (key in riskPatch) next[key] = cfg[key];
+      }
+      this.state.riskConfig = cfg;
+    }
+    if (next.maxDailyLossPercent !== undefined) this.state.maxDailyLossPercent = next.maxDailyLossPercent;
+    if (next.maxOpenPositions !== undefined) this.state.maxConcurrentPositions = next.maxOpenPositions;
+
+    this.appendLog('RISK', applied.length
+      ? `Settings patched by operator: ${applied.join(', ')}`
+      : 'Settings patch received with no valid whitelisted fields; nothing changed.');
+    this.saveState();
+    return { settings: { ...next } };
+  }
+
+  getOpenShadows(limit = 10) {
+    const recordedAtMs = (v: string | number) => (typeof v === 'number' ? v : Date.parse(String(v)) || 0);
+    const open = this.expectancyTracker.getShadows()
+      .filter(s => !s.outcome || s.outcome.status === 'OPEN')
+      .sort((a, b) => recordedAtMs(b.recordedAt) - recordedAtMs(a.recordedAt));
+    const capped = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 10;
+    return open.slice(0, capped);
   }
 
   moveStopToBreakeven(symbol: string): { ok: boolean; stopLoss?: number; error?: string; state: PaperWorkerState } {

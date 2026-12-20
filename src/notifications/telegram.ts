@@ -3,9 +3,20 @@ import path from 'path';
 import { TradeIndication } from '../intelligence/tradeIndicationEngine';
 import { PerformanceAnalyticsEngine, PerformanceReport } from '../analytics/performanceEngine';
 import { RiskConfig } from '../engine/riskManager';
-import { Position, RiskStateSnapshot, SetupDiagnostics, TelegramConfig, TradeRecord } from '../types';
+import { Position, RiskStateSnapshot, SetupDiagnostics, StrategySettings, TelegramConfig, TradeRecord } from '../types';
 import { TokenRiskReport } from '../dex';
 import { writeJsonAtomic } from '../utils/logger';
+import {
+  AuditLog,
+  BOT_COMMANDS,
+  ConfirmationStore,
+  RateLimiter,
+  confirmKeyboard,
+  mainMenuKeyboard,
+  parseAlertArgs,
+  sanitizeForLog,
+  validateSetting
+} from './telegramControl';
 
 export interface EntryAlertPayload {
   symbol: string;
@@ -18,13 +29,67 @@ export interface EntryAlertPayload {
   diagnostics?: SetupDiagnostics | null;
 }
 
+export interface TelegramSettingValidation {
+  ok: boolean;
+  error?: string;
+  key?: string;
+  value?: unknown;
+  oldValue?: unknown;
+  riskRaising?: boolean;
+  label?: string;
+}
+
+/** Full mobile-control surface implemented by server.ts over the SAME
+ * paper/risk/settings paths as the dashboard API. All replies are
+ * pre-formatted HTML with escaped user/market strings. */
+export interface TelegramControl {
+  health: () => Promise<string>;
+  parity: (symbol?: string) => Promise<string>;
+  feed: () => Promise<string>;
+  logs: (n?: number) => string;
+  rules: () => string;
+  version: () => string;
+  kill: () => unknown;
+  resetBreakers: () => unknown;
+  flatten: () => Promise<string>;
+  closePosition: (symbol: string) => Promise<string>;
+  pending: () => string;
+  cancelPending: (id?: string) => string;
+  price: (symbol: string) => Promise<string>;
+  scan: () => Promise<string>;
+  grade: (symbol: string, timeframe?: string) => Promise<string>;
+  analysis: (symbol: string, timeframe?: string) => Promise<string>;
+  council: (symbol: string, timeframe?: string) => Promise<string>;
+  watchlist: () => string;
+  addWatch: (symbol: string) => string;
+  removeWatch: (symbol: string) => string;
+  expectancy: () => string;
+  shadow: (n?: number) => string;
+  backtest: (symbol: string, timeframe?: string, strategy?: string) => Promise<string>;
+  settings: () => string;
+  validateSetting: (key: string, value: string) => TelegramSettingValidation;
+  applySetting: (key: string, value: unknown) => string;
+  strategy: () => string;
+  setStrategy: (id: string) => string;
+  addAlert: (symbol: string, direction: 'above' | 'below', price: number, chatId: string) => string;
+  listAlerts: (chatId: string) => string;
+  deleteAlert: (id: string, chatId: string) => string;
+}
+
+export interface TelegramReply {
+  text: string;
+  replyMarkup?: unknown;
+}
+
 export interface TelegramCommandContext {
+  control?: TelegramControl;
   getState: () => {
     running: boolean;
     paused?: boolean;
     symbol: string;
     timeframe: string;
     strategyName: string;
+    strategyId?: string;
     cashBalance: number;
     initialBalance: number;
     equity: number;
@@ -39,6 +104,12 @@ export interface TelegramCommandContext {
     riskConfig?: RiskConfig;
     lastMarketRegime?: { summary: string; regime: string; tradeable: boolean } | null;
     lastSignal?: { type: string; reason: string; price: number } | null;
+    watchlist?: string[];
+    settings?: StrategySettings;
+    logs?: Array<{ timestamp: number; level: string; message: string }>;
+    pendingLimitOrders?: unknown[];
+    lastTickAt?: number | null;
+    priceBySymbol?: Record<string, number>;
   };
   startBot: () => Promise<unknown>;
   pauseBot: () => unknown;
@@ -128,13 +199,54 @@ export class TelegramNotifier {
   private processedUpdateIds = new Set<number>();
   private pollStatePath: string;
   private dedupStatePath: string;
+  private dataDir: string;
+  private confirmations = new ConfirmationStore();
+  private rateLimiter = new RateLimiter(20, 60_000);
+  private auditLog: AuditLog;
+  private backtestInFlight: Promise<void> | null = null;
+  private commandsRegistered = false;
 
   constructor(dataDir = path.join(process.cwd(), 'data')) {
+    this.dataDir = dataDir;
     this.configPath = path.join(dataDir, 'telegram_config.json');
     this.pollStatePath = path.join(dataDir, '.tg_poll_state.json');
     this.dedupStatePath = path.join(dataDir, '.tg_dedup.json');
+    this.auditLog = new AuditLog(path.join(dataDir, 'telegram_audit.jsonl'));
     this.config = this.loadConfig();
     this.loadPollState();
+  }
+
+  /** Authorized = configured chat, allowlisted chat, and (if user
+   * allowlist set) allowlisted sender. Unknown chats get nothing. */
+  isAuthorizedChat(chatId: string, userId?: string): boolean {
+    const chat = String(chatId || '').trim();
+    if (!chat) return false;
+    const allowedChats = new Set<string>([
+      ...(this.config.chatId && !isInvalidBotUsernameChatId(this.config.chatId) ? [String(this.config.chatId)] : []),
+      ...(this.config.allowedChatIds || []).map(String),
+      ...String(process.env.TELEGRAM_ALLOWED_CHAT_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
+    ]);
+    if (!allowedChats.has(chat)) return false;
+    const allowedUsers = new Set<string>([
+      ...(this.config.allowedUserIds || []).map(String),
+      ...String(process.env.TELEGRAM_ALLOWED_USER_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
+    ]);
+    if (allowedUsers.size > 0 && userId !== undefined && !allowedUsers.has(String(userId))) return false;
+    return true;
+  }
+
+  private pairingAllowed(): boolean {
+    return process.env.TELEGRAM_ALLOW_PAIRING === 'true';
+  }
+
+  private audit(chatId: string, userId: string | undefined, command: string, result: string, detail?: string): void {
+    try {
+      this.auditLog.record({ chatId, userId, command: sanitizeForLog(command), result, detail: detail ? sanitizeForLog(detail) : undefined });
+    } catch { /* audit must never break control */ }
+  }
+
+  async waitForBacktest(): Promise<void> {
+    if (this.backtestInFlight) await this.backtestInFlight.catch(() => undefined);
   }
 
   private loadPollState(): void {
@@ -296,16 +408,19 @@ export class TelegramNotifier {
       if (prev && now - prev < dedupMs) {
         return { ok: true, skipped: true };
       }
-      this.lastAlertByKey.set(dedupKey, now);
     }
-    return this.sendChunkedMessage(html, this.config.chatId);
+    const res = await this.sendChunkedMessage(html, this.config.chatId);
+    if (res.ok && dedupKey) {
+      this.lastAlertByKey.set(dedupKey, Date.now());
+    }
+    return res;
   }
 
   getLastSentAt(): number {
     return this.lastSentAt;
   }
 
-  async sendRawMessage(text: string, targetChatId?: string): Promise<{ ok: boolean; error?: string }> {
+  async sendRawMessage(text: string, targetChatId?: string, replyMarkup?: unknown): Promise<{ ok: boolean; error?: string }> {
     const chatId = targetChatId || this.config.chatId;
     if (!this.config.botToken || !chatId) {
       const error = 'Telegram Bot Token or Chat ID is not configured.';
@@ -318,7 +433,7 @@ export class TelegramNotifier {
       return { ok: false, error };
     }
 
-    const dedupKey = `${chatId}:${text.replace(/\s+/g, ' ').trim()}`;
+    const dedupKey = `${chatId}:${replyMarkup ? 'kb:' : ''}${text.replace(/\s+/g, ' ').trim()}`;
     const now = Date.now();
     const prevSent = this.recentMessageHashes.get(dedupKey);
     if (prevSent && now - prevSent < 45_000) {
@@ -334,11 +449,11 @@ export class TelegramNotifier {
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(10_000),
           body: JSON.stringify({
             chat_id: chatId,
             text: useHtml ? text : text.replace(/<[^>]+>/g, ''),
             ...(useHtml ? { parse_mode: 'HTML' } : {}),
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
             disable_web_page_preview: true
           })
         });
@@ -356,15 +471,16 @@ export class TelegramNotifier {
         this.lastError = error;
         return { ok: false, error };
       }
-      this.recentMessageHashes.set(dedupKey, now);
+      const sentNow = Date.now();
+      this.recentMessageHashes.set(dedupKey, sentNow);
       if (this.recentMessageHashes.size > 100) {
         for (const [k, ts] of this.recentMessageHashes.entries()) {
-          if (now - ts >= 45_000) this.recentMessageHashes.delete(k);
+          if (sentNow - ts >= 45_000) this.recentMessageHashes.delete(k);
         }
       }
-      this.recordCrossProcessSent(dedupKey, now, 30_000);
+      this.recordCrossProcessSent(dedupKey, sentNow, 30_000);
       this.lastError = null;
-      this.lastSentAt = Date.now();
+      this.lastSentAt = sentNow;
       return { ok: true };
     } catch (err: any) {
       const error = err?.message || 'Network error sending Telegram message';
@@ -383,7 +499,6 @@ export class TelegramNotifier {
       await fetch(`https://api.telegram.org/bot${this.config.botToken}/sendChatAction`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(5_000),
         body: JSON.stringify({ chat_id: chatId, action })
       });
     } catch {
@@ -391,15 +506,65 @@ export class TelegramNotifier {
     }
   }
 
-  private async sendChunkedMessage(html: string, chatId: string): Promise<{ ok: boolean; error?: string }> {
+  private async sendChunkedMessage(html: string, chatId: string, replyMarkup?: unknown): Promise<{ ok: boolean; error?: string }> {
     const chunks = splitTelegramHtmlChunks(html, 3900);
     if (chunks.length === 0) return { ok: true };
     let lastRes: { ok: boolean; error?: string } = { ok: true };
-    for (const chunk of chunks) {
-      lastRes = await this.sendRawMessage(chunk, chatId);
+    for (let i = 0; i < chunks.length; i++) {
+      lastRes = await this.sendRawMessage(chunks[i], chatId, i === chunks.length - 1 ? replyMarkup : undefined);
       if (!lastRes.ok) return lastRes;
     }
     return lastRes;
+  }
+
+  async registerBotCommands(): Promise<{ ok: boolean; error?: string }> {
+    if (!this.config.botToken) return { ok: false, error: 'Telegram Bot Token is not configured.' };
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${this.config.botToken}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ commands: BOT_COMMANDS })
+      });
+      const json = (await res.json()) as { ok?: boolean; description?: string };
+      if (!res.ok || !json.ok) return { ok: false, error: json.description || `Telegram HTTP ${res.status}` };
+      this.commandsRegistered = true;
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error registering commands' };
+    }
+  }
+
+  private async answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+    if (!this.config.botToken || !callbackQueryId) return;
+    try {
+      await fetch(`https://api.telegram.org/bot${this.config.botToken}/answerCallbackQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_query_id: callbackQueryId, ...(text ? { text: text.slice(0, 200) } : {}) })
+      });
+    } catch { /* non-critical */ }
+  }
+
+  private async editMessageText(chatId: string, messageId: number, html: string, replyMarkup?: unknown): Promise<boolean> {
+    if (!this.config.botToken || !chatId || !messageId) return false;
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${this.config.botToken}/editMessageText`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          message_id: messageId,
+          text: html.slice(0, 3900),
+          parse_mode: 'HTML',
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          disable_web_page_preview: true
+        })
+      });
+      const json = (await res.json()) as { ok?: boolean };
+      return Boolean(res.ok && json.ok);
+    } catch {
+      return false;
+    }
   }
 
   private async askViaChatAgent(question: string, chatId: string, ctx: TelegramCommandContext): Promise<string> {
@@ -420,170 +585,439 @@ export class TelegramNotifier {
     }
   }
 
+  private helpText(): string {
+    return [
+      `🤖 <b>AetherQuant — full mobile control</b> (paper mode)`,
+      ``,
+      `<b>Status</b> /menu /status /health /parity [SYM] /feed /logs [n] /rules /version`,
+      `<b>Control</b> /pause /resume /kill /resetbreakers /flatten /close SYM /closeall /pending /cancelpending [id|all]`,
+      `<b>Portfolio</b> /positions /pnl /trades [n] /balance /report [daily|weekly]`,
+      `<b>Market</b> /price SYM /scan /grade SYM [tf] /analysis SYM [tf] /council SYM /watchlist /addwatch SYM /removewatch SYM /premarket /predict`,
+      `<b>Quant</b> /expectancy /shadow [n] /backtest SYM [tf] [strategy]`,
+      `<b>Settings</b> /settings /set &lt;key&gt; &lt;value&gt; /strategy [set &lt;id&gt;]`,
+      `<b>Alerts</b> /alert SYM above|below PRICE /alerts /delalert ID`,
+      `<b>Chat</b> /ask &lt;question&gt; or type freely · /clear`,
+      ``,
+      `Destructive actions ask for button confirmation. Live trading can never be enabled from Telegram.`
+    ].join('\n');
+  }
+
+  private confirmReply(
+    chatId: string,
+    type: string,
+    label: string,
+    payload: Record<string, string> = {}
+  ): TelegramReply {
+    const token = this.confirmations.create(chatId, { type, label, payload });
+    return {
+      text: `⚠️ <b>Confirm:</b> ${escapeTelegramHtml(label)}\nTap Confirm within 2 minutes, or send <code>/confirm ${token}</code>. Cancel: <code>/cancel ${token}</code>`,
+      replyMarkup: confirmKeyboard(token)
+    };
+  }
+
+  private async executeConfirmed(
+    action: { type: string; label: string; payload?: Record<string, string> },
+    ctx: TelegramCommandContext,
+    chatId: string
+  ): Promise<string> {
+    const c = ctx.control;
+    const p = action.payload || {};
+    try {
+      switch (action.type) {
+        case 'kill':
+          if (c) { c.kill(); } else { ctx.pauseBot(); }
+          return `🛑 <b>Kill switch ACTIVE.</b> New entries blocked. Open positions are NOT flattened — they run to SL/TP under monitoring. Pending retest limits are frozen. Use /flatten to close positions, /resetbreakers to clear.`;
+        case 'resetbreakers':
+          if (!c) return `⚠️ Control surface not attached; reset breakers from the dashboard.`;
+          c.resetBreakers();
+          return `✅ <b>Circuit breakers cleared.</b> Entries re-enabled (daily trade count is not reset).`;
+        case 'flatten':
+        case 'closeall':
+          if (!c) return `⚠️ Control surface not attached; flatten from the dashboard.`;
+          return await c.flatten();
+        case 'close':
+          if (!c) return `⚠️ Control surface not attached; close from the dashboard.`;
+          return await c.closePosition(p.symbol || '');
+        case 'cancelpending':
+          if (!c) return `⚠️ Control surface not attached.`;
+          return c.cancelPending(p.id || 'all');
+        case 'set':
+          if (!c) return `⚠️ Control surface not attached; settings unchanged.`;
+          return c.applySetting(p.key || '', JSON.parse(p.valueJson || 'null'));
+        default:
+          return `⚠️ Unknown confirmed action.`;
+      }
+    } catch (err: any) {
+      return `⚠️ <b>Action failed:</b> <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>`;
+    }
+  }
+
   async handleCommandText(rawText: string, ctx: TelegramCommandContext, chatId = this.config.chatId): Promise<string> {
+    const reply = await this.handleCommandRich(rawText, ctx, chatId);
+    return reply.text;
+  }
+
+  /** Authorized-caller command handler. Auth/rate-limit/audit are enforced
+   * in handleIncomingRich / handleCallbackQuery (the polling entry points). */
+  async handleCommandRich(rawText: string, ctx: TelegramCommandContext, chatId = this.config.chatId): Promise<TelegramReply> {
     const trimmed = rawText.trim();
     const firstSpace = trimmed.search(/\s/);
     const cmdToken = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
     const argText = firstSpace === -1 ? '' : trimmed.slice(firstSpace).trim();
+    const args = argText ? argText.split(/\s+/) : [];
     const cmd = cmdToken.split('@')[0].toLowerCase();
     const s = ctx.getState();
+    const c = ctx.control;
+    const noControl = `⚠️ Control surface not attached in this context. Use the dashboard for this action.`;
+    const money = (v: number) => `${v >= 0 ? '+' : '-'}$${Math.abs(v).toFixed(2)}`;
 
     switch (cmd) {
       case '/start': {
         await ctx.startBot();
-        return [
-          `🚀 <b>AetherQuant Bot Started</b>`,
-          `Pair: <b>${escapeTelegramHtml(s.symbol)}</b> (${escapeTelegramHtml(s.timeframe)})`,
-          `Strategy: ${escapeTelegramHtml(s.strategyName)}`,
-          `Equity: <code>$${s.equity.toFixed(2)}</code>`,
-          `💬 <b>AI Chat Agent Connected!</b> Send any question directly (e.g. <i>"Analyze XAUUSD 15m"</i> or <i>"/ask scan setups"</i>).`,
-          `Commands: /status /balance /positions /pnl /trades /analysis /risk /ask /clear /pause /resume /report /help`
-        ].join('\n');
+        return {
+          text: [
+            `🚀 <b>AetherQuant Bot Started</b> (paper mode)`,
+            `Pair: <b>${escapeTelegramHtml(s.symbol)}</b> (${escapeTelegramHtml(s.timeframe)}) · ${escapeTelegramHtml(s.strategyName)}`,
+            `Equity: <code>$${s.equity.toFixed(2)}</code> · Positions: ${s.positions.length}`,
+            `Use the buttons or /help. Type any question to chat.`
+          ].join('\n'),
+          replyMarkup: mainMenuKeyboard()
+        };
       }
+      case '/menu':
+        return { text: `🎛️ <b>AetherQuant Menu</b> — paper mode, grade ${escapeTelegramHtml(String(s.settings?.gradeMode ?? 'a-and-aplus'))}`, replyMarkup: mainMenuKeyboard() };
+      case '/help':
+        return { text: this.helpText(), replyMarkup: mainMenuKeyboard() };
       case '/ask':
       case '/chat': {
-        if (!argText) {
-          return `💬 Ask anything after <code>${cmd}</code>, e.g.:\n<code>/ask Analyze XAUUSD 15m</code>\nor just type your message directly without a slash!`;
-        }
-        return this.askViaChatAgent(argText, chatId, ctx);
+        if (!argText) return { text: `💬 Ask anything after <code>${cmd}</code>, e.g. <code>/ask Analyze XAUUSD 15m</code>` };
+        return { text: await this.askViaChatAgent(argText, chatId, ctx) };
       }
       case '/clear':
-      case '/reset_chat': {
+      case '/reset_chat':
         ctx.clearChatHistory?.(chatId);
-        return `🧹 <b>Chat Agent memory cleared.</b> Start a fresh question anytime.`;
-      }
-      case '/help': {
-        return [
-          `🤖 <b>AetherQuant Telegram &amp; AI Chat Agent</b>`,
-          ``,
-          `💬 <b>Direct Chat:</b> Type any trading question (e.g. <i>"Analyze BTC 1h"</i>, <i>"Scan watchlist"</i>, <i>"Why did you close gold?"</i>) or use <code>/ask &lt;question&gt;</code>.`,
-          `🧹 <b>Reset Memory:</b> /clear`,
-          `📡 <b>Worker Controls:</b> /start /pause /resume /status`,
-          `💼 <b>Portfolio:</b> /balance /positions /pnl /trades /risk /report /analysis`
-        ].join('\n');
-      }
-      case '/pause': {
+        return { text: `🧹 <b>Chat Agent memory cleared.</b>` };
+      case '/pause':
         ctx.pauseBot();
-        return `⏸️ <b>Trading PAUSED.</b> Existing positions continue to be monitored for SL/TP.`;
-      }
-      case '/resume': {
+        return { text: `⏸️ <b>Trading PAUSED.</b> Existing positions continue to be monitored for SL/TP. /resume to restart entries.` };
+      case '/resume':
         ctx.resumeBot();
-        return `▶️ <b>Trading RESUMED.</b> Autonomous scanning active.`;
+        return { text: s.circuitBreakerTriggered
+          ? `▶️ Pause cleared, but <b>circuit breaker/kill switch is still active</b> — entries remain blocked until /resetbreakers.`
+          : `▶️ <b>Trading RESUMED.</b> Autonomous scanning active.` };
+      case '/kill':
+        return this.confirmReply(chatId, 'kill', 'Activate kill switch? Entries block; positions run to SL/TP (not flattened).');
+      case '/resetbreakers':
+      case '/resetbreaker':
+        return this.confirmReply(chatId, 'resetbreakers', 'Reset circuit breakers and re-enable entries?');
+      case '/flatten':
+        return this.confirmReply(chatId, 'flatten', `Flatten ALL ${s.positions.length} open position(s) at market (paper) and cancel pending limits?`);
+      case '/closeall':
+        return this.confirmReply(chatId, 'closeall', `Close ALL ${s.positions.length} open position(s) at market (paper)?`);
+      case '/close': {
+        if (!args[0]) return { text: `Usage: <code>/close SYMBOL</code> e.g. <code>/close BTC/USDT</code>` };
+        return this.confirmReply(chatId, 'close', `Close ${args[0].toUpperCase()} position at market (paper)?`, { symbol: args[0] });
+      }
+      case '/pending':
+        return { text: c ? c.pending() : `⏳ Pending retest limits: ${(s.pendingLimitOrders || []).length}` };
+      case '/cancelpending':
+        return this.confirmReply(chatId, 'cancelpending', `Cancel pending retest limit order(s): ${args[0] || 'all'}?`, { id: args[0] || 'all' });
+      case '/confirm': {
+        const action = this.confirmations.consume(args[0] || '', chatId);
+        if (!action) return { text: `⛔ Confirmation invalid, expired, already used, or for another chat. Nothing was executed.` };
+        return { text: await this.executeConfirmed(action, ctx, chatId) };
+      }
+      case '/cancel': {
+        const action = this.confirmations.consume(args[0] || '', chatId);
+        return { text: action ? `↩️ Cancelled: ${escapeTelegramHtml(action.label)}` : `⛔ Nothing to cancel (invalid/expired token).` };
       }
       case '/status': {
-        const statusStr = s.circuitBreakerTriggered
-          ? '🛑 CIRCUIT BREAKER LOCKED'
-          : s.paused
-            ? '⏸️ PAUSED'
-            : s.running
-              ? '🟢 ACTIVE'
-              : '⚪ STOPPED';
-        return [
-          `📡 <b>Bot Status:</b> ${statusStr}`,
-          `<b>Active Chart:</b> ${escapeTelegramHtml(s.symbol)} (${escapeTelegramHtml(s.timeframe)}) @ $${s.lastPrice.toFixed(2)}`,
-          `<b>Strategy:</b> ${escapeTelegramHtml(s.strategyName)}`,
+        const statusStr = s.circuitBreakerTriggered ? '🛑 CIRCUIT BREAKER / KILL LOCKED'
+          : s.paused ? '⏸️ PAUSED' : s.running ? '🟢 RUNNING' : '⚪ STOPPED';
+        const r = s.riskState;
+        return { text: [
+          `📡 <b>Status:</b> ${statusStr} · Mode: <b>PAPER</b>`,
+          `<b>Chart:</b> ${escapeTelegramHtml(s.symbol)} (${escapeTelegramHtml(s.timeframe)}) @ $${Number(s.lastPrice || 0).toFixed(2)}`,
+          `<b>Strategy:</b> ${escapeTelegramHtml(s.strategyName)} · Grade mode: <b>${escapeTelegramHtml(String(s.settings?.gradeMode ?? 'a-and-aplus'))}</b>`,
+          `<b>Equity:</b> <code>$${s.equity.toFixed(2)}</code> · Positions: ${s.positions.length} · Pending: ${(s.pendingLimitOrders || []).length}`,
+          r ? `<b>Daily PnL:</b> ${money(r.dailyPnl)} (${r.dailyPnlPercent.toFixed(2)}%) · Trades today: ${r.dailyTradesCount}` : '',
           `<b>Regime:</b> ${escapeTelegramHtml(s.lastMarketRegime?.summary || 'Scanning...')}`,
-          `<b>Open Positions:</b> ${s.positions.length}`,
-          `<b>Last Signal:</b> ${s.lastSignal ? `${escapeTelegramHtml(s.lastSignal.type)} — ${escapeTelegramHtml(s.lastSignal.reason)}` : 'None'}`
-        ].join('\n');
+          `<b>Last signal:</b> ${s.lastSignal ? `${escapeTelegramHtml(s.lastSignal.type)} — ${escapeTelegramHtml(s.lastSignal.reason)}` : 'None'}`
+        ].filter(Boolean).join('\n'), replyMarkup: mainMenuKeyboard() };
       }
+      case '/health':
+        return { text: c ? await c.health() : noControl };
+      case '/parity':
+        return { text: c ? await c.parity(args[0]) : noControl };
+      case '/feed':
+        return { text: c ? await c.feed() : noControl };
+      case '/logs': {
+        const n = Math.min(50, Math.max(1, parseInt(args[0] || '15', 10) || 15));
+        if (c) return { text: c.logs(n) };
+        const lines = (s.logs || []).slice(0, n).map(l =>
+          `<code>${new Date(l.timestamp).toISOString().slice(11, 19)}</code> ${escapeTelegramHtml(l.level)} ${escapeTelegramHtml(sanitizeForLog(l.message))}`);
+        return { text: lines.length ? [`🧾 <b>Logs</b>`, ...lines].join('\n') : `🧾 No logs yet.` };
+      }
+      case '/rules':
+        return { text: c ? c.rules() : `📏 A+/A only (B/C shadow) · risk ≤0.5% default · min 1:2 R:R · never average a loser · never widen SL · max 3 graded trades/day · paper first (Phase 12). Full text: TRADING_RULES.md` };
+      case '/version':
+        return { text: c ? c.version() : `AetherQuant (paper) — version unavailable in this context.` };
       case '/balance': {
         const r = s.riskState;
-        return [
-          `💼 <b>Account Balance & Equity</b>`,
-          `<b>Equity:</b> <code>$${s.equity.toFixed(2)}</code>`,
-          `<b>Available Cash:</b> <code>$${s.cashBalance.toFixed(2)}</code>`,
-          `<b>Initial Capital:</b> <code>$${s.initialBalance.toFixed(2)}</code>`,
-          r ? `<b>Daily P&L:</b> ${r.dailyPnl >= 0 ? '+' : ''}$${r.dailyPnl.toFixed(2)} (${r.dailyPnlPercent.toFixed(2)}%)` : ''
-        ].filter(Boolean).join('\n');
+        return { text: [
+          `💼 <b>Balance &amp; Equity</b> (paper)`,
+          `<b>Equity:</b> <code>$${s.equity.toFixed(2)}</code> · <b>Cash:</b> <code>$${s.cashBalance.toFixed(2)}</code> · <b>Initial:</b> <code>$${s.initialBalance.toFixed(2)}</code>`,
+          r ? `<b>Daily P&amp;L:</b> ${money(r.dailyPnl)} (${r.dailyPnlPercent.toFixed(2)}%)` : ''
+        ].filter(Boolean).join('\n') };
       }
       case '/positions': {
-        if (s.positions.length === 0) {
-          return `📭 <b>No active positions.</b>`;
-        }
+        if (s.positions.length === 0) return { text: `📭 <b>No active positions.</b>` };
         const lines = s.positions.map(p => {
           const side = p.side || 'LONG';
-          return `• <b>${side} ${p.symbol}</b> | Qty: ${p.amount.toFixed(4)} | Entry: <code>$${p.entryPrice.toFixed(2)}</code> | SL: <code>$${p.stopLoss?.toFixed(2) ?? 'N/A'}</code> | TP: <code>$${p.takeProfit?.toFixed(2) ?? 'N/A'}</code>`;
+          const mark = s.priceBySymbol?.[p.symbol] ?? (p.symbol === s.symbol ? s.lastPrice : undefined);
+          const riskDist = p.initialRisk && p.initialRisk > 0 ? p.initialRisk
+            : p.stopLoss ? Math.abs(p.entryPrice - p.stopLoss) : 0;
+          const rNow = mark !== undefined && riskDist > 0
+            ? ((side === 'LONG' ? mark - p.entryPrice : p.entryPrice - mark) / riskDist) : null;
+          return [
+            `• <b>${side} ${escapeTelegramHtml(p.symbol)}</b>${p.grade ? ` [${p.grade}]` : ''} qty ${p.amount.toFixed(4)}`,
+            `  entry <code>${p.entryPrice.toFixed(4)}</code>${mark !== undefined ? ` mark <code>${mark.toFixed(4)}</code>` : ''} SL <code>${p.stopLoss?.toFixed(4) ?? 'N/A'}</code> TP <code>${p.takeProfit?.toFixed(4) ?? 'N/A'}</code>`,
+            `  ${rNow !== null ? `R now <b>${rNow >= 0 ? '+' : ''}${rNow.toFixed(2)}R</b> · ` : ''}MFE ${p.mfeR !== undefined ? p.mfeR.toFixed(2) + 'R' : '—'} MAE ${p.maeR !== undefined ? p.maeR.toFixed(2) + 'R' : '—'}`
+          ].join('\n');
         });
-        return [`📌 <b>Active Positions (${s.positions.length})</b>`, ...lines].join('\n');
+        return { text: [`📌 <b>Active Positions (${s.positions.length})</b>`, ...lines, `Close: <code>/close SYMBOL</code>`].join('\n') };
       }
       case '/pnl': {
-        const totalNet = s.realizedPnl + s.unrealizedPnl;
-        return [
-          `📊 <b>Profit & Loss Summary</b>`,
-          `<b>Realized PnL:</b> ${s.realizedPnl >= 0 ? '+' : ''}$${s.realizedPnl.toFixed(2)}`,
-          `<b>Unrealized PnL:</b> ${s.unrealizedPnl >= 0 ? '+' : ''}$${s.unrealizedPnl.toFixed(2)}`,
-          `<b>Total Net PnL:</b> <b>${totalNet >= 0 ? '+' : ''}$${totalNet.toFixed(2)}</b>`,
-          `<b>Win Rate:</b> ${s.winRate.toFixed(1)}% (${s.trades.length} trades)`
-        ].join('\n');
+        const now = Date.now();
+        const sum = (from: number) => {
+          const ts = s.trades.filter(t => t.exitTime >= from);
+          return { pnl: ts.reduce((a, t) => a + t.pnl, 0), fees: ts.reduce((a, t) => a + (t.feesPaid || 0), 0), n: ts.length };
+        };
+        const day = sum(now - 24 * 3600_000);
+        const week = sum(now - 7 * 24 * 3600_000);
+        const totalFees = s.trades.reduce((a, t) => a + (t.feesPaid || 0), 0);
+        return { text: [
+          `📊 <b>PnL</b> (paper)`,
+          `<b>24h:</b> ${money(day.pnl)} (${day.n} trades, fees $${day.fees.toFixed(2)})`,
+          `<b>7d:</b> ${money(week.pnl)} (${week.n} trades, fees $${week.fees.toFixed(2)})`,
+          `<b>Realized total:</b> ${money(s.realizedPnl)} · <b>Unrealized:</b> ${money(s.unrealizedPnl)} · <b>Fees total:</b> $${totalFees.toFixed(2)}`,
+          `<b>Win rate:</b> ${s.winRate.toFixed(1)}% (${s.trades.length} trades)`
+        ].join('\n') };
       }
       case '/trades': {
-        if (s.trades.length === 0) {
-          return `📜 <b>No closed trades yet.</b>`;
-        }
-        const recent = s.trades.slice(0, 6).map(t =>
-          `• ${escapeTelegramHtml(t.type)} <b>${escapeTelegramHtml(t.symbol || s.symbol)}</b>: ${t.pnl >= 0 ? '✅ +' : '❌ '}$${t.pnl.toFixed(2)} (${t.pnlPercent.toFixed(2)}%) · <i>${escapeTelegramHtml(t.exitReason)}</i>`
-        );
-        return [`📜 <b>Recent Trades</b>`, ...recent].join('\n');
+        const n = Math.min(20, Math.max(1, parseInt(args[0] || '6', 10) || 6));
+        if (s.trades.length === 0) return { text: `📜 <b>No closed trades yet.</b>` };
+        const recent = s.trades.slice(0, n).map(t =>
+          `• ${escapeTelegramHtml(t.type)} <b>${escapeTelegramHtml(t.symbol || s.symbol)}</b>${t.grade ? ` [${t.grade}]` : ''}: ${t.pnl >= 0 ? '✅ +' : '❌ '}$${t.pnl.toFixed(2)} (${t.pnlPercent.toFixed(2)}%${t.rMultiple !== undefined ? `, ${t.rMultiple.toFixed(2)}R` : ''}) · <i>${escapeTelegramHtml(t.exitReason)}</i>`);
+        return { text: [`📜 <b>Recent Trades</b>`, ...recent].join('\n') };
       }
-      case '/analysis': {
-        if (ctx.getAnalystSummary) {
-          return await ctx.getAnalystSummary();
-        }
-        return [
-          `🧠 <b>Market Analysis (${escapeTelegramHtml(s.symbol)})</b>`,
-          `<b>Regime:</b> ${escapeTelegramHtml(s.lastMarketRegime?.summary || 'Unknown')}`,
-          `<b>Signal:</b> ${s.lastSignal ? `${escapeTelegramHtml(s.lastSignal.type)} — ${escapeTelegramHtml(s.lastSignal.reason)}` : 'HOLD'}`
-        ].join('\n');
+      case '/report': {
+        const period = (args[0] || '').toLowerCase();
+        const from = period === 'daily' ? Date.now() - 24 * 3600_000
+          : period === 'weekly' ? Date.now() - 7 * 24 * 3600_000 : 0;
+        const trades = from ? s.trades.filter(t => t.exitTime >= from) : s.trades;
+        const rep = PerformanceAnalyticsEngine.analyze(trades, s.initialBalance);
+        return { text: `${period ? `🗓️ <b>${escapeTelegramHtml(period)}</b>\n` : ''}${this.formatPerformanceReport(rep)}` };
       }
       case '/risk': {
         const cfg = s.riskConfig;
         const st = s.riskState;
-        return [
-          `🛡️ <b>Risk Parameters & Guard State</b>`,
+        return { text: [
+          `🛡️ <b>Risk Parameters &amp; Guard State</b>`,
           cfg ? `• Risk/Trade: <b>${cfg.riskPerTradePercent}%</b> | Min R:R: <b>1:${cfg.minRiskRewardRatio}</b>` : '',
           cfg ? `• Max Daily Loss: <b>${cfg.maxDailyLossPercent}%</b> | Max Daily Trades: <b>${cfg.maxDailyTrades}</b>` : '',
           cfg ? `• Max Consec. Losses: <b>${cfg.maxConsecutiveLosses}</b> | Cooldown: <b>${cfg.lossCooldownMinutes}m</b>` : '',
           st ? `• Today Trades: ${st.dailyTradesCount} | Consec Losses: ${st.consecutiveLosses} | Heat: ${st.portfolioHeatPercent}%` : '',
           st ? `• Kill Switch: ${st.emergencyShutdown ? '🚨 ACTIVE' : '✅ CLEAR'}` : ''
-        ].filter(Boolean).join('\n');
+        ].filter(Boolean).join('\n') };
       }
-      case '/report': {
-        const rep = PerformanceAnalyticsEngine.analyze(s.trades, s.initialBalance);
-        return this.formatPerformanceReport(rep);
+      case '/price':
+        if (!args[0]) return { text: `Usage: <code>/price SYMBOL</code> e.g. <code>/price BTC</code> <code>/price XAU/USD</code> <code>/price NIFTY50</code>` };
+        return { text: c ? await c.price(args[0]) : noControl };
+      case '/scan':
+        return { text: c ? await c.scan() : noControl };
+      case '/grade':
+        if (!args[0]) return { text: `Usage: <code>/grade SYMBOL [tf]</code> e.g. <code>/grade BTC/USDT 1h</code>` };
+        return { text: c ? await c.grade(args[0], args[1]) : noControl };
+      case '/analysis': {
+        if (args[0] && c) return { text: await c.analysis(args[0], args[1]) };
+        if (ctx.getAnalystSummary) return { text: await ctx.getAnalystSummary() };
+        return { text: `🧠 <b>Market Analysis (${escapeTelegramHtml(s.symbol)})</b>\n<b>Regime:</b> ${escapeTelegramHtml(s.lastMarketRegime?.summary || 'Unknown')}` };
       }
-      case '/predict': {
-        if (ctx.getPredictionsSummary) {
-          return await ctx.getPredictionsSummary(argText || undefined);
+      case '/council':
+        return { text: c ? await c.council(args[0] || s.symbol, args[1]) : noControl };
+      case '/watchlist':
+        return { text: c ? c.watchlist() : `👀 Watchlist: ${(s.watchlist || []).map(x => escapeTelegramHtml(x)).join(', ') || 'empty'}` };
+      case '/addwatch':
+        if (!args[0]) return { text: `Usage: <code>/addwatch SYMBOL</code>` };
+        return { text: c ? c.addWatch(args[0]) : noControl };
+      case '/removewatch':
+        if (!args[0]) return { text: `Usage: <code>/removewatch SYMBOL</code>` };
+        return { text: c ? c.removeWatch(args[0]) : noControl };
+      case '/predict':
+        return { text: ctx.getPredictionsSummary
+          ? await ctx.getPredictionsSummary(argText || undefined)
+          : '🔮 Prediction engine is not attached. (Heuristic model output, not a guarantee.)' };
+      case '/premarket':
+        return { text: ctx.getPreMarketSummary ? await ctx.getPreMarketSummary() : '🔔 Pre-market scheduler is not attached.' };
+      case '/expectancy':
+        return { text: c ? c.expectancy() : noControl };
+      case '/shadow': {
+        const n = Math.min(30, Math.max(1, parseInt(args[0] || '10', 10) || 10));
+        return { text: c ? c.shadow(n) : noControl };
+      }
+      case '/backtest': {
+        if (!c) return { text: noControl };
+        if (this.backtestInFlight) return { text: `⏳ A backtest is already running (concurrency = 1). Wait for its result.` };
+        const symbol = args[0] || s.symbol;
+        const tf = args[1] || '1h';
+        const strategy = args[2];
+        this.backtestInFlight = (async () => {
+          try {
+            const result = await c.backtest(symbol, tf, strategy);
+            await this.sendChunkedMessage(result, chatId);
+            this.audit(chatId, undefined, '/backtest', 'completed', `${symbol} ${tf}`);
+          } catch (err: any) {
+            await this.sendChunkedMessage(`⚠️ Backtest failed: <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>`, chatId).catch(() => undefined);
+          } finally {
+            this.backtestInFlight = null;
+          }
+        })();
+        return { text: `⏳ <b>Backtest started:</b> ${escapeTelegramHtml(symbol)} ${escapeTelegramHtml(tf)}${strategy ? ` · ${escapeTelegramHtml(strategy)}` : ''} (max 500 bars, paper simulation). Result will arrive here; bot stays responsive.` };
+      }
+      case '/settings':
+        return { text: c ? c.settings() : `⚙️ Settings: <code>${escapeTelegramHtml(JSON.stringify(s.settings || {}))}</code>` };
+      case '/set': {
+        if (args.length < 2) return { text: `Usage: <code>/set &lt;key&gt; &lt;value&gt;</code> e.g. <code>/set gradeMode aplus-only</code> <code>/set riskPercent 0.5</code>\nSee /settings for whitelist + clamps.` };
+        const validation: TelegramSettingValidation = c
+          ? c.validateSetting(args[0], args[1])
+          : validateSetting(args[0], args[1], (s.settings || {}) as Record<string, unknown>);
+        if (!validation.ok || !validation.key) {
+          return { text: `⛔ ${escapeTelegramHtml(validation.error || 'Invalid setting.')}` };
         }
-        return '🔮 Multi-agent prediction engine is not attached.';
-      }
-      case '/premarket': {
-        if (ctx.getPreMarketSummary) {
-          return await ctx.getPreMarketSummary();
+        if (!c) return { text: noControl };
+        const label = `${validation.label || validation.key}: ${String(validation.oldValue)} → ${String(validation.value)}`;
+        if (validation.riskRaising) {
+          return this.confirmReply(chatId, 'set', `Risk-raising setting change — ${label}?`, {
+            key: validation.key,
+            valueJson: JSON.stringify(validation.value)
+          });
         }
-        return '🔔 Pre-market scheduler is not attached.';
+        return { text: c.applySetting(validation.key, validation.value) };
       }
+      case '/strategy': {
+        if (!c) return { text: noControl };
+        if ((args[0] || '').toLowerCase() === 'set') {
+          if (!args[1]) return { text: `Usage: <code>/strategy set &lt;id&gt;</code> — see /strategy for ids.` };
+          return { text: c.setStrategy(args[1]) };
+        }
+        return { text: c.strategy() };
+      }
+      case '/alert': {
+        const parsed = parseAlertArgs(args);
+        if ('error' in parsed) return { text: `⛔ ${escapeTelegramHtml(parsed.error)}\nUsage: <code>/alert BTC above 100000</code>` };
+        return { text: c ? c.addAlert(parsed.symbol, parsed.direction, parsed.price, chatId) : noControl };
+      }
+      case '/alerts':
+        return { text: c ? c.listAlerts(chatId) : noControl };
+      case '/delalert':
+        if (!args[0]) return { text: `Usage: <code>/delalert ID</code> — see /alerts.` };
+        return { text: c ? c.deleteAlert(args[0], chatId) : noControl };
       default:
-        return `ℹ️ Send any message to talk to the AI Chat Agent, or use:\n/start /status /balance /positions /pnl /trades /analysis /risk /predict /premarket /ask /clear /pause /resume /report /help`;
+        return {
+          text: `ℹ️ Unknown command <code>${escapeTelegramHtml(cmd)}</code>. Pick from the menu or /help — or type a question for the AI chat.`,
+          replyMarkup: mainMenuKeyboard()
+        };
     }
   }
 
-  async handleIncomingText(rawText: string, chatId: string, ctx: TelegramCommandContext): Promise<string> {
+  async handleIncomingText(rawText: string, chatId: string, ctx: TelegramCommandContext, userId?: string): Promise<string> {
+    const reply = await this.handleIncomingRich(rawText, chatId, ctx, userId);
+    return reply.text;
+  }
+
+  /** Polling entry point: allowlist + rate limit + audit enforced here. */
+  async handleIncomingRich(rawText: string, chatId: string, ctx: TelegramCommandContext, userId?: string): Promise<TelegramReply> {
     const trimmed = String(rawText || '').trim();
-    if (!trimmed) return '';
-    if (trimmed.startsWith('/')) {
-      const cmd = trimmed.split(/\s+/)[0].split('@')[0].toLowerCase();
-      if (cmd === '/ask' || cmd === '/chat' || cmd === '/analysis') {
+    if (!trimmed) return { text: '' };
+    const cmdLabel = trimmed.startsWith('/') ? trimmed.split(/\s+/)[0].split('@')[0].toLowerCase() : '(chat)';
+    if (!this.isAuthorizedChat(chatId, userId)) {
+      this.audit(chatId, userId, cmdLabel, 'denied-unauthorized');
+      return { text: `⛔ <b>Not authorized.</b> This bot only accepts commands from its paired chat. Set TELEGRAM_CHAT_ID (and optionally TELEGRAM_ALLOWED_CHAT_IDS / TELEGRAM_ALLOWED_USER_IDS) on the server, or enable TELEGRAM_ALLOW_PAIRING=true once to pair.` };
+    }
+    const rate = this.rateLimiter.check(chatId);
+    if (!rate.allowed) {
+      this.audit(chatId, userId, cmdLabel, 'rate-limited');
+      return { text: `⏳ Rate limited — try again in ${Math.ceil(rate.retryAfterMs / 1000)}s.` };
+    }
+    try {
+      let reply: TelegramReply;
+      if (trimmed.startsWith('/')) {
+        const cmd = trimmed.split(/\s+/)[0].split('@')[0].toLowerCase();
+        if (['/ask', '/chat', '/analysis', '/scan', '/grade', '/council', '/price', '/parity'].includes(cmd)) {
+          await this.sendChatAction(chatId, 'typing');
+        }
+        reply = await this.handleCommandRich(trimmed, ctx, chatId);
+      } else if (ctx.askChatAgent) {
         await this.sendChatAction(chatId, 'typing');
+        reply = { text: await this.askViaChatAgent(trimmed, chatId, ctx) };
+      } else {
+        reply = { text: this.helpText(), replyMarkup: mainMenuKeyboard() };
       }
-      return this.handleCommandText(trimmed, ctx, chatId);
+      this.audit(chatId, userId, cmdLabel, 'ok', trimmed.startsWith('/') ? trimmed.slice(0, 200) : '(free-text chat)');
+      return reply;
+    } catch (err: any) {
+      this.audit(chatId, userId, cmdLabel, 'error', err?.message || 'error');
+      return { text: `⚠️ <b>Command failed:</b> <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>` };
     }
-    if (ctx.askChatAgent) {
-      await this.sendChatAction(chatId, 'typing');
-      return this.askViaChatAgent(trimmed, chatId, ctx);
+  }
+
+  /** Inline-button callback routing: same handlers, same auth/rate/audit. */
+  async handleCallbackQuery(
+    data: string,
+    chatId: string,
+    ctx: TelegramCommandContext,
+    userId?: string
+  ): Promise<TelegramReply & { answerText?: string }> {
+    const payload = String(data || '');
+    if (!this.isAuthorizedChat(chatId, userId)) {
+      this.audit(chatId, userId, '(callback)', 'denied-unauthorized', payload.slice(0, 80));
+      return { text: '', answerText: 'Not authorized' };
     }
-    return `ℹ️ Available commands:\n/start /status /balance /positions /pnl /trades /analysis /risk /pause /resume /report`;
+    const rate = this.rateLimiter.check(chatId);
+    if (!rate.allowed) return { text: '', answerText: `Rate limited, retry in ${Math.ceil(rate.retryAfterMs / 1000)}s` };
+    try {
+      if (payload.startsWith('cmd:')) {
+        const command = payload.slice(4);
+        const reply = await this.handleCommandRich(command, ctx, chatId);
+        this.audit(chatId, userId, command, 'ok-callback');
+        return { ...reply, answerText: command };
+      }
+      if (payload.startsWith('confirm:')) {
+        const token = payload.slice('confirm:'.length);
+        const action = this.confirmations.consume(token, chatId);
+        if (!action) {
+          this.audit(chatId, userId, '(confirm)', 'invalid-token');
+          return { text: `⛔ Confirmation invalid, expired, already used, or for another chat. Nothing was executed.`, answerText: 'Invalid confirmation' };
+        }
+        const text = await this.executeConfirmed(action, ctx, chatId);
+        this.audit(chatId, userId, `(confirm:${action.type})`, 'executed', action.label);
+        return { text, answerText: 'Confirmed' };
+      }
+      if (payload.startsWith('cancel:')) {
+        const token = payload.slice('cancel:'.length);
+        const action = this.confirmations.consume(token, chatId);
+        this.audit(chatId, userId, '(cancel)', action ? 'cancelled' : 'invalid-token');
+        return {
+          text: action ? `↩️ Cancelled: ${escapeTelegramHtml(action.label)}` : `⛔ Nothing to cancel (invalid/expired token).`,
+          answerText: 'Cancelled'
+        };
+      }
+      return { text: '', answerText: 'Unknown button' };
+    } catch (err: any) {
+      this.audit(chatId, userId, '(callback)', 'error', err?.message || 'error');
+      return { text: `⚠️ <b>Action failed:</b> <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>`, answerText: 'Failed' };
+    }
   }
 
   formatPerformanceReport(rep: PerformanceReport): string {
@@ -608,43 +1042,20 @@ export class TelegramNotifier {
     await this.sendRawMessage([header, dailyLine, '', this.formatPerformanceReport(rep)].filter(Boolean).join('\n'));
   }
 
-  private isPythonControlCenterActive(): boolean {
-    if (String(process.env.TELEGRAM_CONTROL_CENTER || '').toLowerCase() === 'python') {
-      return true;
-    }
-    try {
-      const hbPath = path.join(path.dirname(this.configPath), '.tg_ctrl.heartbeat');
-      if (fs.existsSync(hbPath)) {
-        const stat = fs.statSync(hbPath);
-        if (Date.now() - stat.mtimeMs < 30_000) {
-          return true;
-        }
-      }
-    } catch {
-      // Ignore heartbeat read errors
-    }
-    return false;
-  }
-
   startCommandPolling(ctx: TelegramCommandContext, intervalMs = 4000): void {
     this.pollContext = ctx;
-    if (this.isPythonControlCenterActive()) {
-      this.stopCommandPolling();
-      return;
-    }
     if (this.pollTimer || this.config.pollingEnabled === false) return;
     if (!this.config.botToken) return;
+    if (!this.commandsRegistered) {
+      void this.registerBotCommands().catch(() => undefined);
+    }
 
     this.pollTimer = setInterval(async () => {
-      if (this.isPythonControlCenterActive()) {
-        this.stopCommandPolling();
-        return;
-      }
       if (this.isPolling || !this.config.botToken) return;
       this.isPolling = true;
       try {
-        const url = `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=1&allowed_updates=["message"]`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+        const url = `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=1&allowed_updates=["message","callback_query"]`;
+        const res = await fetch(url);
         const data = (await res.json()) as { ok?: boolean; result?: any[]; description?: string };
         if (!res.ok || !data.ok || !Array.isArray(data.result)) {
           if (res.status === 409) {
@@ -669,42 +1080,53 @@ export class TelegramNotifier {
             this.lastUpdateId = Math.max(this.lastUpdateId, updId);
             this.savePollState();
           }
+          // Inline-button callbacks
+          if (upd.callback_query) {
+            const cq = upd.callback_query;
+            const cqChatId = cq.message?.chat?.id ? String(cq.message.chat.id) : '';
+            const cqUserId = cq.from?.id ? String(cq.from.id) : undefined;
+            if (!cqChatId || cq.from?.is_bot) continue;
+            const reply = await this.handleCallbackQuery(String(cq.data || ''), cqChatId, ctx, cqUserId);
+            await this.answerCallbackQuery(String(cq.id || ''), reply.answerText);
+            if (reply.text) {
+              const messageId = Number(cq.message?.message_id || 0);
+              const edited = messageId > 0 && reply.text.length <= 3900
+                ? await this.editMessageText(cqChatId, messageId, reply.text, reply.replyMarkup)
+                : false;
+              if (!edited) await this.sendChunkedMessage(reply.text, cqChatId, reply.replyMarkup);
+            }
+            continue;
+          }
+
           const msg = upd.message || upd.edited_message;
           const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
+          const userId = msg?.from?.id ? String(msg.from.id) : undefined;
           const text = typeof msg?.text === 'string' ? msg.text : '';
           const isFromBot = Boolean(msg?.from?.is_bot);
           if (!chatId || isFromBot) continue;
 
-          // Auto-pair the first real user chat when chatId is missing or mistakenly set to @...bot
-          if (this.isChatIdPendingPairing()) {
+          // Pairing the first chat is opt-in only (TELEGRAM_ALLOW_PAIRING=true);
+          // otherwise an unpaired bot accepts no commands from anyone.
+          if (this.isChatIdPendingPairing() && this.pairingAllowed()) {
             this.config.chatId = chatId;
             this.config.enabled = true;
             this.lastError = null;
             this.saveConfig();
-
-            const welcomeHeader = `✅ <b>AetherQuant Telegram Linked!</b>\nYour Chat ID (<code>${chatId}</code>) is saved and alerts + AI Chat Agent are active.`;
-            if (text.startsWith('/')) {
-              const reply = await this.handleIncomingText(text, chatId, ctx);
-              await this.sendChunkedMessage(`${welcomeHeader}\n\n${reply}`, chatId);
-            } else if (text.trim()) {
-              const reply = await this.handleIncomingText(text, chatId, ctx);
-              await this.sendChunkedMessage(`${welcomeHeader}\n\n${reply}`, chatId);
+            this.audit(chatId, userId, '(pairing)', 'paired');
+            const welcomeHeader = `✅ <b>AetherQuant Telegram Linked!</b>\nYour Chat ID (<code>${chatId}</code>) is saved. Turn TELEGRAM_ALLOW_PAIRING off now.`;
+            if (text.trim()) {
+              const reply = await this.handleIncomingRich(text, chatId, ctx, userId);
+              await this.sendChunkedMessage(`${welcomeHeader}\n\n${reply.text}`, chatId, reply.replyMarkup);
             } else {
-              await this.sendRawMessage(
-                `${welcomeHeader}\n\n💬 Ask me anything about the markets directly, or use /help.`,
-                chatId
-              );
+              await this.sendRawMessage(`${welcomeHeader}\n\nUse /menu or /help.`, chatId, mainMenuKeyboard());
             }
             continue;
           }
 
           if (!text.trim()) continue;
-          // Only respond to authorized configured chatId
-          if (chatId !== this.config.chatId) continue;
-
-          const reply = await this.handleIncomingText(text, chatId, ctx);
-          if (reply) {
-            await this.sendChunkedMessage(reply, chatId);
+          const reply = await this.handleIncomingRich(text, chatId, ctx, userId);
+          if (reply.text) {
+            await this.sendChunkedMessage(reply.text, chatId, reply.replyMarkup);
           }
         }
       } catch {
@@ -722,9 +1144,7 @@ export class TelegramNotifier {
     }
 
     try {
-      const meRes = await fetch(`https://api.telegram.org/bot${this.config.botToken}/getMe`, {
-        signal: AbortSignal.timeout(10_000)
-      });
+      const meRes = await fetch(`https://api.telegram.org/bot${this.config.botToken}/getMe`);
       const meJson = (await meRes.json()) as { ok?: boolean; result?: { username?: string }; description?: string };
       if (!meRes.ok || !meJson.ok) {
         const err = meJson.description || `Invalid bot token (HTTP ${meRes.status})`;
@@ -734,8 +1154,7 @@ export class TelegramNotifier {
 
       const botUsername = meJson.result?.username || '';
       const updRes = await fetch(
-        `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&limit=20&timeout=0&allowed_updates=["message"]`,
-        { signal: AbortSignal.timeout(10_000) }
+        `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&limit=20&timeout=0&allowed_updates=["message"]`
       );
       const updJson = (await updRes.json()) as { ok?: boolean; result?: any[]; description?: string };
       if (!updRes.ok || !updJson.ok) {
@@ -1081,7 +1500,9 @@ export class TelegramNotifier {
 
   async sendTestMessage(): Promise<{ ok: boolean; error?: string }> {
     return this.sendRawMessage(
-      `✅ <b>AetherQuant Telegram &amp; Chat Agent Connected!</b>\n\n💬 Send any trading question directly (e.g. <i>"Analyze XAUUSD 15m"</i> or <i>"Scan watchlist"</i>), or use commands:\n/status /balance /positions /pnl /trades /analysis /risk /ask /clear /pause /resume /report /help`
+      `✅ <b>AetherQuant Telegram Connected!</b> Full mobile control (paper mode).\n\nTap /menu for buttons, /help for all commands, or type a question for the AI chat.`,
+      undefined,
+      mainMenuKeyboard()
     );
   }
 }

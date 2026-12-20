@@ -157,18 +157,20 @@ export class RiskManager {
     savedState?: Partial<RiskStateSnapshot>,
     now = Date.now()
   ) {
-    this.config = { ...DEFAULT_RISK_CONFIG, ...config };
+    this.config = { ...DEFAULT_RISK_CONFIG };
+    this.updateConfig(config);
+    const safeInitial = Number.isFinite(initialEquity) && initialEquity > 0 ? initialEquity : 10000;
     this.state = {
       dayKey: savedState?.dayKey || getUtcDayKey(now),
       weekKey: savedState?.weekKey || getUtcWeekKey(now),
-      dailyStartEquity: savedState?.dailyStartEquity && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : initialEquity,
-      weeklyStartEquity: savedState?.weeklyStartEquity && savedState.weeklyStartEquity > 0
+      dailyStartEquity: savedState?.dailyStartEquity && Number.isFinite(savedState.dailyStartEquity) && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : safeInitial,
+      weeklyStartEquity: savedState?.weeklyStartEquity && Number.isFinite(savedState.weeklyStartEquity) && savedState.weeklyStartEquity > 0
         ? savedState.weeklyStartEquity
-        : (savedState?.dailyStartEquity && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : initialEquity),
-      peakEquity: Math.max(initialEquity, savedState?.peakEquity ?? 0, savedState?.dailyStartEquity ?? initialEquity),
-      dailyTradesCount: savedState?.dailyTradesCount ?? 0,
+        : (savedState?.dailyStartEquity && Number.isFinite(savedState.dailyStartEquity) && savedState.dailyStartEquity > 0 ? savedState.dailyStartEquity : safeInitial),
+      peakEquity: Math.max(safeInitial, Number.isFinite(savedState?.peakEquity ?? 0) ? (savedState?.peakEquity ?? 0) : 0, Number.isFinite(savedState?.dailyStartEquity ?? 0) ? (savedState?.dailyStartEquity ?? safeInitial) : safeInitial),
+      dailyTradesCount: Number.isFinite(savedState?.dailyTradesCount ?? 0) ? Math.max(0, savedState?.dailyTradesCount ?? 0) : 0,
       dailyTradesBySymbol: savedState?.dailyTradesBySymbol ? { ...savedState.dailyTradesBySymbol } : {},
-      consecutiveLosses: savedState?.consecutiveLosses ?? 0,
+      consecutiveLosses: Number.isFinite(savedState?.consecutiveLosses ?? 0) ? Math.max(0, savedState?.consecutiveLosses ?? 0) : 0,
       lastLossAt: savedState?.lastLossAt ?? null,
       cooldownUntil: savedState?.cooldownUntil ?? null,
       dailyProfitTargetHit: Boolean(savedState?.dailyProfitTargetHit),
@@ -190,19 +192,26 @@ export class RiskManager {
   }
 
   updateConfig(partial: Partial<RiskConfig>): RiskConfig {
+    const clampFinite = (val: unknown, fallback: number, min: number, max: number): number => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return Math.min(max, Math.max(min, fallback));
+      return Math.min(max, Math.max(min, n));
+    };
     this.config = {
       ...this.config,
       ...partial,
-      riskPerTradePercent: Math.min(5, Math.max(0.1, Number(partial.riskPerTradePercent ?? this.config.riskPerTradePercent))),
-      maxDailyLossPercent: Math.min(20, Math.max(0.5, Number(partial.maxDailyLossPercent ?? this.config.maxDailyLossPercent))),
-      maxDailyTrades: Math.min(5000, Math.max(1, Number(partial.maxDailyTrades ?? this.config.maxDailyTrades))),
-      maxConsecutiveLosses: Math.min(15, Math.max(1, Number(partial.maxConsecutiveLosses ?? this.config.maxConsecutiveLosses))),
-      dailyProfitTargetPercent: Math.min(50, Math.max(0, Number(partial.dailyProfitTargetPercent ?? this.config.dailyProfitTargetPercent))),
-      maxOpenPositions: Math.min(15, Math.max(1, Number(partial.maxOpenPositions ?? this.config.maxOpenPositions))),
-      lossCooldownMinutes: Math.min(1440, Math.max(0, Number(partial.lossCooldownMinutes ?? this.config.lossCooldownMinutes))),
-      minRiskRewardRatio: Math.min(10, Math.max(1.0, Number(partial.minRiskRewardRatio ?? this.config.minRiskRewardRatio))),
-      maxPortfolioHeatPercent: Math.min(20, Math.max(0.5, Number(partial.maxPortfolioHeatPercent ?? this.config.maxPortfolioHeatPercent))),
-      maxPositionAllocationPercent: Math.min(95, Math.max(5, Number(partial.maxPositionAllocationPercent ?? this.config.maxPositionAllocationPercent)))
+      riskPerTradePercent: clampFinite(partial.riskPerTradePercent ?? this.config.riskPerTradePercent, DEFAULT_RISK_CONFIG.riskPerTradePercent, 0.1, 5),
+      maxDailyLossPercent: clampFinite(partial.maxDailyLossPercent ?? this.config.maxDailyLossPercent, DEFAULT_RISK_CONFIG.maxDailyLossPercent, 0.5, 20),
+      maxWeeklyLossPercent: clampFinite(partial.maxWeeklyLossPercent ?? this.config.maxWeeklyLossPercent, DEFAULT_RISK_CONFIG.maxWeeklyLossPercent ?? 5.0, 1.0, 30),
+      maxDailyTrades: Math.floor(clampFinite(partial.maxDailyTrades ?? this.config.maxDailyTrades, DEFAULT_RISK_CONFIG.maxDailyTrades, 1, 50)),
+      maxDailyTradesPerSymbol: Math.floor(clampFinite(partial.maxDailyTradesPerSymbol ?? this.config.maxDailyTradesPerSymbol, DEFAULT_RISK_CONFIG.maxDailyTradesPerSymbol ?? 3, 1, 20)),
+      maxConsecutiveLosses: Math.floor(clampFinite(partial.maxConsecutiveLosses ?? this.config.maxConsecutiveLosses, DEFAULT_RISK_CONFIG.maxConsecutiveLosses, 1, 15)),
+      dailyProfitTargetPercent: clampFinite(partial.dailyProfitTargetPercent ?? this.config.dailyProfitTargetPercent, DEFAULT_RISK_CONFIG.dailyProfitTargetPercent, 0, 50),
+      maxOpenPositions: Math.floor(clampFinite(partial.maxOpenPositions ?? this.config.maxOpenPositions, DEFAULT_RISK_CONFIG.maxOpenPositions, 1, 5)),
+      lossCooldownMinutes: clampFinite(partial.lossCooldownMinutes ?? this.config.lossCooldownMinutes, DEFAULT_RISK_CONFIG.lossCooldownMinutes, 0, 1440),
+      minRiskRewardRatio: clampFinite(partial.minRiskRewardRatio ?? this.config.minRiskRewardRatio, DEFAULT_RISK_CONFIG.minRiskRewardRatio, 1.5, 10),
+      maxPortfolioHeatPercent: clampFinite(partial.maxPortfolioHeatPercent ?? this.config.maxPortfolioHeatPercent, DEFAULT_RISK_CONFIG.maxPortfolioHeatPercent, 0.5, 20),
+      maxPositionAllocationPercent: clampFinite(partial.maxPositionAllocationPercent ?? this.config.maxPositionAllocationPercent, DEFAULT_RISK_CONFIG.maxPositionAllocationPercent, 5, 95)
     };
     return this.getConfig();
   }
@@ -211,15 +220,16 @@ export class RiskManager {
     const today = getUtcDayKey(now);
     const thisWeek = getUtcWeekKey(now);
     let rolled = false;
-    if (thisWeek !== this.state.weekKey) {
+    // Monotonic roll: a past timestamp must never reset daily/weekly circuit breakers.
+    if (thisWeek > this.state.weekKey) {
       this.state.weekKey = thisWeek;
-      this.state.weeklyStartEquity = Math.max(1, currentEquity);
+      this.state.weeklyStartEquity = Math.max(1, Number.isFinite(currentEquity) ? currentEquity : this.state.weeklyStartEquity);
       this.state.weeklyLossLimitHit = false;
       rolled = true;
     }
-    if (today !== this.state.dayKey) {
+    if (today > this.state.dayKey) {
       this.state.dayKey = today;
-      this.state.dailyStartEquity = Math.max(1, currentEquity);
+      this.state.dailyStartEquity = Math.max(1, Number.isFinite(currentEquity) ? currentEquity : this.state.dailyStartEquity);
       this.state.dailyTradesCount = 0;
       this.state.dailyTradesBySymbol = {};
       this.state.dailyProfitTargetHit = false;
@@ -311,11 +321,17 @@ export class RiskManager {
     if (symTradesToday >= maxPerSym) {
       reasons.push(`Max daily trades per instrument (${maxPerSym}) reached for ${symKey}`);
     }
+    if (!Number.isFinite(params.entryPrice) || params.entryPrice <= 0) {
+      reasons.push(`Invalid entry price (${params.entryPrice})`);
+    }
+    if (!Number.isFinite(params.currentEquity) || params.currentEquity <= 0) {
+      reasons.push(`Invalid account equity (${params.currentEquity})`);
+    }
     if (this.state.consecutiveLosses >= this.config.maxConsecutiveLosses) {
       if (this.state.cooldownUntil && now < this.state.cooldownUntil) {
         const minsLeft = Math.ceil((this.state.cooldownUntil - now) / 60000);
         reasons.push(`Max consecutive losses (${this.config.maxConsecutiveLosses}) hit — cooldown (${minsLeft}m left)`);
-      } else if (!this.state.cooldownUntil) {
+      } else if (!this.state.cooldownUntil && this.config.lossCooldownMinutes > 0) {
         reasons.push(`Max consecutive losses (${this.config.maxConsecutiveLosses}) reached — reset or wait required`);
       }
     } else if (this.state.cooldownUntil && now < this.state.cooldownUntil) {
@@ -442,8 +458,8 @@ export class RiskManager {
     const currentHeatPct = this.computePortfolioHeatPercent(params.openPositions, params.equity);
     const remainingHeatPct = Math.max(0, this.config.maxPortfolioHeatPercent - currentHeatPct);
 
-    const convMult = params.convictionMultiplier && params.convictionMultiplier > 0
-      ? Math.min(1.35, Math.max(0.5, params.convictionMultiplier))
+    const convMult = params.convictionMultiplier && Number.isFinite(params.convictionMultiplier) && params.convictionMultiplier > 0
+      ? Math.min(1.0, Math.max(0.5, params.convictionMultiplier))
       : 1.0;
     const corrScale = 1 - Math.min(0.5, Math.max(0, params.correlationPenalty ?? 0));
     const volScale = params.atrPercentile && params.atrPercentile >= 85 ? 0.75 : 1.0;
