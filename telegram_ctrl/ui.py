@@ -28,6 +28,12 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("resume", "Resume new trade entries"),
     BotCommand("approval", "Toggle HITL Approval Mode (AUTO vs ASK_ME_FIRST)"),
     BotCommand("live", "Switch Shadow -> Live mode with security PIN (/live <PIN>)"),
+    BotCommand("be", "Move Stop Loss to Breakeven (/be [SYMBOL])"),
+    BotCommand("trail", "Trail Stop Loss by % (/trail [SYMBOL] [PCT])"),
+    BotCommand("close", "Close single position (/close SYMBOL [50%|100%])"),
+    BotCommand("closeall", "Close ALL open positions (with confirmation)"),
+    BotCommand("toggle", "Mute/unmute a symbol (/toggle NIFTY50)"),
+    BotCommand("ai", "Show active local AI model & provider config"),
     BotCommand("kill", "EMERGENCY Kill Switch (square off all & lock bot)"),
 ]
 

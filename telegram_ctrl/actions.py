@@ -113,6 +113,14 @@ class TelegramControlRouter:
         app.add_handler(CommandHandler("kill", self.cmd_kill))
         app.add_handler(CommandHandler("sl", self.cmd_sl))
         app.add_handler(CommandHandler("tp", self.cmd_tp))
+        app.add_handler(CommandHandler("be", self.cmd_be))
+        app.add_handler(CommandHandler("trail", self.cmd_trail))
+        app.add_handler(CommandHandler("close", self.cmd_close))
+        app.add_handler(CommandHandler("closeall", self.cmd_closeall))
+        app.add_handler(CommandHandler("toggle", self.cmd_toggle_symbol))
+        app.add_handler(CommandHandler("mute", self.cmd_toggle_symbol))
+        app.add_handler(CommandHandler("unmute", self.cmd_toggle_symbol))
+        app.add_handler(CommandHandler("ai", self.cmd_ai_status))
         app.add_handler(CommandHandler("hitl", self.cmd_hitl))
         app.add_handler(CallbackQueryHandler(self.handle_callback))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_free_text))
@@ -539,6 +547,155 @@ class TelegramControlRouter:
             await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         self.audit.record("COMMAND", uid, cid, raw, "HITL_LIST", f"count={len(pending)}")
 
+    async def cmd_be(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Move Stop Loss to Breakeven (2-step confirmation)."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/be"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        sym = context.args[0].upper() if (context.args and len(context.args) >= 1) else "PRIMARY"
+        cfm = self.confirmations.create(
+            action_type="MOVE_SL_BE",
+            summary=f"Move Stop Loss to Breakeven on {sym}",
+            payload={"symbol": sym},
+            user_id=uid or 0,
+            chat_id=cid or 0,
+        )
+        text, kb = build_confirmation_card(cfm.token, f"Breakeven SL ({sym})", cfm.summary, self.config.confirm_timeout_sec)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        self.audit.record("COMMAND", uid, cid, raw, "BE_SL_PROMPT", sym)
+
+    async def cmd_trail(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Trail Stop Loss by a percentage (default 0.5%, 2-step confirmation)."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/trail"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        args = list(context.args or [])
+        sym = args[0].upper() if args else "PRIMARY"
+        pct = 0.5
+        if len(args) >= 2:
+            try:
+                pct = max(0.1, min(10.0, float(args[1].replace("%", ""))))
+            except ValueError:
+                await update.message.reply_text("Usage: <code>/trail [SYMBOL] [PCT]</code> (e.g. <code>/trail XAU/USD 0.5</code>)", parse_mode=ParseMode.HTML)
+                return
+        cfm = self.confirmations.create(
+            action_type="TRAIL_SL",
+            summary=f"Trail Stop Loss by {pct:.2f}% on {sym}",
+            payload={"symbol": sym, "trailPct": pct},
+            user_id=uid or 0,
+            chat_id=cid or 0,
+        )
+        text, kb = build_confirmation_card(cfm.token, f"Trail SL ({sym})", cfm.summary, self.config.confirm_timeout_sec)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        self.audit.record("COMMAND", uid, cid, raw, "TRAIL_SL_PROMPT", f"{sym}:{pct}")
+
+    async def cmd_close(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Close a single position partially or fully (2-step confirmation)."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/close"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        args = list(context.args or [])
+        if not args:
+            await update.message.reply_text("Usage: <code>/close &lt;SYMBOL&gt; [50%|100%]</code> (e.g. <code>/close XAU/USD 50%</code>)", parse_mode=ParseMode.HTML)
+            return
+        sym = args[0].upper()
+        ratio = 1.0
+        if len(args) >= 2:
+            tok = args[1].strip()
+            try:
+                ratio = float(tok.replace("%", "")) / 100.0 if tok.endswith("%") else float(tok)
+                ratio = max(0.1, min(1.0, ratio))
+            except ValueError:
+                await update.message.reply_text("Invalid ratio. Use <code>50%</code>, <code>100%</code>, or <code>0.5</code>.", parse_mode=ParseMode.HTML)
+                return
+        pct_lbl = f"{int(round(ratio * 100))}%"
+        cfm = self.confirmations.create(
+            action_type="CLOSE_POSITION",
+            summary=f"Close {pct_lbl} of {sym} position",
+            payload={"symbol": sym, "ratio": ratio, "reason": f"Telegram /close {sym} {pct_lbl}"},
+            user_id=uid or 0,
+            chat_id=cid or 0,
+        )
+        text, kb = build_confirmation_card(cfm.token, f"Close {sym}", cfm.summary, self.config.confirm_timeout_sec)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        self.audit.record("COMMAND", uid, cid, raw, "CLOSE_PROMPT", f"{sym}:{pct_lbl}")
+
+    async def cmd_closeall(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Close all open positions without locking the bot (2-step confirmation)."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/closeall"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        cfm = self.confirmations.create(
+            action_type="CLOSE_ALL",
+            summary="Close 100% of ALL open positions (bot stays unlocked)",
+            payload={"reason": "Telegram /closeall"},
+            user_id=uid or 0,
+            chat_id=cid or 0,
+        )
+        text, kb = build_confirmation_card(cfm.token, "Close All Positions", cfm.summary, self.config.confirm_timeout_sec)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        self.audit.record("COMMAND", uid, cid, raw, "CLOSE_ALL_PROMPT", "OK")
+
+    async def cmd_toggle_symbol(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Mute, unmute, or toggle trading on a single instrument."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/toggle"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        args = list(context.args or [])
+        if not args:
+            st = await self.bus.get_status()
+            disabled = st.get("disabledInstruments") or []
+            msg = (
+                "Usage: <code>/toggle &lt;SYMBOL&gt;</code> (also <code>/mute</code>, <code>/unmute</code>)\n"
+                f"Muted now: <code>{_esc(', '.join(disabled) if disabled else 'None')}</code>"
+            )
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+            return
+        sym = args[0].upper()
+        low_cmd = raw.lower()
+        enabled: bool | None = False if low_cmd.startswith("/mute") else (True if low_cmd.startswith("/unmute") else None)
+        st = await self.bus.toggle_instrument(sym, enabled)
+        disabled = st.get("disabledInstruments") or []
+        is_muted = sym in [str(x).upper() for x in disabled]
+        badge = "🔇 MUTED" if is_muted else "🔊 ENABLED"
+        await update.message.reply_text(
+            f"{badge}: <b>{_esc(sym)}</b>\nMuted instruments: <code>{_esc(', '.join(disabled) if disabled else 'None')}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        self.audit.record("COMMAND", uid, cid, raw, "TOGGLE_SYMBOL", f"{sym}:{badge}")
+
+    async def cmd_ai_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Display the active local/cloud AI Brain configuration."""
+        uid, cid = self._ids(update)
+        raw = update.message.text if update.message else "/ai"
+        if not self.security.check_or_drop("COMMAND", uid, cid, raw):
+            return
+        cfg_path = self.config.data_dir / "ai_config.json"
+        provider = model = base_url = "unknown"
+        try:
+            import json
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            provider = str(data.get("provider") or "auto")
+            model = str(data.get("model") or "default")
+            base_url = str(data.get("baseUrl") or "default")
+        except Exception:
+            pass
+        await update.message.reply_text(
+            "🤖 <b>AI Brain Config</b>\n"
+            "────────────────────────\n"
+            f"• <b>Provider:</b> <code>{_esc(provider)}</code>\n"
+            f"• <b>Model:</b> <code>{_esc(model)}</code>\n"
+            f"• <b>Endpoint:</b> <code>{_esc(base_url)}</code>\n"
+            "<i>Tip: Send any plain message to chat directly with this model.</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        self.audit.record("COMMAND", uid, cid, raw, "AI_STATUS", f"{provider}:{model}")
+
     async def handle_free_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         uid, cid = self._ids(update)
         raw = update.message.text if update.message else ""
@@ -857,6 +1014,9 @@ class TelegramControlRouter:
             await self.bus.set_approval_mode(bool(p.get("enabled", True)))
         elif act == "MOVE_SL_BE":
             await self.bus.move_sl_breakeven(str(p.get("symbol") or "PRIMARY"))
+        elif act == "TRAIL_SL":
+            res = await self.bus.trail_sl(str(p.get("symbol") or "PRIMARY"), float(p.get("trailPct") or 0.5))
+            outcome_msg = f"📐 <b>Trailing SL Updated</b> ({p.get('symbol')}, {float(p.get('trailPct') or 0.5):.2f}%)" if res.get("ok", True) else f"⚠️ {_esc(res.get('error') or 'Trail SL failed')}"
         elif act == "TOGGLE_INSTRUMENT":
             await self.bus.toggle_instrument(str(p.get("symbol") or ""), p.get("enabled"))
         elif act == "MANUAL_ORDER":
