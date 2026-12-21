@@ -13,6 +13,8 @@ import {
   ConfirmationStore,
   RateLimiter,
   confirmKeyboard,
+  footerKeyboard,
+  friendlyError,
   mainMenuKeyboard,
   parseAlertArgs,
   sanitizeForLog,
@@ -202,7 +204,9 @@ export class TelegramNotifier {
   private dedupStatePath: string;
   private dataDir: string;
   private confirmations = new ConfirmationStore();
-  private rateLimiter = new RateLimiter(20, 60_000);
+  private rateLimiter = new RateLimiter(60, 60_000);
+  private denialLimiter = new RateLimiter(3, 60_000);
+  private lastRegisterAttemptAt = 0;
   private auditLog: AuditLog;
   private backtestInFlight: Promise<void> | null = null;
   private commandsRegistered = false;
@@ -232,7 +236,7 @@ export class TelegramNotifier {
       ...(this.config.allowedUserIds || []).map(String),
       ...String(process.env.TELEGRAM_ALLOWED_USER_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
     ]);
-    if (allowedUsers.size > 0 && userId !== undefined && !allowedUsers.has(String(userId))) return false;
+    if (allowedUsers.size > 0 && (userId === undefined || !allowedUsers.has(String(userId)))) return false;
     return true;
   }
 
@@ -368,7 +372,14 @@ export class TelegramNotifier {
   configure(partial: Partial<TelegramConfig>) {
     if (typeof partial.enabled === 'boolean') this.config.enabled = partial.enabled;
     if (partial.botToken && !partial.botToken.includes('...')) {
-      this.config.botToken = partial.botToken.trim();
+      const nextToken = partial.botToken.trim();
+      if (nextToken !== this.config.botToken) {
+        // New bot: re-register commands, don't inherit old bot's update offset.
+        this.commandsRegistered = false;
+        this.lastUpdateId = 0;
+        this.processedUpdateIds.clear();
+      }
+      this.config.botToken = nextToken;
     }
     if (partial.chatId !== undefined) {
       this.config.chatId = String(partial.chatId).trim();
@@ -390,10 +401,10 @@ export class TelegramNotifier {
     this.lastError = null;
     this.saveConfig();
 
-    if (this.pollContext && this.config.botToken && this.config.pollingEnabled !== false) {
-      this.startCommandPolling(this.pollContext);
-    } else if (this.config.pollingEnabled === false) {
+    if (this.config.enabled === false || this.config.pollingEnabled === false) {
       this.stopCommandPolling();
+    } else if (this.pollContext && this.config.botToken) {
+      this.startCommandPolling(this.pollContext);
     }
 
     return this.getPublicConfig();
@@ -421,7 +432,14 @@ export class TelegramNotifier {
     return this.lastSentAt;
   }
 
-  async sendRawMessage(text: string, targetChatId?: string, replyMarkup?: unknown): Promise<{ ok: boolean; error?: string }> {
+  /** Send HTML to a specific chat (price alerts), bypassing alert dedup. */
+  async sendHtmlToChat(chatId: string, html: string): Promise<{ ok: boolean; error?: string }> {
+    if (!this.config.enabled) return { ok: false, error: 'Telegram is disabled.' };
+    return this.sendChunkedMessage(html, chatId, footerKeyboard(), { bypassDedup: true });
+  }
+
+  async sendRawMessage(text: string, targetChatId?: string, replyMarkup?: unknown, opts?: { bypassDedup?: boolean }): Promise<{ ok: boolean; error?: string }> {
+    if (!this.config.enabled) return { ok: false, error: 'Telegram is disabled.' };
     const chatId = targetChatId || this.config.chatId;
     if (!this.config.botToken || !chatId) {
       const error = 'Telegram Bot Token or Chat ID is not configured.';
@@ -436,12 +454,17 @@ export class TelegramNotifier {
 
     const dedupKey = `${chatId}:${replyMarkup ? 'kb:' : ''}${text.replace(/\s+/g, ' ').trim()}`;
     const now = Date.now();
-    const prevSent = this.recentMessageHashes.get(dedupKey);
-    if (prevSent && now - prevSent < 45_000) {
-      return { ok: true };
-    }
-    if (this.isCrossProcessDuplicate(dedupKey, now, 30_000)) {
-      return { ok: true };
+    // Direct command replies must never be silently deduped (re-tapping
+    // Status / a repeated denial would look like a dead bot). Dedup only
+    // guards unsolicited alerts.
+    if (!opts?.bypassDedup) {
+      const prevSent = this.recentMessageHashes.get(dedupKey);
+      if (prevSent && now - prevSent < 45_000) {
+        return { ok: true };
+      }
+      if (this.isCrossProcessDuplicate(dedupKey, now, 30_000)) {
+        return { ok: true };
+      }
     }
 
     try {
@@ -450,7 +473,8 @@ export class TelegramNotifier {
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          signal: AbortSignal.timeout(10_000),
+            body: JSON.stringify({
             chat_id: chatId,
             text: useHtml ? text : text.replace(/<[^>]+>/g, ''),
             ...(useHtml ? { parse_mode: 'HTML' } : {}),
@@ -500,6 +524,7 @@ export class TelegramNotifier {
       await fetch(`https://api.telegram.org/bot${this.config.botToken}/sendChatAction`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(5_000),
         body: JSON.stringify({ chat_id: chatId, action })
       });
     } catch {
@@ -507,12 +532,12 @@ export class TelegramNotifier {
     }
   }
 
-  private async sendChunkedMessage(html: string, chatId: string, replyMarkup?: unknown): Promise<{ ok: boolean; error?: string }> {
+  private async sendChunkedMessage(html: string, chatId: string, replyMarkup?: unknown, opts?: { bypassDedup?: boolean }): Promise<{ ok: boolean; error?: string }> {
     const chunks = splitTelegramHtmlChunks(html, 3900);
     if (chunks.length === 0) return { ok: true };
     let lastRes: { ok: boolean; error?: string } = { ok: true };
     for (let i = 0; i < chunks.length; i++) {
-      lastRes = await this.sendRawMessage(chunks[i], chatId, i === chunks.length - 1 ? replyMarkup : undefined);
+      lastRes = await this.sendRawMessage(chunks[i], chatId, i === chunks.length - 1 ? replyMarkup : undefined, opts);
       if (!lastRes.ok) return lastRes;
     }
     return lastRes;
@@ -524,6 +549,7 @@ export class TelegramNotifier {
       const res = await fetch(`https://api.telegram.org/bot${this.config.botToken}/setMyCommands`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({ commands: BOT_COMMANDS })
       });
       const json = (await res.json()) as { ok?: boolean; description?: string };
@@ -541,6 +567,7 @@ export class TelegramNotifier {
       await fetch(`https://api.telegram.org/bot${this.config.botToken}/answerCallbackQuery`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(5_000),
         body: JSON.stringify({ callback_query_id: callbackQueryId, ...(text ? { text: text.slice(0, 200) } : {}) })
       });
     } catch { /* non-critical */ }
@@ -552,6 +579,7 @@ export class TelegramNotifier {
       const res = await fetch(`https://api.telegram.org/bot${this.config.botToken}/editMessageText`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10_000),
         body: JSON.stringify({
           chat_id: chatId,
           message_id: messageId,
@@ -582,7 +610,7 @@ export class TelegramNotifier {
       const footer = metaParts.length > 0 ? `\n\n🧠 <i>${escapeTelegramHtml(metaParts.join(' · '))}</i>` : '';
       return `${formatted || 'No response generated.'}${footer}`;
     } catch (err: any) {
-      return `⚠️ <b>Chat Agent Error:</b> <code>${escapeTelegramHtml(err?.message || 'Failed to analyze')}</code>`;
+      return `⚠️ <b>Chat Agent unavailable:</b> ${escapeTelegramHtml(friendlyError(err))}. Try /status or /scan.`;
     }
   }
 
@@ -607,11 +635,12 @@ export class TelegramNotifier {
     chatId: string,
     type: string,
     label: string,
-    payload: Record<string, string> = {}
+    payload: Record<string, string> = {},
+    userId?: string
   ): TelegramReply {
-    const token = this.confirmations.create(chatId, { type, label, payload });
+    const token = this.confirmations.create(chatId, { type, label, payload }, 120_000, Date.now(), userId);
     return {
-      text: `⚠️ <b>Confirm:</b> ${escapeTelegramHtml(label)}\nTap Confirm within 2 minutes, or send <code>/confirm ${token}</code>. Cancel: <code>/cancel ${token}</code>`,
+            text: `⚠️ <b>Confirm:</b> ${escapeTelegramHtml(label)}\nTap ✅ Confirm within 2 minutes.\n<i>Buttons not working? Send</i> <code>/confirm ${token}</code>`,
       replyMarkup: confirmKeyboard(token)
     };
   }
@@ -625,13 +654,20 @@ export class TelegramNotifier {
     const p = action.payload || {};
     try {
       switch (action.type) {
-        case 'kill':
-          if (c) { c.kill(); } else { ctx.pauseBot(); }
-          return `🛑 <b>Kill switch ACTIVE.</b> New entries blocked. Open positions are NOT flattened — they run to SL/TP under monitoring. Pending retest limits are frozen. Use /flatten to close positions, /resetbreakers to clear.`;
-        case 'resetbreakers':
+        case 'kill': {
+          if (!c) { ctx.pauseBot(); return `⏸️ <b>Paused</b> (kill switch not attached in this context). Entries blocked until /resume.`; }
+          const killRes = c.kill();
+          return typeof killRes === 'string' && killRes
+            ? killRes
+            : `🛑 <b>Kill switch ACTIVE.</b> New entries blocked. Open positions are NOT flattened — they run to SL/TP under monitoring. Pending retest limits are frozen. Use /flatten to close positions, /resetbreakers to clear.`;
+        }
+        case 'resetbreakers': {
           if (!c) return `⚠️ Control surface not attached; reset breakers from the dashboard.`;
-          c.resetBreakers();
-          return `✅ <b>Circuit breakers cleared.</b> Entries re-enabled (daily trade count is not reset).`;
+          const resetRes = c.resetBreakers();
+          return typeof resetRes === 'string' && resetRes
+            ? resetRes
+            : `✅ <b>Circuit breakers cleared.</b> Entries re-enabled (daily trade count is not reset).`;
+        }
         case 'flatten':
         case 'closeall':
           if (!c) return `⚠️ Control surface not attached; flatten from the dashboard.`;
@@ -649,7 +685,7 @@ export class TelegramNotifier {
           return `⚠️ Unknown confirmed action.`;
       }
     } catch (err: any) {
-      return `⚠️ <b>Action failed:</b> <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>`;
+      return `⚠️ <b>Action failed:</b> ${escapeTelegramHtml(friendlyError(err))}. Nothing changed.`;
     }
   }
 
@@ -660,7 +696,7 @@ export class TelegramNotifier {
 
   /** Authorized-caller command handler. Auth/rate-limit/audit are enforced
    * in handleIncomingRich / handleCallbackQuery (the polling entry points). */
-  async handleCommandRich(rawText: string, ctx: TelegramCommandContext, chatId = this.config.chatId): Promise<TelegramReply> {
+  async handleCommandRich(rawText: string, ctx: TelegramCommandContext, chatId = this.config.chatId, userId?: string): Promise<TelegramReply> {
     const trimmed = rawText.trim();
     const firstSpace = trimmed.search(/\s/);
     const cmdToken = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
@@ -732,29 +768,32 @@ export class TelegramNotifier {
           ? `▶️ Pause cleared, but <b>circuit breaker/kill switch is still active</b> — entries remain blocked until /resetbreakers.`
           : `▶️ <b>Trading RESUMED.</b> Autonomous scanning active.` };
       case '/kill':
-        return this.confirmReply(chatId, 'kill', 'Activate kill switch? Entries block; positions run to SL/TP (not flattened).');
+        return this.confirmReply(chatId, 'kill', 'Activate kill switch? Entries block; positions run to SL/TP (not flattened).', {}, userId);
       case '/resetbreakers':
       case '/resetbreaker':
-        return this.confirmReply(chatId, 'resetbreakers', 'Reset circuit breakers and re-enable entries?');
+        return this.confirmReply(chatId, 'resetbreakers', 'Reset circuit breakers? Clears kill/loss lockouts, rebases the daily-loss baseline to current equity, and unpauses entries.', {}, userId);
       case '/flatten':
-        return this.confirmReply(chatId, 'flatten', `Flatten ALL ${s.positions.length} open position(s) at market (paper) and cancel pending limits?`);
+        return this.confirmReply(chatId, 'flatten', `Flatten ALL ${s.positions.length} open position(s) at market (paper) and cancel pending limits?`, {}, userId);
       case '/closeall':
-        return this.confirmReply(chatId, 'closeall', `Close ALL ${s.positions.length} open position(s) at market (paper)?`);
+        return this.confirmReply(chatId, 'closeall', `Close ALL ${s.positions.length} open position(s) at market (paper) and cancel pending limits?`, {}, userId);
       case '/close': {
         if (!args[0]) return { text: `Usage: <code>/close SYMBOL</code> e.g. <code>/close BTC/USDT</code>` };
-        return this.confirmReply(chatId, 'close', `Close ${args[0].toUpperCase()} position at market (paper)?`, { symbol: args[0] });
+        return this.confirmReply(chatId, 'close', `Close ${args[0].toUpperCase()} position at market (paper)?`, { symbol: args[0] }, userId);
       }
       case '/pending':
         return { text: c ? c.pending() : `⏳ Pending retest limits: ${(s.pendingLimitOrders || []).length}` };
       case '/cancelpending':
-        return this.confirmReply(chatId, 'cancelpending', `Cancel pending retest limit order(s): ${args[0] || 'all'}?`, { id: args[0] || 'all' });
+        if (!args[0]) {
+          return { text: `${c ? c.pending() : `⏳ Pending retest limits: ${(s.pendingLimitOrders || []).length}`}\nCancel one: <code>/cancelpending &lt;#|symbol|all&gt;</code>` };
+        }
+        return this.confirmReply(chatId, 'cancelpending', `Cancel pending retest limit order(s): ${args[0]}?`, { id: args[0] }, userId);
       case '/confirm': {
-        const action = this.confirmations.consume(args[0] || '', chatId);
+        const action = this.confirmations.consume(args[0] || '', chatId, Date.now(), userId);
         if (!action) return { text: `⛔ Confirmation invalid, expired, already used, or for another chat. Nothing was executed.` };
         return { text: await this.executeConfirmed(action, ctx, chatId) };
       }
       case '/cancel': {
-        const action = this.confirmations.consume(args[0] || '', chatId);
+        const action = this.confirmations.consume(args[0] || '', chatId, Date.now(), userId);
         return { text: action ? `↩️ Cancelled: ${escapeTelegramHtml(action.label)}` : `⛔ Nothing to cancel (invalid/expired token).` };
       }
       case '/status': {
@@ -839,6 +878,9 @@ export class TelegramNotifier {
       }
       case '/report': {
         const period = (args[0] || '').toLowerCase();
+        if (period && !['daily', 'weekly', 'all'].includes(period)) {
+          return { text: `Usage: <code>/report [daily|weekly|all]</code>` };
+        }
         const from = period === 'daily' ? Date.now() - 24 * 3600_000
           : period === 'weekly' ? Date.now() - 7 * 24 * 3600_000 : 0;
         const trades = from ? s.trades.filter(t => t.exitTime >= from) : s.trades;
@@ -858,13 +900,11 @@ export class TelegramNotifier {
         ].filter(Boolean).join('\n') };
       }
       case '/price':
-        if (!args[0]) return { text: `Usage: <code>/price SYMBOL</code> e.g. <code>/price BTC</code> <code>/price XAU/USD</code> <code>/price NIFTY50</code>` };
-        return { text: c ? await c.price(args[0]) : noControl };
+        return { text: c ? await c.price(args[0] || s.symbol) : noControl };
       case '/scan':
         return { text: c ? await c.scan() : noControl };
       case '/grade':
-        if (!args[0]) return { text: `Usage: <code>/grade SYMBOL [tf]</code> e.g. <code>/grade BTC/USDT 1h</code>` };
-        return { text: c ? await c.grade(args[0], args[1]) : noControl };
+        return { text: c ? await c.grade(args[0] || s.symbol, args[1]) : noControl };
       case '/analysis': {
         if (args[0] && c) return { text: await c.analysis(args[0], args[1]) };
         if (ctx.getAnalystSummary) return { text: await ctx.getAnalystSummary() };
@@ -901,10 +941,10 @@ export class TelegramNotifier {
         this.backtestInFlight = (async () => {
           try {
             const result = await c.backtest(symbol, tf, strategy);
-            await this.sendChunkedMessage(result, chatId);
+            await this.sendChunkedMessage(result, chatId, footerKeyboard(), { bypassDedup: true });
             this.audit(chatId, undefined, '/backtest', 'completed', `${symbol} ${tf}`);
           } catch (err: any) {
-            await this.sendChunkedMessage(`⚠️ Backtest failed: <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>`, chatId).catch(() => undefined);
+            await this.sendChunkedMessage(`⚠️ Backtest failed: ${escapeTelegramHtml(friendlyError(err))}. Nothing changed.`, chatId, footerKeyboard(), { bypassDedup: true }).catch(() => undefined);
           } finally {
             this.backtestInFlight = null;
           }
@@ -927,9 +967,14 @@ export class TelegramNotifier {
           return this.confirmReply(chatId, 'set', `Risk-raising setting change — ${label}?`, {
             key: validation.key,
             valueJson: JSON.stringify(validation.value)
-          });
+          }, userId);
         }
         return { text: c.applySetting(validation.key, validation.value) };
+      }
+      case '/setstrategy': {
+        if (!c) return { text: noControl };
+        if (!args[0]) return { text: `Usage: <code>/strategy set &lt;id&gt;</code> — see /strategy for ids.` };
+        return { text: c.setStrategy(args[0]) };
       }
       case '/strategy': {
         if (!c) return { text: noControl };
@@ -967,9 +1012,15 @@ export class TelegramNotifier {
     const trimmed = String(rawText || '').trim();
     if (!trimmed) return { text: '' };
     const cmdLabel = trimmed.startsWith('/') ? trimmed.split(/\s+/)[0].split('@')[0].toLowerCase() : '(chat)';
+    if (!this.config.enabled) {
+      return { text: `⛔ <b>Telegram control is disabled</b> on the server.` };
+    }
     if (!this.isAuthorizedChat(chatId, userId)) {
+      // Flood guard: strangers get at most a few denial replies/minute,
+      // then silence (no audit-file or egress DoS).
+      if (!this.denialLimiter.check(chatId).allowed) return { text: '' };
       this.audit(chatId, userId, cmdLabel, 'denied-unauthorized');
-      return { text: `⛔ <b>Not authorized.</b> This bot only accepts commands from its paired chat. Set TELEGRAM_CHAT_ID (and optionally TELEGRAM_ALLOWED_CHAT_IDS / TELEGRAM_ALLOWED_USER_IDS) on the server, or enable TELEGRAM_ALLOW_PAIRING=true once to pair.` };
+      return { text: `⛔ <b>Not authorized.</b> This bot only accepts commands from its paired chat.` };
     }
     const rate = this.rateLimiter.check(chatId);
     if (!rate.allowed) {
@@ -983,7 +1034,7 @@ export class TelegramNotifier {
         if (['/ask', '/chat', '/analysis', '/scan', '/grade', '/council', '/price', '/parity'].includes(cmd)) {
           await this.sendChatAction(chatId, 'typing');
         }
-        reply = await this.handleCommandRich(trimmed, ctx, chatId);
+        reply = await this.handleCommandRich(trimmed, ctx, chatId, userId);
       } else if (ctx.askChatAgent) {
         await this.sendChatAction(chatId, 'typing');
         reply = { text: await this.askViaChatAgent(trimmed, chatId, ctx) };
@@ -991,10 +1042,11 @@ export class TelegramNotifier {
         reply = { text: this.helpText(), replyMarkup: mainMenuKeyboard() };
       }
       this.audit(chatId, userId, cmdLabel, 'ok', trimmed.startsWith('/') ? trimmed.slice(0, 200) : '(free-text chat)');
+      if (reply.text && !reply.replyMarkup) reply = { ...reply, replyMarkup: footerKeyboard() };
       return reply;
     } catch (err: any) {
       this.audit(chatId, userId, cmdLabel, 'error', err?.message || 'error');
-      return { text: `⚠️ <b>Command failed:</b> <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>` };
+      return { text: `⚠️ <b>Command failed:</b> ${escapeTelegramHtml(friendlyError(err))}. Nothing changed — tap Menu to retry.`, replyMarkup: footerKeyboard() };
     }
   }
 
@@ -1006,7 +1058,9 @@ export class TelegramNotifier {
     userId?: string
   ): Promise<TelegramReply & { answerText?: string }> {
     const payload = String(data || '');
+    if (!this.config.enabled) return { text: '', answerText: 'Telegram control disabled' };
     if (!this.isAuthorizedChat(chatId, userId)) {
+      if (!this.denialLimiter.check(chatId).allowed) return { text: '', answerText: undefined };
       this.audit(chatId, userId, '(callback)', 'denied-unauthorized', payload.slice(0, 80));
       return { text: '', answerText: 'Not authorized' };
     }
@@ -1015,13 +1069,17 @@ export class TelegramNotifier {
     try {
       if (payload.startsWith('cmd:')) {
         const command = payload.slice(4);
-        const reply = await this.handleCommandRich(command, ctx, chatId);
+        const reply = await this.handleCommandRich(command, ctx, chatId, userId);
         this.audit(chatId, userId, command, 'ok-callback');
-        return { ...reply, answerText: command };
+        return {
+          ...reply,
+          ...(reply.text && !reply.replyMarkup ? { replyMarkup: footerKeyboard() } : {}),
+          answerText: command
+        };
       }
       if (payload.startsWith('confirm:')) {
         const token = payload.slice('confirm:'.length);
-        const action = this.confirmations.consume(token, chatId);
+        const action = this.confirmations.consume(token, chatId, Date.now(), userId);
         if (!action) {
           this.audit(chatId, userId, '(confirm)', 'invalid-token');
           return { text: `⛔ Confirmation invalid, expired, already used, or for another chat. Nothing was executed.`, answerText: 'Invalid confirmation' };
@@ -1032,7 +1090,7 @@ export class TelegramNotifier {
       }
       if (payload.startsWith('cancel:')) {
         const token = payload.slice('cancel:'.length);
-        const action = this.confirmations.consume(token, chatId);
+        const action = this.confirmations.consume(token, chatId, Date.now(), userId);
         this.audit(chatId, userId, '(cancel)', action ? 'cancelled' : 'invalid-token');
         return {
           text: action ? `↩️ Cancelled: ${escapeTelegramHtml(action.label)}` : `⛔ Nothing to cancel (invalid/expired token).`,
@@ -1042,7 +1100,7 @@ export class TelegramNotifier {
       return { text: '', answerText: 'Unknown button' };
     } catch (err: any) {
       this.audit(chatId, userId, '(callback)', 'error', err?.message || 'error');
-      return { text: `⚠️ <b>Action failed:</b> <code>${escapeTelegramHtml(sanitizeForLog(err?.message || 'error'))}</code>`, answerText: 'Failed' };
+      return { text: `⚠️ <b>Action failed:</b> ${escapeTelegramHtml(friendlyError(err))}. Nothing changed.`, replyMarkup: footerKeyboard(), answerText: 'Failed' };
     }
   }
 
@@ -1068,20 +1126,25 @@ export class TelegramNotifier {
     await this.sendRawMessage([header, dailyLine, '', this.formatPerformanceReport(rep)].filter(Boolean).join('\n'));
   }
 
-  startCommandPolling(ctx: TelegramCommandContext, intervalMs = 4000): void {
+  startCommandPolling(ctx: TelegramCommandContext, intervalMs = 1000): void {
     this.pollContext = ctx;
     if (this.pollTimer || this.config.pollingEnabled === false) return;
-    if (!this.config.botToken) return;
+    if (!this.config.botToken || !this.config.enabled) return;
     if (!this.commandsRegistered) {
+      this.lastRegisterAttemptAt = Date.now();
       void this.registerBotCommands().catch(() => undefined);
     }
 
     this.pollTimer = setInterval(async () => {
-      if (this.isPolling || !this.config.botToken) return;
+      if (this.isPolling || !this.config.botToken || !this.config.enabled) return;
+      if (!this.commandsRegistered && Date.now() - this.lastRegisterAttemptAt > 60_000) {
+        this.lastRegisterAttemptAt = Date.now();
+        void this.registerBotCommands().catch(() => undefined);
+      }
       this.isPolling = true;
       try {
-        const url = `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=1&allowed_updates=["message","callback_query"]`;
-        const res = await fetch(url);
+        const url = `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&timeout=20&allowed_updates=["message","callback_query"]`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
         const data = (await res.json()) as { ok?: boolean; result?: any[]; description?: string };
         if (!res.ok || !data.ok || !Array.isArray(data.result)) {
           if (res.status === 409) {
@@ -1112,14 +1175,16 @@ export class TelegramNotifier {
             const cqChatId = cq.message?.chat?.id ? String(cq.message.chat.id) : '';
             const cqUserId = cq.from?.id ? String(cq.from.id) : undefined;
             if (!cqChatId || cq.from?.is_bot) continue;
+            // Acknowledge the tap instantly; slow commands (scan/grade)
+            // must not look frozen on mobile.
+            await this.answerCallbackQuery(String(cq.id || ''), 'Working…');
             const reply = await this.handleCallbackQuery(String(cq.data || ''), cqChatId, ctx, cqUserId);
-            await this.answerCallbackQuery(String(cq.id || ''), reply.answerText);
             if (reply.text) {
               const messageId = Number(cq.message?.message_id || 0);
               const edited = messageId > 0 && reply.text.length <= 3900
                 ? await this.editMessageText(cqChatId, messageId, reply.text, reply.replyMarkup)
                 : false;
-              if (!edited) await this.sendChunkedMessage(reply.text, cqChatId, reply.replyMarkup);
+              if (!edited) await this.sendChunkedMessage(reply.text, cqChatId, reply.replyMarkup, { bypassDedup: true });
             }
             continue;
           }
@@ -1133,7 +1198,7 @@ export class TelegramNotifier {
 
           // Pairing the first chat is opt-in only (TELEGRAM_ALLOW_PAIRING=true);
           // otherwise an unpaired bot accepts no commands from anyone.
-          if (this.isChatIdPendingPairing() && this.pairingAllowed()) {
+          if (this.isChatIdPendingPairing() && this.pairingAllowed() && msg?.chat?.type === 'private') {
             this.config.chatId = chatId;
             this.config.enabled = true;
             this.lastError = null;
@@ -1142,7 +1207,7 @@ export class TelegramNotifier {
             const welcomeHeader = `✅ <b>AetherQuant Telegram Linked!</b>\nYour Chat ID (<code>${chatId}</code>) is saved. Turn TELEGRAM_ALLOW_PAIRING off now.`;
             if (text.trim()) {
               const reply = await this.handleIncomingRich(text, chatId, ctx, userId);
-              await this.sendChunkedMessage(`${welcomeHeader}\n\n${reply.text}`, chatId, reply.replyMarkup);
+              await this.sendChunkedMessage(`${welcomeHeader}\n\n${reply.text}`, chatId, reply.replyMarkup, { bypassDedup: true });
             } else {
               await this.sendRawMessage(`${welcomeHeader}\n\nUse /menu or /help.`, chatId, mainMenuKeyboard());
             }
@@ -1152,7 +1217,7 @@ export class TelegramNotifier {
           if (!text.trim()) continue;
           const reply = await this.handleIncomingRich(text, chatId, ctx, userId);
           if (reply.text) {
-            await this.sendChunkedMessage(reply.text, chatId, reply.replyMarkup);
+            await this.sendChunkedMessage(reply.text, chatId, reply.replyMarkup, { bypassDedup: true });
           }
         }
       } catch {
@@ -1160,7 +1225,7 @@ export class TelegramNotifier {
       } finally {
         this.isPolling = false;
       }
-    }, Math.max(2500, intervalMs));
+    }, Math.max(250, intervalMs));
     this.pollTimer.unref?.();
   }
 
@@ -1170,7 +1235,7 @@ export class TelegramNotifier {
     }
 
     try {
-      const meRes = await fetch(`https://api.telegram.org/bot${this.config.botToken}/getMe`);
+      const meRes = await fetch(`https://api.telegram.org/bot${this.config.botToken}/getMe`, { signal: AbortSignal.timeout(10_000) });
       const meJson = (await meRes.json()) as { ok?: boolean; result?: { username?: string }; description?: string };
       if (!meRes.ok || !meJson.ok) {
         const err = meJson.description || `Invalid bot token (HTTP ${meRes.status})`;
@@ -1179,6 +1244,10 @@ export class TelegramNotifier {
       }
 
       const botUsername = meJson.result?.username || '';
+      if (!this.isChatIdPendingPairing()) {
+        // Already paired: never let Auto-Detect steal control to a new chat.
+        return { ok: true, chatId: this.config.chatId, botUsername };
+      }
       const updRes = await fetch(
         `https://api.telegram.org/bot${this.config.botToken}/getUpdates?offset=${this.lastUpdateId + 1}&limit=20&timeout=0&allowed_updates=["message"]`
       );

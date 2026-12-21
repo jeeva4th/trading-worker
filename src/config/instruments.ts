@@ -68,7 +68,7 @@ export const INSTRUMENT_REGISTRY: CanonicalInstrument[] = [
   {
     canonicalId: 'XAU-USDT-PERP',
     displaySymbol: 'XAU/USD',
-    aliases: ['XAUUSD', 'XAU/USD', 'XAU/USDT', 'XAUUSDT', 'XAU/USDT:USDT', 'GOLD', 'BINANCE:XAUUSDT.P', 'OANDA:XAUUSD'],
+    aliases: ['XAU', 'XAUUSD', 'XAU/USD', 'XAU/USDT', 'XAUUSDT', 'XAU/USDT:USDT', 'GOLD', 'BINANCE:XAUUSDT.P', 'OANDA:XAUUSD'],
     exchange: 'binance',
     marketType: 'binance_futures',
     ccxtSymbol: 'XAU/USDT:USDT',

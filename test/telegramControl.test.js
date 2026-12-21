@@ -347,3 +347,103 @@ test('paper engine: manual close/flatten/cancel/watchlist/settings patch go thro
     assert.deepEqual(trader.getOpenShadows(5), []);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('phone-test fixes: grade/price default symbol, setstrategy alias, footer, friendly errors, dedup bypass', async () => {
+  const dir = tmpDir();
+  const origFetch = global.fetch;
+  const sent = [];
+  global.fetch = async (url, init) => {
+    if (String(url).includes('/sendMessage')) {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: sent.length } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+  try {
+    const tg = configuredNotifier(dir);
+    const { ctx, calls } = mockCtx();
+    // Menu Grade button emits bare /grade: must grade active symbol, not usage dead-end
+    const grade = await tg.handleCallbackQuery('cmd:/grade', '111', ctx, '111');
+    assert.match(grade.text, /grade BTC\/USDT/);
+    assert.ok(grade.replyMarkup, 'footer keyboard attached');
+    const price = await tg.handleIncomingRich('/price', '111', ctx, '111');
+    assert.match(price.text, /price BTC\/USDT/);
+    assert.ok(price.replyMarkup, 'footer keyboard attached');
+    // /setstrategy alias works (strategy list used to instruct a dead command)
+    const setStrat = await tg.handleIncomingRich('/setstrategy ema_vwap_liquidity', '111', ctx, '111');
+    assert.match(setStrat.text, /strategy set/);
+    assert.ok(calls.includes('strategy:ema_vwap_liquidity'));
+    // bare /cancelpending lists instead of confirm-all
+    const cancelBare = await tg.handleIncomingRich('/cancelpending', '111', ctx, '111');
+    assert.match(cancelBare.text, /pending none/);
+    assert.doesNotMatch(cancelBare.text, /Confirm:/);
+    // invalid report period rejected, not silently all-time
+    const badReport = await tg.handleIncomingRich('/report month', '111', ctx, '111');
+    assert.match(badReport.text, /Usage:/);
+    // unauthorized denial carries no env/config instructions
+    const denied = await tg.handleIncomingRich('/status', '999', ctx, '999');
+    assert.match(denied.text, /Not authorized/);
+    assert.doesNotMatch(denied.text, /TELEGRAM_/);
+    // identical direct replies are never deduped away
+    await tg.sendRawMessage('same reply', '111', undefined, { bypassDedup: true });
+    await tg.sendRawMessage('same reply', '111', undefined, { bypassDedup: true });
+    assert.equal(sent.filter(m => m.text === 'same reply').length, 2);
+    // friendlyError hides raw TLS/network internals
+    const { friendlyError } = require('../dist/notifications/telegramControl');
+    assert.equal(
+      friendlyError(new Error('402D482E:error:0A00010B:SSL routines:tls_validate_record_header:wrong version number')),
+      'feed/network unavailable — try again shortly'
+    );
+    assert.match(friendlyError(new Error('plain failure')), /plain failure/);
+  } finally {
+    global.fetch = origFetch;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('phone-test security fixes: enabled gate, fail-closed user, user-bound confirm, token redaction, alert peek, empty watchlist', async () => {
+  const dir = tmpDir();
+  try {
+    const tg = configuredNotifier(dir);
+    const { ctx, calls } = mockCtx();
+    // enabled=false disables control entirely
+    tg.configure({ enabled: false });
+    const disabled = await tg.handleIncomingRich('/status', '111', ctx, '111');
+    assert.match(disabled.text, /disabled/);
+    const disabledSend = await tg.sendRawMessage('hi', '111');
+    assert.equal(disabledSend.ok, false);
+    tg.configure({ enabled: true });
+    // user allowlist set + missing userId fails closed
+    process.env.TELEGRAM_ALLOWED_USER_IDS = '111';
+    try {
+      const noUser = await tg.handleIncomingRich('/status', '111', ctx, undefined);
+      assert.match(noUser.text, /Not authorized/);
+      const withUser = await tg.handleIncomingRich('/status', '111', ctx, '111');
+      assert.match(withUser.text, /PAPER/);
+    } finally { delete process.env.TELEGRAM_ALLOWED_USER_IDS; }
+    // confirmation bound to issuing user: group member cannot confirm
+    const prompt = await tg.handleIncomingRich('/kill', '111', ctx, '111');
+    const token = prompt.text.match(/\/confirm ([a-f0-9]+)/)[1];
+    const other = await tg.handleCallbackQuery(`confirm:${token}`, '111', ctx, '222');
+    assert.match(other.text, /invalid, expired, already used/);
+    assert.deepEqual(calls.filter(c => c === 'kill'), []);
+    const owner = await tg.handleCallbackQuery(`confirm:${token}`, '111', ctx, '111');
+    assert.match(owner.text, /Kill switch ACTIVE/);
+    // audit log never contains a live confirm token
+    await tg.handleIncomingRich(`/confirm ${token}`, '111', ctx, '111');
+    const audit = fs.readFileSync(path.join(dir, 'telegram_audit.jsonl'), 'utf-8');
+    assert.doesNotMatch(audit, new RegExp(token));
+    // alert peek does not delete; delivery-confirmed removal path
+    const store = new AlertStore(path.join(dir, 'a2.json'));
+    const a = store.add({ symbol: 'BTC/USDT', direction: 'above', price: 100, chatId: '999' });
+    assert.equal(store.peekTriggered({ 'BTC/USDT': 101 }).length, 1);
+    assert.equal(store.list('999').length, 1, 'peek keeps alert armed');
+    assert.equal(store.remove(a.id, '999'), true);
+    // empty watchlist persists across restart (no default resurrection)
+    const trader = new PaperTrader('binance', dir);
+    for (const sym of [...trader.getState().watchlist]) trader.updateWatchlist('remove', sym);
+    assert.deepEqual(trader.getState().watchlist, []);
+    const trader2 = new PaperTrader('binance', dir);
+    assert.deepEqual(trader2.getState().watchlist, []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

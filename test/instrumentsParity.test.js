@@ -40,7 +40,7 @@ test('registry covers the real traded set with venue-matched tvSymbols', () => {
 });
 
 test('gold aliases all resolve to Binance Futures perp, never OANDA', () => {
-  for (const alias of ['XAU/USD', 'XAUUSD', 'XAU/USDT', 'GOLD', 'XAU/USDT:USDT']) {
+  for (const alias of ['XAU', 'XAU/USD', 'XAUUSD', 'XAU/USDT', 'GOLD', 'XAU/USDT:USDT']) {
     const inst = resolveInstrument(alias);
     assert.equal(inst.canonicalId, 'XAU-USDT-PERP', alias);
     assert.equal(inst.ccxtSymbol, 'XAU/USDT:USDT');
@@ -60,6 +60,7 @@ test('binance target resolution matches legacy connector behavior', () => {
   assert.equal(resolveBinanceTarget('ETH/USDT').isFuture, false);
   assert.equal(resolveInstrument('RELIANCE.NS').tvSymbol, 'NSE:RELIANCE');
   assert.equal(resolveInstrument('NSE:TCS').dataTicker, 'TCS.NS');
+  assert.equal(resolveInstrument('BTC').canonicalId, 'BTC-USDT-SPOT');
   assert.equal(resolveInstrument('NOT A SYMBOL!!'), null);
 });
 

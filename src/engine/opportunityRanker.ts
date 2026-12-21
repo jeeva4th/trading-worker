@@ -2,6 +2,7 @@ import { SharedMarketContext } from '../intelligence/marketContext';
 import { NewsIntelligenceReport } from '../news/newsIntelligence';
 import { StrategySettings } from '../types';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from './costModel';
+import { MAX_COST_TO_RISK } from './entryValidation';
 
 export type StrategyFamilyId =
   | 'TREND_FOLLOWING'
@@ -52,8 +53,10 @@ export class OpportunityRankingEngine {
     const { current, prev, ema9, ema20, ema50, ema200, vwap, vwapUpper, vwapLower, rsi, macd, prevMacd, atr, adx, rvol, hasVolFeed, structure, sweeps, sr, activeBullFvg, activeBearFvg, candlestick, regime } = ctx;
 
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, settings));
-    const minCostSafeStop = current.close * (roundTripCostFrac / 0.20);
-    const baseStop = Math.max(atr * 1.6, Math.min(atr * 4.2, minCostSafeStop));
+    // Floor must match the entry/grading gate (MAX_COST_TO_RISK): a 0.20 floor
+    // generated stops the 0.15 gate always rejected as fee traps.
+    const minCostSafeStop = current.close * (roundTripCostFrac / (MAX_COST_TO_RISK * 0.99));
+    const baseStop = Math.max(atr * 1.6, minCostSafeStop);
     const minRr = Math.max(1.5, settings.minRiskRewardRatio ?? 2.0);
     const macdHist = macd?.histogram ?? 0;
     const prevMacdHist = prevMacd?.histogram ?? 0;
@@ -237,10 +240,10 @@ export class OpportunityRankingEngine {
       const rankScore = Number((expectedValueR * 45 + adjConfidence * 0.55 + (c.regimeFit === 'OPTIMAL' ? 8 : 0)).toFixed(2));
 
       const oppose = [...c.oppose];
-      if (costInR > 0.20) oppose.push(`High cost-to-risk (${(costInR * 100).toFixed(0)}% of 1R)`);
+      if (costInR > MAX_COST_TO_RISK) oppose.push(`High cost-to-risk (${(costInR * 100).toFixed(0)}% of 1R)`);
       if (regime.recommendedStrategy === 'CAPITAL_PRESERVATION') oppose.push(`Regime ${regime.detailedRegime} favors Capital Preservation`);
 
-      const passed = regime.tradeable && regime.recommendedStrategy !== 'CAPITAL_PRESERVATION' && costInR <= 0.20 && expectedValueR > 0.15 && adjConfidence >= (settings.minSetupConfidence ?? 65);
+      const passed = regime.tradeable && regime.recommendedStrategy !== 'CAPITAL_PRESERVATION' && costInR <= MAX_COST_TO_RISK && expectedValueR > 0.15 && adjConfidence >= (settings.minSetupConfidence ?? 65);
 
       return {
         id: `opp_${symbol}_${c.family}_${idx}`,

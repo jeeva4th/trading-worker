@@ -267,10 +267,12 @@ export class PaperTrader {
       this.state.targetEquity = 100000;
     }
 
-    const existingWl = Array.isArray(this.state.watchlist)
-      ? this.state.watchlist.filter(s => typeof s === 'string' && s.trim().length > 0)
-      : [];
-    this.state.watchlist = existingWl.length > 0 ? [...new Set(existingWl)] : [...DEFAULT_WATCHLIST];
+    // A persisted watchlist is authoritative (including deliberately
+    // empty): do NOT re-union/resurrect defaults on boot. Defaults apply
+    // only when the field is missing entirely.
+    this.state.watchlist = Array.isArray(this.state.watchlist)
+      ? [...new Set(this.state.watchlist.filter(s => typeof s === 'string' && s.trim().length > 0))]
+      : [...DEFAULT_WATCHLIST];
 
     if (!Array.isArray(this.state.positions)) {
       this.state.positions = this.state.position ? [{ ...this.state.position, side: this.state.position.side || 'LONG' }] : [];

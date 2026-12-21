@@ -11,7 +11,7 @@ import {
 import { MarketIntelligenceEngine, MarketRegimeReport } from '../intelligence/marketRegime';
 import { Candle, DEFAULT_STRATEGY_SETTINGS, SetupDiagnostics, StrategySettings, TradeSignal } from '../types';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from './costModel';
-import { validateEntryLevels } from './entryValidation';
+import { MAX_COST_TO_RISK, validateEntryLevels } from './entryValidation';
 
 export interface MtfContext {
   higherTimeframe: string;
@@ -257,8 +257,8 @@ export class ConfluenceEntryEngine {
 
     // Automatic SL / TP Calculation + Cost-to-Risk Trap Check
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, cfg));
-    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.32);
-    const minStopDist = Math.max(atr * 1.8, Math.min(atr * 4.5, minCostSafeStopDist));
+    const minCostSafeStopDist = current.close * (roundTripCostFrac / (MAX_COST_TO_RISK * 0.99));
+    const minStopDist = Math.max(atr * 1.8, minCostSafeStopDist);
     const minRr = Math.max(cfg.minRiskRewardRatio ?? 2.0, cfg.riskRewardRatio || 2.5);
     const nearestSupport = sr.supportLevels[0] ?? sweeps.sellSideLiquidity;
     const nearestResistance = sr.resistanceLevels[0] ?? sweeps.buySideLiquidity;

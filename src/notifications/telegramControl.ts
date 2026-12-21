@@ -78,6 +78,10 @@ export function sanitizeForLog(text: unknown, maxLength = 1000): string {
   );
   out = out.replace(/\bAKIA[A-Z0-9]{16}\b/g, REDACTED);
 
+  // Single-use confirmation tokens typed as /confirm <token> or /cancel <token>.
+  out = out.replace(/(\/(?:confirm|cancel)\s+)[0-9a-fA-F]{8,}\b/g, `$1${REDACTED}`);
+  out = out.replace(/\b(?:confirm|cancel):[0-9a-fA-F]{8,}\b/g, (m) => `${m.split(':')[0]}:${REDACTED}`);
+
   // Long hex secrets (hashes/keys). 32+ hex chars.
   out = out.replace(/\b[0-9a-fA-F]{32,}\b/g, REDACTED);
 
@@ -133,6 +137,7 @@ export interface ConfirmableAction {
 
 interface PendingConfirmation {
   chatId: string;
+  userId?: string;
   action: ConfirmableAction;
   expiresAt: number;
 }
@@ -155,6 +160,7 @@ export class ConfirmationStore {
     action: ConfirmableAction,
     ttlMs = 120_000,
     now: number = Date.now(),
+    userId?: string | number,
   ): string {
     this.prune(now);
     let token = crypto.randomBytes(8).toString('hex'); // 16 hex chars
@@ -163,6 +169,7 @@ export class ConfirmationStore {
     }
     this.pending.set(token, {
       chatId: String(chatId),
+      ...(userId !== undefined ? { userId: String(userId) } : {}),
       action,
       expiresAt: now + Math.max(0, ttlMs),
     });
@@ -178,10 +185,12 @@ export class ConfirmationStore {
     token: string,
     chatId: string | number,
     now: number = Date.now(),
+    userId?: string | number,
   ): ConfirmableAction | null {
     const entry = this.pending.get(String(token ?? ''));
     if (!entry) return null;
     if (entry.chatId !== String(chatId)) return null; // do not burn owner's token
+    if (entry.userId !== undefined && String(userId ?? '') !== entry.userId) return null; // group member cannot confirm owner's action
     this.pending.delete(String(token));
     if (now > entry.expiresAt) return null;
     return entry.action;
@@ -706,7 +715,8 @@ export class AlertStore {
    * triggered (above: price >= target; below: price <= target), removing
    * them so each fires once. Symbols are matched case-insensitively.
    */
-  checkPrices(
+  /** Triggered alerts WITHOUT removing them (delivery-confirmed removal). */
+  peekTriggered(
     priceBySymbol: Record<string, number>,
     now: number = Date.now(),
   ): PriceAlert[] {
@@ -715,20 +725,24 @@ export class AlertStore {
       if (Number.isFinite(price)) prices.set(normalizeSymbol(symbol), price);
     }
     const triggered: PriceAlert[] = [];
-    const remaining: PriceAlert[] = [];
     for (const alert of this.alerts) {
       const price = prices.get(alert.symbol);
       const hit =
         price !== undefined &&
         (alert.direction === 'above' ? price >= alert.price : price <= alert.price);
-      if (hit) {
-        triggered.push({ ...alert, triggeredAt: now });
-      } else {
-        remaining.push(alert);
-      }
+      if (hit) triggered.push({ ...alert, triggeredAt: now });
     }
+    return triggered;
+  }
+
+  checkPrices(
+    priceBySymbol: Record<string, number>,
+    now: number = Date.now(),
+  ): PriceAlert[] {
+    const triggered = this.peekTriggered(priceBySymbol, now);
     if (triggered.length > 0) {
-      this.alerts = remaining;
+      const ids = new Set(triggered.map((a) => a.id));
+      this.alerts = this.alerts.filter((a) => !ids.has(a.id));
       this.persist();
     }
     return triggered;
@@ -826,6 +840,17 @@ export interface InlineKeyboardMarkup {
   inline_keyboard: InlineKeyboardButton[][];
 }
 
+/** User-facing error text: network/feed failures become plain language,
+ * never raw TLS/socket/stack text in chat. Detail stays in audit logs. */
+export function friendlyError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'unknown error');
+  if (/ssl|tls|certificate|econn|etimedout|enotfound|eai_again|fetch failed|network|socket|aborted|timeout|timed out|429|502|503|504/i.test(raw)) {
+    return 'feed/network unavailable — try again shortly';
+  }
+  const clean = sanitizeForLog(raw, 140);
+  return clean || 'unknown error';
+}
+
 function cmdButton(text: string, command: string): InlineKeyboardButton {
   // callback_data stays well under Telegram's 64-byte limit.
   return { text, callback_data: `cmd:/${command}` };
@@ -838,8 +863,18 @@ export function mainMenuKeyboard(): InlineKeyboardMarkup {
       [cmdButton('📊 Status', 'status'), cmdButton('📌 Positions', 'positions'), cmdButton('💰 PnL', 'pnl')],
       [cmdButton('🔍 Scan', 'scan'), cmdButton('🎯 Grade', 'grade'), cmdButton('📈 Expectancy', 'expectancy')],
       [cmdButton('⚙️ Settings', 'settings'), cmdButton('🔔 Alerts', 'alerts'), cmdButton('❓ Help', 'help')],
-      [cmdButton('⏸ Pause', 'pause'), cmdButton('▶️ Resume', 'resume')],
+      [cmdButton('⏸ Pause', 'pause'), cmdButton('▶️ Resume', 'resume'), cmdButton('♻️ Reset', 'resetbreakers')],
       [cmdButton('🛑 Kill', 'kill')],
+    ],
+  };
+}
+
+/** Compact footer attached to replies that would otherwise be dead ends
+ * on mobile (callback edits replace the menu message, keyboard included). */
+export function footerKeyboard(): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [cmdButton('🎛️ Menu', 'menu'), cmdButton('📊 Status', 'status'), cmdButton('📌 Positions', 'positions'), cmdButton('🔍 Scan', 'scan')],
     ],
   };
 }

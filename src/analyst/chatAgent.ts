@@ -546,7 +546,7 @@ export class QuantChatAgent {
     // 6. Focused Liquidity / Levels / Patterns / News or Full 9-Section Market Analysis
     if (!p.dataAvailable && (!focusedSystemQuery || intent.askedFullAnalysis || intent.askedDataHealth || intent.askedMtf || intent.askedLiquidity || intent.askedLevels || intent.askedPatterns || intent.askedPriceAction)) {
       lines.push(`### Data Availability Notice — ${p.symbol} (${p.timeframe})`);
-      lines.push(`Live/historical candle data for **${p.symbol}** (${p.exchangeHint}) is currently **unavailable** (${p.dataError || 'not requested'}). I cannot fabricate prices or chart levels without verified market data.`);
+      lines.push(`Live/historical candle data for **${p.symbol}** (${p.exchangeHint}) is currently **unavailable** (feed/network error — try again shortly). I cannot fabricate prices or chart levels without verified market data.`);
       return lines.join('\n');
     }
 

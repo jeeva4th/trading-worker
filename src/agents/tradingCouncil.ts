@@ -1,5 +1,6 @@
 import { MtfContext } from '../engine/confluenceEngine';
 import { computeRoundTripCostFrac, resolveSymbolCostRates } from '../engine/costModel';
+import { MAX_COST_TO_RISK } from '../engine/entryValidation';
 import { OpportunityRankingEngine, RankedOpportunity } from '../engine/opportunityRanker';
 import { RiskManager } from '../engine/riskManager';
 import { buildSharedMarketContext, SharedMarketContext } from '../intelligence/marketContext';
@@ -618,8 +619,8 @@ export class MultiAgentTradingCouncil {
 
     // Optimal Structural Stop-Loss & Take-Profit (prefer topOpp if aligned, else structural)
     const roundTripCostFrac = computeRoundTripCostFrac(resolveSymbolCostRates(symbol, this.settings));
-    const minCostSafeStopDist = current.close * (roundTripCostFrac / 0.30);
-    const minStopDist = Math.max(atr * 1.6 * ext.adaptiveAdjustments.slAtrBoost, Math.min(atr * 4.5, minCostSafeStopDist));
+    const minCostSafeStopDist = current.close * (roundTripCostFrac / (MAX_COST_TO_RISK * 0.99));
+    const minStopDist = Math.max(atr * 1.6 * ext.adaptiveAdjustments.slAtrBoost, minCostSafeStopDist);
     const minRr = Math.max(this.settings.minRiskRewardRatio ?? 2.0, this.settings.riskRewardRatio || 2.2);
 
     const nearestSupport = sr.supportLevels[0] ?? sweeps.sellSideLiquidity;
