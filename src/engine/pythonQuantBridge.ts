@@ -36,6 +36,9 @@ export function runPythonQuantBridge<T = any>(
   payload: Record<string, any> = {},
   timeoutMs = 45000
 ): Promise<PythonBridgeResult<T>> {
+  if (process.env.DISABLE_PYTHON_BRIDGE === 'true') {
+    return Promise.resolve({ ok: false, error: 'Python quant bridge disabled (DISABLE_PYTHON_BRIDGE=true)' });
+  }
   const projectRoot = path.resolve(__dirname, '..', '..');
   const pythonExe = resolvePythonExecutable(projectRoot);
   const scriptPath = path.join(projectRoot, 'python', 'quant_bridge.py');

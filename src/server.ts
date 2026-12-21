@@ -33,6 +33,8 @@ import { sharedVortexTelemetry } from './intelligence/vortexTelemetry';
 import { formatPreMarketTelegramHtml, MarketOpenNotifier } from './notifications/marketOpenNotifier';
 import { AssetPredictor, DEFAULT_PREDICTION_ASSETS } from './intelligence/assetPredictor';
 import { createStrategy, EmaVwapLiquidityStrategy, STRATEGY_CATALOG } from './strategies';
+import { computeFinrlEnsembleWeights } from './strategies/finrlEnsembleAllocator';
+import { forecastPriceHorizons } from './ml/horizonForecaster';
 import { ConfluenceEntryEngine } from './engine/confluenceEngine';
 import { TradeEntryToolkit } from './engine/tradeEntryToolkit';
 import { MultiAgentTradingCouncil } from './agents/tradingCouncil';
@@ -1061,6 +1063,49 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
 
     if (url.pathname === '/api/strategies' && req.method === 'GET') {
       sendJson(res, 200, { strategies: STRATEGY_CATALOG, defaultSettings: DEFAULT_STRATEGY_SETTINGS });
+      return true;
+    }
+
+    if (url.pathname === '/api/strategies/finrl-weights' && req.method === 'GET') {
+      const state = paperTrader.getState();
+      const symbol = url.searchParams.get('symbol') || state.symbol || 'BTC/USDT';
+      const timeframe = url.searchParams.get('timeframe') || state.timeframe || '15m';
+      const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
+      const candles = await exchange.fetchCandles(symbol, timeframe, 220);
+      sendJson(res, 200, { symbol, timeframe, ...computeFinrlEnsembleWeights(candles, settings) });
+      return true;
+    }
+
+    if (url.pathname === '/api/ml/horizon-forecast' && req.method === 'GET') {
+      const state = paperTrader.getState();
+      const symbol = url.searchParams.get('symbol') || state.symbol || 'BTC/USDT';
+      const timeframe = url.searchParams.get('timeframe') || state.timeframe || '15m';
+      const candles = await exchange.fetchCandles(symbol, timeframe, 120);
+      sendJson(res, 200, { symbol, timeframe, ...forecastPriceHorizons(candles) });
+      return true;
+    }
+
+    if (url.pathname === '/api/ai-lens' && req.method === 'GET') {
+      const state = paperTrader.getState();
+      const symbol = url.searchParams.get('symbol') || state.symbol || 'BTC/USDT';
+      const timeframe = url.searchParams.get('timeframe') || state.timeframe || '15m';
+      const settings = parseSettings(Object.fromEntries(url.searchParams.entries()));
+      const candles = await exchange.fetchCandles(symbol, timeframe, 260);
+      const closed = candles.length > 2 ? candles.slice(0, -1) : candles;
+      const analytics = computeMarketAnalytics(closed, symbol, timeframe, state.strategyId, settings);
+      const finrl = computeFinrlEnsembleWeights(closed, settings);
+      const forecast = forecastPriceHorizons(closed);
+      sendJson(res, 200, {
+        symbol,
+        timeframe,
+        closedBarTimestamp: closed[closed.length - 1]?.timestamp || null,
+        regime: analytics.metrics.regime,
+        metrics: analytics.metrics,
+        signal: analytics.signal,
+        finrlEnsemble: { signal: finrl.ensembleSignal, buyWeight: finrl.buyWeight, sellWeight: finrl.sellWeight },
+        horizonForecast: forecast,
+        riskState: paperTrader.getRiskSnapshot()
+      });
       return true;
     }
 
