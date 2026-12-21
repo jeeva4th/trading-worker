@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { TradeIndication } from '../intelligence/tradeIndicationEngine';
 import { PerformanceAnalyticsEngine, PerformanceReport } from '../analytics/performanceEngine';
 import { RiskConfig } from '../engine/riskManager';
@@ -686,6 +687,31 @@ export class TelegramNotifier {
       }
       case '/menu':
         return { text: `🎛️ <b>AetherQuant Menu</b> — paper mode, grade ${escapeTelegramHtml(String(s.settings?.gradeMode ?? 'a-and-aplus'))}`, replyMarkup: mainMenuKeyboard() };
+      case '/dashboard':
+      case '/panel': {
+        let secret = (process.env.DASHBOARD_ACCESS_SECRET || '').trim();
+        if (!secret) {
+          const secretPath = path.join(this.dataDir, '.tg_dashboard_secret');
+          if (fs.existsSync(secretPath)) secret = fs.readFileSync(secretPath, 'utf-8').trim();
+        }
+        if (!secret) {
+          return { text: `⚠️ Dashboard access secret is not initialized yet.` };
+        }
+        const exp = Math.floor(Date.now() / 1000) + 43200;
+        const uid = String(chatId || this.config.chatId || 'owner').replace(/[^a-zA-Z0-9_-]/g, '');
+        const sig = crypto.createHmac('sha256', secret).update(`${exp}.${uid}`).digest('hex');
+        const publicDomain = (process.env.RAILWAY_PUBLIC_DOMAIN || '').trim();
+        const baseUrl = (
+          process.env.PUBLIC_URL ||
+          (publicDomain ? `https://${publicDomain}` : '') ||
+          process.env.RENDER_EXTERNAL_URL ||
+          `http://127.0.0.1:${process.env.PORT || 5556}`
+        ).replace(/\/+$/, '');
+        const authUrl = `${baseUrl}/?tg_auth=${encodeURIComponent(`${exp}.${uid}.${sig}`)}`;
+        return {
+          text: `🖥️ <b>AetherQuant Dashboard (12h access)</b>\n<a href="${escapeTelegramHtml(authUrl)}">Open Dashboard</a>\n\n<code>${escapeTelegramHtml(authUrl)}</code>`
+        };
+      }
       case '/help':
         return { text: this.helpText(), replyMarkup: mainMenuKeyboard() };
       case '/ask':
