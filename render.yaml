@@ -22,6 +22,10 @@ services:
         sync: false
       - key: SYNC_SECRET
         sync: false
+      - key: DASHBOARD_ACCESS_SECRET
+        generateValue: true
+      - key: ENABLE_REMOTE_SHELL
+        value: "false"
       - key: REMOTE_DB_URL
         sync: false
       - key: GEMINI_API_KEY

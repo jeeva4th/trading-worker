@@ -3113,6 +3113,10 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     }
 
     if (url.pathname === '/api/shell/exec' && req.method === 'POST') {
+      if (process.env.ENABLE_REMOTE_SHELL !== 'true') {
+        sendJson(res, 403, { ok: false, error: 'Remote shell is disabled. Set ENABLE_REMOTE_SHELL=true to enable.' });
+        return true;
+      }
       const body = await readJsonBody(req);
       const rawCmd = String(body.command || '').trim();
       let cwd = path.resolve(String(body.cwd || process.cwd()));
@@ -3506,6 +3510,10 @@ export function startServer(port = PORT): http.Server {
       const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       const auth = authorizeDashboardRequest(req, reqUrl);
       if (!auth.allowed) {
+        if (reqUrl.pathname === '/api/health' && req.method === 'GET') {
+          sendJson(res, 200, { ok: true, timestamp: Date.now() });
+          return;
+        }
         if (reqUrl.pathname.startsWith('/api/')) {
           sendJson(res, 401, { error: 'Unauthorized: open dashboard from your authorized Telegram bot (/dashboard).' });
         } else {
